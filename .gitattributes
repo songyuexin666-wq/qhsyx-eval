@@ -1,0 +1,2 @@
+EMOS/SJC-stairs/output/*.mp4 filter=lfs diff=lfs merge=lfs -text
+third_party/dreamerv3/** whitespace=-blank-at-eof

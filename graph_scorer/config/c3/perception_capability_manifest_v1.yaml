@@ -1,0 +1,61 @@
+schema_version: perception_capability_manifest_v1
+frozen: true
+description: >
+  Frozen capability manifest for the observed world-state semantic contract.
+  Cross-binds the capability table, resolved sensor registration, skill
+  registry and config/perception_model_selection_v1.yaml. Open-vocabulary
+  detection and dual-arm grasp are INDEPENDENT capabilities; both currently
+  live on G1 but one must never imply the other. Routing reads THIS manifest,
+  never embodiment name strings. Declaring RGB-D/grasp without matching
+  sensor registration or skill registry entries fails closed at load.
+
+capability_dims: [supports_l2_structure, supports_open_vocab_instance, supports_dual_arm_grasp]
+
+robots:
+  g1:
+    embodiment: g1
+    has_registered_rgbd: true
+    supports_l2_structure: true
+    supports_open_vocab_instance: true
+    supports_dual_arm_grasp: true
+    sensor_registration: rgbd_d435_head_v1
+    skill_registry:
+      - l2_structure_inference_v1
+      - yoloe_dynamic_text_v1
+      - dual_arm_grasp_chain_v1
+      - button_press
+      - pick
+      - place
+      - open_door
+      - close_door
+  go2:
+    embodiment: go2
+    has_registered_rgbd: true
+    supports_l2_structure: true
+    supports_open_vocab_instance: false
+    supports_dual_arm_grasp: false
+    sensor_registration: rgbd_oak_front_v1
+    skill_registry: [l2_structure_inference_v1]
+  wheeled:
+    embodiment: wheeled
+    has_registered_rgbd: true
+    supports_l2_structure: true
+    supports_open_vocab_instance: false
+    supports_dual_arm_grasp: false
+    sensor_registration: rgbd_astra_front_v1
+    skill_registry: [l2_structure_inference_v1]
+
+models:
+  l2_structure:
+    name: efficientvit-seg-l2-ade20k
+    role: stair_rgb_proposal
+    # sha256 echoed from config/perception_model_selection_v1.yaml (cross-bind)
+    selection_source: config/perception_model_selection_v1.yaml
+  open_vocab_instance:
+    name: yoloe-26m-seg
+    prompt_mode: dynamic_text
+    selection_source: config/perception_model_selection_v1.yaml
+
+notes:
+  - "YOLOE calls for go2/wheeled must be exactly 0 whenever any object query is ACTIVE."
+  - "L2 structural sensing is always scheduled for every alive RGB-D-registered robot; object_semantics_enabled never gates it."

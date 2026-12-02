@@ -1,0 +1,1426 @@
+#!/usr/bin/env python3
+"""Train the pinned author's DreamerV3 core on delivered C3 GNN observations.
+
+Custom code adapts the observation graph encoder, decoder targets, environment
+bridge and orchestration. RSSM, imagination and actor/critic losses are upstream.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+from multiprocessing import Pipe
+import subprocess
+import sys
+import time
+
+UPSTREAM_COMMIT = 'e3f02248693a79dc8b0ebd62c93683888ddaccfe'
+DEFAULT_UPSTREAM = (
+    Path(__file__).resolve().parents[2] / 'third_party' / 'dreamerv3'
+)
+SCENE_ASSIGNMENT_FIELDS = ('scene','navmesh','scene_dataset_config','instruction',
+                           'taskir','skill_targets','spawn_center_xyz','task_variants')
+MIN_EFFECTIVE_TEACHER_BC_SCALE = 1e-4
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def write_or_verify_manifest(path, manifest):
+    """Compare the persisted JSON contract, including tuple-to-list conversion."""
+    path = Path(path)
+    serialized = json.dumps(manifest, ensure_ascii=False, indent=2) + '\n'
+    if path.exists():
+        saved = json.loads(path.read_text())
+        current = json.loads(serialized)
+        # Checkpoint cadence is an operational safety setting. It may change
+        # when host RAM is tight without changing the data/model contract.
+        if 'checkpoint_every_env_steps' in saved:
+            current['checkpoint_every_env_steps'] = saved[
+                'checkpoint_every_env_steps']
+        # BC scale and teacher sampling are tunable learner controls. They do
+        # not alter observation/action ABI, Replay alignment, or task labels.
+        # Keep those structural fields strict while allowing a continuation to
+        # change the strength of valid teacher supervision.
+        if 'teacher_bc' in saved and 'teacher_bc' in current:
+            for key in ('scale', 'target_sample_fraction',
+                        'min_teacher_rows_per_update'):
+                if key in saved['teacher_bc']:
+                    current['teacher_bc'][key] = saved['teacher_bc'][key]
+        if saved != current:
+            raise ValueError('resume experiment contract differs from saved manifest')
+        return
+    path.write_text(serialized)
+
+
+def verify_upstream(path):
+    path = Path(path).resolve()
+    lock = Path(__file__).resolve().parents[2] / 'deploy/dreamer/upstream_source.lock.json'
+    manifest = json.loads(lock.read_text())
+    if manifest['commit'] != UPSTREAM_COMMIT:
+        raise ValueError('upstream source manifest has a different commit')
+    for name, expected in manifest['files'].items():
+        source = path / name
+        if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != expected:
+            raise ValueError(f'pinned upstream source missing or modified: {name}')
+    return path
+
+
+def verify_frozen_holdout(path, training_seed, logdir, training_spec):
+    path = Path(path).resolve()
+    manifest_path = path / 'manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    expected = str(manifest.pop('frozen_sha256', ''))
+    payload = json.dumps(manifest, sort_keys=True, separators=(',', ':'),
+                         ensure_ascii=False).encode()
+    actual = hashlib.sha256(payload).hexdigest()
+    if actual != expected or not manifest.get('training_replay_excluded'):
+        raise ValueError('invalid or mutable frozen holdout manifest')
+    episodes = tuple(manifest.get('episodes', ()))
+    if (manifest.get('schema') != 'c3_frozen_observed_openloop'
+            or int(manifest.get('max_horizon', 0)) < 20 or not episodes):
+        raise ValueError('frozen holdout does not satisfy the open-loop protocol')
+    files = [str(row.get('file', '')) for row in episodes]
+    seeds = [row.get('episode_seed') for row in episodes]
+    if (len(set(files)) != len(files) or any(seed is None for seed in seeds)
+            or len(set(map(int,seeds))) != len(seeds)):
+        raise ValueError('frozen holdout files and episode seeds must be unique')
+    for row,relative in zip(episodes,files):
+        episode_path = (path / relative).resolve()
+        if (path not in episode_path.parents or not episode_path.is_file()
+                or file_sha256(episode_path) != str(row.get('sha256', ''))):
+            raise ValueError(f'frozen holdout episode hash mismatch: {relative}')
+    if int(manifest.get('seed', training_seed)) == int(training_seed):
+        raise ValueError('frozen holdout seed must differ from the training seed')
+    resolved_logdir = Path(logdir).resolve()
+    if (path == resolved_logdir or path in resolved_logdir.parents
+            or resolved_logdir in path.parents):
+        raise ValueError('training logdir must not contain or replace the frozen holdout')
+    excluded_scenes = set(map(str, training_spec.get('exclude_scene_ids', ())))
+    excluded_variants = set(map(
+        str, training_spec.get('exclude_task_variant_ids', ())))
+    leaked = [row for row in manifest.get('episodes', ())
+              if str(row.get('scene_id', '')) not in excluded_scenes
+              and str(row.get('variant_id', '')) not in excluded_variants]
+    if leaked:
+        raise ValueError(
+            f'frozen holdout conditions are present in training: {leaked[:3]}')
+    return dict(path=str(path), frozen_sha256=expected,
+                episodes=len(episodes),files_verified=len(episodes))
+
+
+def episode_worker_spec(spec, episode_index):
+    """Pin one episode to one scene so Habitat is recycled between assets."""
+    item=deepcopy(spec)
+    kwargs=item['kwargs']
+    schedule=tuple(kwargs.pop('scene_schedule',()))
+    if schedule:
+        assignment=deepcopy(schedule[int(episode_index)%len(schedule)])
+        variants=tuple(assignment.get('task_variants',()))
+        if variants:
+            occurrence=int(episode_index)//len(schedule)
+            assignment.update(deepcopy(dict(variants[occurrence%len(variants)])))
+            # The worker owns one episode and must not apply a second variant
+            # rotation inside the provider.
+            assignment['task_variants']=()
+        for name in SCENE_ASSIGNMENT_FIELDS:
+            if name in assignment:
+                kwargs[name]=assignment[name]
+        item['scene_assignment']=assignment
+        kwargs['episode_index_offset']=int(episode_index)
+    item['worker_episode_index']=int(episode_index)
+    return item
+
+
+def validate_frozen_observation_spaces(frozen_holdout, obs_space):
+    if frozen_holdout is None:
+        return
+    manifest = json.loads((Path(frozen_holdout['path'])/'manifest.json').read_text())
+    actual = {k:dict(dtype=v.dtype.str,shape=list(v.shape)) for k,v in obs_space.items()}
+    expected = manifest.get('observation_spaces')
+    if actual != expected:
+        mismatch = sorted(k for k in set(actual)|set(expected or {})
+                          if actual.get(k) != (expected or {}).get(k))
+        raise ValueError(f'frozen holdout observation ABI differs: {mismatch}; recollect before training')
+
+
+class WorkerEnv:
+    def __init__(self, python, spec, timeout=180, threads=1):
+        import elements
+        import numpy as np
+        self.timeout = timeout
+        self.worker_index = int(spec.get('worker_index',0))
+        self.python, self.spec, self.threads = python, deepcopy(spec), int(threads)
+        self.elements, self.np = elements, np
+        self.episode_index = 0
+        self.pending_initial = True
+        self.awaiting_description = False
+        self.deferred_command = None
+        self.process = self.conn = None
+        self.closed = False
+        self._spawn()
+        try:
+            description = self._receive()
+            self._accept_description(description, initial=True)
+            self.step_count = 0
+        except BaseException:
+            self.close()
+            raise
+
+    def _spawn(self):
+        spec = episode_worker_spec(self.spec,self.episode_index)
+        self.current_scene = spec.get('scene_assignment',{}).get(
+            'scene_id',spec['kwargs'].get('scene'))
+        self.conn, child = Pipe()
+        root = Path(__file__).resolve().parents[2]
+        env = dict(os.environ, PYTHONNOUSERSITE='1', OMP_NUM_THREADS=str(self.threads),
+                   OPENBLAS_NUM_THREADS=str(self.threads), MKL_NUM_THREADS=str(self.threads),
+                   PYTHONPATH=os.pathsep.join(map(str, [
+                       root / 'graph_scorer', root / 'graph_scorer/scripts'])))
+        try:
+            self.process = subprocess.Popen([self.python, str(Path(__file__).with_name('c3_dreamerv3_worker.py')),
+                '--fd', str(child.fileno()), '--spec', json.dumps(spec)],
+                pass_fds=(child.fileno(),), env=env)
+        except BaseException:
+            self.conn.close()
+            raise
+        finally:
+            child.close()
+
+    def _accept_description(self, description, *, initial):
+        observations = {k:self.elements.Space(self.np.dtype(dtype),shape)
+                        for k,(dtype,shape) in description['observations'].items()}
+        actions = dict(reset=self.elements.Space(bool),
+            plan=self.elements.Space(self.np.int32,(),0,description['max_plans']))
+        if not initial and (not same_spaces(observations,self.obs_space)
+                            or not same_spaces(actions,self.act_space)):
+            raise ValueError(f'worker {self.worker_index} changed spaces after scene rotation')
+        self.worker_info = description['worker']
+        if initial:
+            self.obs_space,self.act_space = observations,actions
+
+    def _receive(self):
+        if not self.conn.poll(self.timeout):
+            raise TimeoutError(
+                f'Habitat/GNN worker {self.worker_index} timed out after {self.timeout}s')
+        try:
+            status, value = self.conn.recv()
+        except EOFError as error:
+            code=self.process.poll()
+            raise RuntimeError(f'Habitat/GNN worker {self.worker_index} exited while '
+                f'loading or running scene {self.current_scene!r}; exit_code={code}') from error
+        if status != 'ok':
+            raise RuntimeError(f'Habitat/GNN worker {self.worker_index} failed in '
+                f'scene {self.current_scene!r}:\n{value}')
+        return value
+
+    def send(self, command):
+        if len(command) != 2 or command[0] != 'step':
+            raise ValueError('driver may only send step commands')
+        reset=bool(command[1]['reset'])
+        if reset and not self.pending_initial:
+            self._stop_process()
+            self.episode_index += 1
+            self._spawn()
+            # All workers are spawned in the driver's send phase. Their slow
+            # Habitat initialization therefore overlaps; receive validates the
+            # description before returning the new initial observation.
+            self.awaiting_description=True
+            self.deferred_command=command
+            return
+        self.conn.send(command)
+
+    def receive(self):
+        if self.awaiting_description:
+            description=self._receive()
+            self._accept_description(description,initial=False)
+            self.conn.send(self.deferred_command)
+            self.awaiting_description=False
+            self.deferred_command=None
+        result = self._receive()
+        self.pending_initial=False
+        self.step_count += 1
+        return result
+
+    def step(self, action):
+        self.send(('step', action))
+        return self.receive()
+
+    def observed_teacher_plan(self, *, seed, step):
+        """Query a collection-only policy without advancing Habitat."""
+        if self.awaiting_description or self.pending_initial:
+            raise ValueError('teacher plan requires the current observation')
+        self.conn.send(('teacher_plan', dict(seed=int(seed), step=int(step))))
+        return int(self._receive())
+
+    def _stop_process(self):
+        if self.process is None:
+            return
+        if self.process.poll() is None:
+            try:
+                self.conn.send(('close', None))
+                self.process.wait(timeout=5)
+            except (OSError, EOFError, subprocess.TimeoutExpired):
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+        self.conn.close()
+        self.process=self.conn=None
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self._stop_process()
+
+
+def _scene_pool(spec):
+    if 'worker_scenes' in spec and 'scene_manifest' in spec:
+        raise ValueError('use worker_scenes or scene_manifest, not both')
+    if 'worker_scenes' in spec:
+        pool = deepcopy(spec['worker_scenes'])
+    elif 'scene_manifest' in spec:
+        from c3_dreamerv3_scene_pool import load_scene_pool
+        pool = load_scene_pool(spec['scene_manifest'])
+    else:
+        pool = []
+    excluded_scenes = set(map(str, spec.get('exclude_scene_ids', ())))
+    excluded_variants = set(map(str, spec.get('exclude_task_variant_ids', ())))
+    known_scenes = {str(row.get('scene_id', '')) for row in pool}
+    known_variants = {str(variant.get('variant_id', ''))
+                      for row in pool for variant in row.get('task_variants', ())}
+    if not excluded_scenes.issubset(known_scenes):
+        raise ValueError('unknown excluded holdout scene')
+    if not excluded_variants.issubset(known_variants):
+        raise ValueError('unknown excluded holdout task variant')
+    result = []
+    for raw in pool:
+        if str(raw.get('scene_id', '')) in excluded_scenes:
+            continue
+        row = deepcopy(raw)
+        if row.get('task_variants'):
+            variants = [variant for variant in row['task_variants']
+                        if str(variant.get('variant_id', '')) not in excluded_variants]
+            if not variants:
+                raise ValueError(f"all task variants excluded for {row.get('scene_id')}")
+            row.update(deepcopy(variants[0]))
+            row['task_variants'] = variants
+        result.append(row)
+    return result
+
+
+def worker_specs(spec, count, gpu_count=1, gpu_offset=0, output_root=None):
+    """Shard every scene across stable workers and preserve deterministic resets."""
+    gpu_count, gpu_offset = int(gpu_count), int(gpu_offset)
+    if gpu_count < 1 or gpu_offset < 0:
+        raise ValueError('worker GPU count must be positive and offset nonnegative')
+    pool = _scene_pool(spec)
+    habitat = spec.get('qualification') == 'habitat_observed_exploration'
+    if habitat and count > 1 and len(pool) < count:
+        raise ValueError('parallel Habitat workers require at least one distinct scene per worker')
+    schedules = [[] for _ in range(count)]
+    # The scene loader already interleaves categories. Rotate the worker that
+    # receives each position in successive batches, otherwise a simple stride
+    # makes worker 0 receive every elevator and worker 2 every manipulation
+    # scene when there are four categories and four workers.
+    for offset,row in enumerate(pool):
+        batch,slot=divmod(offset,count)
+        schedules[(slot+batch)%count].append(row)
+    if pool:
+        scenes = [str(Path(row['scene']).resolve()) for row in pool]
+        if len(set(scenes)) != len(scenes):
+            raise ValueError('Habitat scene schedule must not contain duplicate scenes')
+    result = []
+    for index in range(count):
+        item = deepcopy(spec)
+        item.pop('worker_scenes', None)
+        item.pop('scene_manifest', None)
+        kwargs = item['kwargs']
+        if schedules[index]:
+            defaults = dict(instruction=kwargs.get('instruction','探索当前楼层'),
+                taskir=kwargs.get('taskir'),skill_targets=kwargs.get('skill_targets',()),
+                spawn_center_xyz=kwargs.get('spawn_center_xyz'),task_variants=())
+            schedule = []
+            for raw in schedules[index]:
+                assignment = deepcopy(defaults)
+                assignment.update(deepcopy(raw))
+                schedule.append(assignment)
+            assignment = schedule[0]
+            for name in SCENE_ASSIGNMENT_FIELDS:
+                if name in assignment:
+                    kwargs[name] = assignment[name]
+            kwargs['scene_schedule'] = schedule
+            item['scene_assignment'] = assignment
+            item['scene_schedule_ids'] = [row.get('scene_id',str(row['scene'])) for row in schedule]
+        if output_root is not None:
+            # Receipt files are experiment evidence. Keep them next to the
+            # checkpoint instead of mutating a shared immutable release tree.
+            kwargs['output'] = str(Path(output_root).resolve() /
+                                   f'worker_{index:03d}')
+        elif count > 1:
+            kwargs['output'] = str(Path(kwargs['output']) /
+                                   f'worker_{index:03d}')
+        if count > 1:
+            # Avoid worker 0 episode 1 reusing worker 1 episode 0's reset seed.
+            import numpy as np
+            kwargs['seed'] = int(np.random.SeedSequence(
+                [int(kwargs.get('seed', 20260909)),index]).generate_state(1)[0])
+        if habitat:
+            # Slurm exposes allocated GPUs as local ordinals. An offset of one
+            # reserves GPU 0 for JAX and places Habitat EGL contexts on later
+            # devices; offset zero remains available for smaller shared runs.
+            kwargs['gpu_device_id'] = gpu_offset + index % gpu_count
+        item['worker_index'] = index
+        result.append(item)
+    return result
+
+
+TEACHER_EVENT_ORDER = (
+    'HOLD', 'GOTO', 'OPEN', 'CLOSE', 'PRESS_BUTTON', 'PICK', 'PLACE',
+    'CLIMB_STAIRS', 'SELECT', 'FLOOR_TRANSITION', 'ENTER_BEHIND_DOOR',
+    'OTHER')
+
+
+class TeacherSequenceSelector:
+    """Stratify teacher sequences by rare event, then mix with ordinary replay."""
+    def __init__(self, replay, teacher_fraction, replay_context=0, seed=0):
+        import threading
+        import numpy as np
+        self.replay = replay
+        self.teacher_fraction = float(teacher_fraction)
+        self.replay_context = int(replay_context)
+        if (not math.isfinite(self.teacher_fraction)
+                or not 0.0 <= self.teacher_fraction <= 1.0):
+            raise ValueError('teacher sample fraction must be in [0, 1]')
+        if self.replay_context < 0:
+            raise ValueError('replay context must be nonnegative')
+        self.rng = np.random.default_rng(seed)
+        self.lock = threading.Lock()
+        self.event_keys = {event: [] for event in TEACHER_EVENT_ORDER}
+        self.other_keys = []
+        self.bucket = {}
+        self.indices = {}
+        self.teacher_count = 0
+
+    def __len__(self):
+        return len(self.bucket)
+
+    def __call__(self):
+        with self.lock:
+            if self.teacher_count and (
+                    not self.other_keys
+                    or self.rng.random() < self.teacher_fraction):
+                active = [self.event_keys[event] for event in TEACHER_EVENT_ORDER
+                          if self.event_keys[event]]
+                keys = active[int(self.rng.integers(0, len(active)))]
+            else:
+                if self.other_keys:
+                    keys = self.other_keys
+                else:
+                    active = [self.event_keys[event]
+                              for event in TEACHER_EVENT_ORDER
+                              if self.event_keys[event]]
+                    keys = active[int(self.rng.integers(0, len(active)))]
+            if not keys:
+                raise KeyError('teacher-aware selector is empty')
+            return keys[int(self.rng.integers(0, len(keys)))]
+
+    def __setitem__(self, key, stepids):
+        events = self._teacher_events(stepids)
+        with self.lock:
+            if key in self.bucket:
+                raise KeyError(f'duplicate replay item: {key}')
+            self.bucket[key] = events
+            if events:
+                self.teacher_count += 1
+                for event in events:
+                    self._append(event, key)
+            else:
+                self._append(None, key)
+
+    def __delitem__(self, key):
+        with self.lock:
+            events = self.bucket.pop(key)
+            if events:
+                self.teacher_count -= 1
+                for event in events:
+                    self._remove(event, key)
+            else:
+                self._remove(None, key)
+
+    def _append(self, event, key):
+        keys = self.other_keys if event is None else self.event_keys[event]
+        self.indices[(event, key)] = len(keys)
+        keys.append(key)
+
+    def _remove(self, event, key):
+        keys = self.other_keys if event is None else self.event_keys[event]
+        index = self.indices.pop((event, key))
+        last = keys.pop()
+        if index != len(keys):
+            keys[index] = last
+            self.indices[(event, last)] = index
+
+    def prioritize(self, stepids, priorities):
+        # Teacher-aware replay is an explicit sampling contract. Keep priority
+        # updates from the upstream agent as a no-op instead of silently changing
+        # the teacher-row fraction.
+        return None
+
+    def stats(self):
+        return dict(teacher_items=self.teacher_count,
+                    other_items=len(self.other_keys),
+                    event_items={event: len(self.event_keys[event])
+                                 for event in TEACHER_EVENT_ORDER},
+                    teacher_event_sampling='uniform_nonempty_event_then_uniform_item',
+                    teacher_sample_fraction=self.teacher_fraction,
+                    replay_context=self.replay_context)
+
+    def _teacher_events(self, stepids):
+        import elements
+        import numpy as np
+        rows = np.asarray(stepids)
+        resolved = []
+        for row in rows:
+            raw = row.tobytes()
+            chunkid = elements.UUID(raw[:-4])
+            index = int.from_bytes(raw[-4:], 'big')
+            chunk = self.replay.chunks.get(chunkid)
+            resolved.append((chunk, index) if (
+                chunk is not None and index < chunk.length) else (None, index))
+        events = set()
+        usable = False
+        for offset, row in enumerate(rows):
+            if offset < self.replay_context:
+                continue
+            chunk, index = resolved[offset]
+            if chunk is None:
+                continue
+            data = chunk.data
+            if 'teacher_mask' not in data:
+                continue
+            if not bool(data['teacher_mask'][index]):
+                continue
+            if 'is_last' in data and bool(data['is_last'][index]):
+                continue
+            usable = True
+            actions = self._plan_events(data, index)
+            events.update(actions)
+            if offset + 1 < len(resolved):
+                next_chunk, next_index = resolved[offset + 1]
+                if (next_chunk is not None
+                        and self._floor_changed(
+                            data, index, next_chunk.data, next_index)):
+                    events.add('FLOOR_TRANSITION')
+            if offset:
+                previous_chunk, previous_index = resolved[offset - 1]
+                if (previous_chunk is not None and 'GOTO' in actions
+                        and 'OPEN' in self._plan_events(
+                            previous_chunk.data, previous_index)):
+                    events.add('ENTER_BEHIND_DOOR')
+        if usable and not events:
+            events.add('OTHER')
+        return tuple(event for event in TEACHER_EVENT_ORDER if event in events)
+
+    @staticmethod
+    def _plan_events(data, index):
+        import numpy as np
+        required = {'plan', 'candidatevalid', 'candidates'}
+        if not required.issubset(data):
+            return set()
+        valid = np.asarray(data['candidatevalid'][index]).reshape(-1)
+        slot = int(np.asarray(data['plan'][index]).reshape(()))
+        if slot < 0 or slot >= len(valid) or valid[slot] <= .5:
+            return set()
+        packed = np.asarray(data['candidates'][index], np.float32).reshape(-1)
+        if packed.size % (len(valid) * 3):
+            return set()
+        width = packed.size // (len(valid) * 3)
+        if width < 12:
+            return set()
+        controls = packed.reshape(len(valid), 3, width)[slot]
+        actions = set()
+        for name, column in (('HOLD', 4), ('GOTO', 5), ('OPEN', 6),
+                             ('CLOSE', 7), ('PICK', 9), ('PLACE', 10),
+                             ('CLIMB_STAIRS', 11)):
+            if np.any(controls[:, column] > .5):
+                actions.add(name)
+        press = (controls[:, 8] > .5) & (controls[:, 1] > .5)
+        if press.any():
+            actions.add('PRESS_BUTTON')
+        if press.any() and 'graphnodes' in data:
+            nodes = np.asarray(data['graphnodes'][index], np.float32).reshape(-1)
+            if nodes.size % 70 == 0:
+                nodes = nodes.reshape(-1, 70)
+                targets = controls[press, 0].astype(np.int64)
+                targets = targets[(targets >= 0) & (targets < len(nodes))]
+                if len(targets) and np.any(nodes[targets, 58] > .5):
+                    actions.add('SELECT')
+        return actions
+
+    @staticmethod
+    def _floor_changed(data, index, next_data, next_index):
+        import numpy as np
+        if 'graphnodes' not in data or 'graphnodes' not in next_data:
+            return False
+        before = np.asarray(data['graphnodes'][index], np.float32).reshape(-1)
+        after = np.asarray(next_data['graphnodes'][next_index], np.float32).reshape(-1)
+        if before.size % 70 or after.size != before.size:
+            return False
+        before = before.reshape(-1, 70)[:3, 45]
+        after = after.reshape(-1, 70)[:3, 45]
+        return bool(np.any(np.abs(after - before) > 1e-6))
+
+
+def install_teacher_sequence_selector(replay, teacher_fraction, replay_context, seed):
+    selector = TeacherSequenceSelector(
+        replay, teacher_fraction, replay_context=replay_context, seed=seed)
+    for itemid, (chunkid, index) in list(replay.items.items()):
+        stepids = replay._getseq(chunkid, index, ['stepid'])['stepid']
+        selector[itemid] = stepids
+    replay.sampler = selector
+    stats = selector.stats()
+    if not stats['teacher_items']:
+        raise RuntimeError(
+            'teacher BC is enabled but no replay sequence contains a usable teacher row')
+    return stats
+
+
+class TrainRatioScheduler:
+    """Convert replayed transitions/env transition into optimizer update counts."""
+    def __init__(self, train_ratio, batch_steps):
+        self.updates_per_step = float(train_ratio) / int(batch_steps)
+        if not math.isfinite(self.updates_per_step) or self.updates_per_step <= 0:
+            raise ValueError('train_ratio must be finite and positive')
+        self.credit = 0.0
+
+    def step(self):
+        self.credit += self.updates_per_step
+        count = math.floor(self.credit + 1e-12)
+        self.credit -= count
+        return count
+
+
+def resolve_train_ratio(train_ratio, train_every, batch_size, batch_length):
+    batch_steps = int(batch_size) * int(batch_length)
+    if train_ratio is not None and train_every is not None:
+        raise ValueError('use --train-ratio or legacy --train-every, not both')
+    if train_every is not None:
+        if train_every <= 0:
+            raise ValueError('train_every must be positive')
+        return batch_steps / int(train_every), 'legacy_train_every'
+    # The former defaults (batch 8 x length 32, train every 4) replayed 64
+    # transitions per environment transition. Keep that calibration explicit.
+    return (64.0 if train_ratio is None else float(train_ratio)), 'train_ratio'
+
+
+def observed_prefill_actions(observation, seed, step):
+    """Choose diverse legal plans while ensuring rare observed skills enter replay."""
+    import numpy as np
+    valid = np.asarray(observation['candidatevalid']) > .5
+    batch, plans = valid.shape
+    candidates = np.asarray(observation['candidates'], np.float32).reshape(
+        batch, plans, 3, -1)
+    skills = candidates[..., 4:12]
+    skill_id = skills.argmax(-1)
+    present = skills.sum(-1) > .5
+    interaction = np.isin(skill_id, (2, 3, 4, 5, 6)) & present
+    nonhold = (skill_id != 0) & present
+    score = 100 * interaction.sum(-1) + 3 * nonhold.sum(-1)
+    selected = []
+    for worker in range(batch):
+        choices = np.flatnonzero(valid[worker])
+        if not len(choices):
+            raise ValueError(f'worker {worker} has no valid plan during prefill')
+        rng = np.random.default_rng([int(seed), int(step), worker])
+        preferred = choices[score[worker, choices] == score[worker, choices].max()]
+        # Keep broad behavior coverage while admitting the sparse facility and
+        # manipulation effects often enough for the replay to contain them.
+        pool = preferred if score[worker, preferred[0]] > 0 and rng.random() < .75 else choices
+        selected.append(rng.choice(pool))
+    return np.asarray(selected, np.int32)
+
+
+def validate_episode_horizon(spec, batch_length, replay_context):
+    """Reject episodes that can never produce one replay training sequence."""
+    if spec.get('qualification') != 'habitat_observed_exploration':
+        return
+    segments = int(spec.get('kwargs', {}).get('episode_segments', 0))
+    available = segments + 1  # reset observation plus one row per decision segment
+    required = int(batch_length) + int(replay_context)
+    if available < required:
+        raise ValueError(
+            f'episode_segments={segments} yields only {available} replay rows, '
+            f'but batch_length + replay_context requires {required}')
+
+
+def validate_replay_budget(steps, envs, batch_size, replay_length, prefill_steps):
+    """Ensure the requested run can reach this runner's replay warmup gate."""
+    rows_per_worker = int(steps) // int(envs)
+    possible_items = int(envs) * max(0, rows_per_worker - int(replay_length) + 1)
+    required_items = int(batch_size) * int(replay_length)
+    if int(steps) < int(prefill_steps):
+        raise ValueError(
+            f'steps={steps} cannot reach prefill_steps={prefill_steps}')
+    if possible_items < required_items:
+        raise ValueError(
+            f'steps={steps} across {envs} workers can create at most '
+            f'{possible_items} replay items, but training warmup requires '
+            f'{required_items}; increase steps')
+    return required_items
+
+
+def validate_training_progress(report, min_new_updates):
+    """Make Slurm dependencies fail closed when collection never trains."""
+    minimum = int(min_new_updates)
+    if int(report.get('new_updates', 0)) < minimum:
+        raise RuntimeError(
+            f'Dreamer learner made {report.get("new_updates", 0)} new updates; '
+            f'at least {minimum} required')
+    if minimum and not float(report.get('gnn_parameter_update_l2', 0.0)) > 0.0:
+        raise RuntimeError('Dreamer learner did not update the observation encoder')
+    teacher = report.get('teacher_bc', {})
+    scale = float(teacher.get('scale', 0.0))
+    if scale > 0.0:
+        audited = int(teacher.get('audited_updates', 0))
+        new_updates = int(report.get('new_updates', 0))
+        if not audited:
+            raise RuntimeError(
+                'teacher BC was enabled but no completed update exposed BC metrics')
+        # The pinned JAX wrapper returns metrics asynchronously, so at most the
+        # final update can still be in flight when the driver stops.
+        if audited < max(1, new_updates - 1):
+            raise RuntimeError(
+                f'teacher BC audited only {audited}/{new_updates} new updates')
+        minimum_rows = int(teacher.get('min_teacher_rows_per_update', 0))
+        total = float(teacher.get('total_teacher_rows', 0.0))
+        required = minimum_rows * audited
+        if total < required:
+            raise RuntimeError(
+                f'teacher BC sampled {total:g} teacher rows across {audited} '
+                f'audited updates; at least {required} required')
+
+
+def validate_teacher_bc_options(
+        scale, min_teacher_rows_per_update, teacher_sample_fraction=0.5):
+    """Keep an enabled BC run from silently degrading to ordinary Dreamer."""
+    scale = float(scale)
+    minimum = int(min_teacher_rows_per_update)
+    teacher_sample_fraction = float(teacher_sample_fraction)
+    if not math.isfinite(scale) or scale < 0.0:
+        raise ValueError('teacher BC scale must be finite and nonnegative')
+    if minimum < 0:
+        raise ValueError('minimum teacher rows per update must be nonnegative')
+    if (not math.isfinite(teacher_sample_fraction)
+            or not 0.0 <= teacher_sample_fraction <= 1.0):
+        raise ValueError('teacher sample fraction must be in [0, 1]')
+    if scale > 0.0 and scale < MIN_EFFECTIVE_TEACHER_BC_SCALE:
+        raise ValueError(
+            'positive teacher BC scale is below the effective minimum '
+            f'{MIN_EFFECTIVE_TEACHER_BC_SCALE:g}; use 0 for audit-disabled '
+            'runs or a real BC weight for teacher training')
+    if scale > 0.0 and minimum < 1:
+        raise ValueError(
+            'positive teacher BC scale requires at least one teacher row per update')
+    if scale > 0.0 and teacher_sample_fraction <= 0.0:
+        raise ValueError(
+            'positive teacher BC scale requires a positive teacher sample fraction')
+    if scale == 0.0 and minimum:
+        raise ValueError(
+            'minimum teacher rows per update requires positive teacher BC scale')
+
+
+def validate_teacher_replay_schema(replay, enabled):
+    """Audit restored chunks before an enabled BC learner starts updating."""
+    if not enabled:
+        return dict(chunks=0, rows=0, teacher_rows=0,
+                    teacher_actionable_rows=0,
+                    teacher_terminal_or_padding_rows=0)
+    import numpy as np
+    chunks = rows = teacher_rows = teacher_actionable = teacher_terminal = 0
+    for chunk in replay.chunks.values():
+        if not chunk.data or not chunk.length:
+            continue
+        chunks += 1
+        rows += int(chunk.length)
+        if 'teacher_mask' not in chunk.data:
+            raise RuntimeError(
+                'teacher BC is enabled but restored Replay has a chunk without '
+                'teacher_mask; rebuild the Replay from source data')
+        mask = np.asarray(chunk.data['teacher_mask'][:chunk.length])
+        if mask.shape != (chunk.length,) or mask.dtype != np.bool_:
+            raise RuntimeError(
+                'Replay teacher_mask must be one scalar bool per transition')
+        required = ('is_last', 'plan', 'candidatevalid')
+        missing = [key for key in required if key not in chunk.data]
+        if missing:
+            raise RuntimeError(
+                f'teacher Replay chunk is missing alignment fields: {missing}')
+        is_last = np.asarray(chunk.data['is_last'][:chunk.length])
+        plan = np.asarray(chunk.data['plan'][:chunk.length])
+        valid = np.asarray(chunk.data['candidatevalid'][:chunk.length])
+        if is_last.shape != (chunk.length,) or plan.shape != (chunk.length,):
+            raise RuntimeError(
+                'teacher Replay boundary flags and plans must be scalar per row')
+        if valid.ndim != 2 or valid.shape[0] != chunk.length:
+            raise RuntimeError(
+                'teacher Replay candidatevalid must be one plan mask per row')
+        actionable = mask & ~is_last.astype(bool)
+        selected = plan[actionable].astype(np.int64)
+        if (selected.size and ((selected < 0).any()
+                or (selected >= valid.shape[1]).any()
+                or (valid[np.flatnonzero(actionable), selected] <= .5).any())):
+            raise RuntimeError(
+                'teacher Replay contains an out-of-range, illegal, or '
+                'misaligned teacher action')
+        teacher_rows += int(mask.sum())
+        teacher_actionable += int(actionable.sum())
+        teacher_terminal += int((mask & is_last.astype(bool)).sum())
+    if not teacher_actionable:
+        raise RuntimeError(
+            'teacher BC is enabled but restored Replay contains no actionable '
+            'teacher rows')
+    return dict(chunks=chunks, rows=rows, teacher_rows=teacher_rows,
+                teacher_actionable_rows=teacher_actionable,
+                teacher_terminal_or_padding_rows=teacher_terminal)
+
+
+def validate_teacher_training_batch(batch, enabled):
+    """Give a direct error instead of an opaque compiled-agent key mismatch."""
+    if enabled and 'teacher_mask' not in batch:
+        raise RuntimeError(
+            'teacher BC is enabled but sampled Replay batch has no teacher_mask')
+
+
+class DecisionDataGuard:
+    """Catch unavailable actions, independently of the actor choosing HOLD."""
+    def __init__(self, limit=20):
+        self.limit = int(limit)
+        self.streaks = {}
+        self.maximum = 0
+
+    def check(self, row, worker):
+        import numpy as np
+        if bool(row['is_first']) or bool(row['is_last']):
+            self.streaks[worker] = 0
+            return
+        valid = np.asarray(row['candidatevalid']) > .5
+        if not valid.any():
+            raise RuntimeError(f'worker {worker}: no legal joint plan')
+        candidates = np.asarray(row['candidates']).reshape(len(valid),3,-1)
+        skills = candidates[valid,:,4:12]
+        active = skills.sum(-1) > .5
+        only_hold = bool(np.all((skills.argmax(-1)==0) | ~active))
+        self.streaks[worker] = self.streaks.get(worker,0)+1 if only_hold else 0
+        self.maximum = max(self.maximum,self.streaks[worker])
+        if self.streaks[worker] >= self.limit:
+            raise RuntimeError(f'worker {worker}: unfinished task has only HOLD for '
+                               f'{self.streaks[worker]} consecutive menus; audit environment data')
+
+
+def validate_training_metrics(metrics, teacher_bc_scale=0.0):
+    """Fail immediately when an update leaves the sampled policy support."""
+    if not all(math.isfinite(float(value)) for value in metrics.values()):
+        raise FloatingPointError('nonfinite Dreamer training metric')
+    policy_loss = abs(float(metrics.get('loss/policy', 0.0)))
+    if policy_loss > 1e6:
+        raise FloatingPointError(
+            f'Dreamer policy loss exceeded stability limit: {policy_loss}')
+    invalid_rate = float(metrics.get('imag/invalid_action_rate', 0.0))
+    if invalid_rate != 0.0:
+        raise FloatingPointError(
+            f'imagined action escaped its sampling mask: {invalid_rate}')
+    if float(teacher_bc_scale) > 0.0 and metrics:
+        required = ('bc/loss', 'bc/teacher_count', 'bc/accuracy',
+                    'bc/valid_teacher_fraction')
+        missing = [key for key in required if key not in metrics]
+        if missing:
+            raise RuntimeError(
+                f'teacher BC metrics missing from learner update: {missing}')
+        if float(metrics['bc/teacher_count']) < 0.0:
+            raise FloatingPointError('teacher BC row count cannot be negative')
+        if float(metrics['bc/loss']) < 0.0:
+            raise FloatingPointError('teacher BC loss cannot be negative')
+        probability_tolerance = 1e-6
+        for key in ('bc/accuracy', 'bc/valid_teacher_fraction'):
+            value = float(metrics[key])
+            # Reductions are emitted as float32. A mathematically exact ratio
+            # can therefore land a few ULPs outside [0, 1] (for example,
+            # 1.000000119). Keep rejecting real contract violations while
+            # accepting that harmless representation error.
+            if not (-probability_tolerance <= value
+                    <= 1.0 + probability_tolerance):
+                raise FloatingPointError(f'{key} must be in [0, 1]: {value}')
+        if (float(metrics['bc/teacher_count']) > 0.0
+                and float(metrics['bc/valid_teacher_fraction']) < 1.0 - 1e-6):
+            raise RuntimeError(
+                'teacher Replay contains an out-of-range, illegal, or '
+                'misaligned teacher action')
+
+
+def audit_trajectory_diversity(worker_specs, segment_limit=10, atol=1e-5):
+    """Reject duplicated first decision-segment trajectories across workers."""
+    import numpy as np
+    def summarize(points):
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+        if not len(points):
+            raise ValueError('trajectory receipt contains no points')
+        path_length = (np.linalg.norm(np.diff(points, axis=0), axis=1).sum()
+                       if len(points) > 1 else 0.0)
+        # Habitat can emit a different number of repeated physics samples for
+        # otherwise comparable segments. Fixed-size geometry keeps the audit
+        # meaningful instead of silently skipping every unequal-shape pair.
+        return np.concatenate((points[0], points[-1], [path_length]))
+    tracks = []
+    for spec in worker_specs:
+        path = Path(spec['kwargs']['output']) / 'execution_receipts.jsonl'
+        if not path.is_file():
+            raise FileNotFoundError(f'trajectory audit receipt missing: {path}')
+        segments = {}
+        for line in path.read_text().splitlines():
+            row = json.loads(line)
+            key = (row['episode_id'], int(row['physics_tick_begin']))
+            segments.setdefault(key, {})[row['robot_id']] = row['points_xyz']
+            if len(segments) >= segment_limit and all(len(x) >= 3 for x in segments.values()):
+                break
+        values = []
+        for robots in list(segments.values())[:segment_limit]:
+            if len(robots) >= 3:
+                values.append(np.concatenate(
+                    [summarize(robots[name]) for name in sorted(robots)]))
+        if not values:
+            raise ValueError(f'trajectory audit found no complete three-robot segment: {path}')
+        tracks.append(values)
+    comparisons, duplicates, minimum_rms = 0, [], None
+    for left in range(len(tracks)):
+        for right in range(left + 1, len(tracks)):
+            common = min(len(tracks[left]), len(tracks[right]), segment_limit)
+            for segment in range(common):
+                a, b = tracks[left][segment], tracks[right][segment]
+                comparisons += 1
+                rms = float(np.sqrt(np.mean(np.square(a - b))))
+                minimum_rms = rms if minimum_rms is None else min(minimum_rms, rms)
+                if np.allclose(a, b, rtol=0.0, atol=atol):
+                    duplicates.append(dict(left=left, right=right, segment=segment, rms=rms))
+    if duplicates:
+        raise RuntimeError(f'duplicate worker trajectories detected: {duplicates[:3]}')
+    if len(tracks) > 1 and not comparisons:
+        raise RuntimeError('worker trajectory diversity audit made no comparisons')
+    return dict(passed=True, workers=len(tracks), first_segments=segment_limit,
+                comparisons=comparisons, minimum_pair_rms=minimum_rms,
+                tolerance=atol)
+
+
+def parameter_devices(agent, expected):
+    devices = {device for value in agent.params.values() for device in value.devices()}
+    if not devices or any(device.platform != expected for device in devices):
+        raise RuntimeError(f'learner parameters must reside on {expected}: {devices}')
+    return [dict(id=d.id, platform=d.platform, kind=d.device_kind)
+            for d in sorted(devices, key=lambda d: d.id)]
+
+
+def same_spaces(left, right):
+    # elements 3.19.1 Space.__eq__ returns a tuple; do not use dict equality.
+    import numpy as np
+    return left.keys() == right.keys() and all(
+        left[k].dtype == right[k].dtype and left[k].shape == right[k].shape
+        and np.array_equal(left[k].low, right[k].low)
+        and np.array_equal(left[k].high, right[k].high) for k in left)
+
+
+def train(args):
+    # Configure before importing JAX or any upstream module. CUDA cannot silently
+    # fall back to CPU, and leave GPU memory available for Habitat renderers.
+    if args.nondeterministic_gpu and args.platform != 'cuda':
+        raise ValueError('--nondeterministic-gpu requires --platform cuda')
+    os.environ['JAX_PLATFORMS'] = 'cuda' if args.platform == 'cuda' else 'cpu'
+    os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
+    upstream = verify_upstream(args.upstream)
+    sys.path.insert(0, str(upstream))
+    import elements
+    import embodied
+    import numpy as np
+    import portal
+    from ruamel.yaml import YAML
+    from c3_dreamerv3_graph_agent import GraphAgent as Agent
+    from c3_dreamerv3_parallel import ParallelHabitatDriver
+    from graph_scorer.c3.world_model.agentic_skills import (
+        GLOBAL_SKILL_ORDER, ROBOT_PROFILES)
+    from dreamerv3.main import make_replay, make_stream
+
+    logdir = Path(args.logdir).resolve()
+    logdir.mkdir(parents=True, exist_ok=True)
+    spec = json.loads(Path(args.worker_spec).read_text())
+    if spec.get('qualification') not in ('habitat_observed_exploration', 'contract_test_only'):
+        raise ValueError('worker spec must explicitly identify its qualification')
+    if spec['qualification'] == 'contract_test_only' and not args.allow_contract_test:
+        raise ValueError('test fixture is not a Habitat experiment; pass --allow-contract-test explicitly')
+    configs = YAML(typ='safe').load((upstream / 'dreamerv3/configs.yaml').read_text())
+    validate_teacher_bc_options(
+        args.teacher_bc_scale, args.min_teacher_rows_per_update,
+        args.teacher_sample_fraction)
+    teacher_bc_enabled = args.teacher_bc_scale > 0.0
+    train_ratio, ratio_source = resolve_train_ratio(
+        args.train_ratio, args.train_every, args.batch_size, args.batch_length)
+    batch_steps = args.batch_size * args.batch_length
+    target_updates_per_env_step = train_ratio / batch_steps
+    config = elements.Config(configs['defaults']).update(configs[args.size])
+    # Profiler is an Agent option with an upstream dataclass default but is not
+    # present in configs.yaml, whose immutable update() rejects unknown keys.
+    # Materialize it before applying the rest of the run overrides.
+    nested_config = dict(config)
+    nested_config['jax'] = dict(config.jax)
+    nested_config['jax']['profiler'] = False
+    if teacher_bc_enabled:
+        nested_config['agent'] = dict(config.agent)
+        nested_config['agent']['teacher_bc_scale'] = args.teacher_bc_scale
+    if args.nondeterministic_gpu:
+        # XLA otherwise lowers graph scatter-add to hundreds of thousands of
+        # serialized GPU iterations per update. This changes reduction order;
+        # keep it explicit in the saved config and experiment manifest.
+        nested_config['jax']['deterministic'] = False
+    config = elements.Config(nested_config)
+    config = config.update(logdir=str(logdir), batch_size=args.batch_size,
+        batch_length=args.batch_length, report_length=args.batch_length,
+        **{'replay.size': args.replay_size, 'replay.chunksize': 64,
+           'jax.platform': args.platform, 'jax.prealloc': False,
+           # The pinned upstream enables a 20-update CUPTI trace at update 100
+           # by default. On the HPC CUDA stack this floods the log, stalls the
+           # learner, and can terminate the process with SIGSEGV. Profiling is
+           # diagnostic instrumentation and must stay off in formal training.
+           'jax.profiler': False,
+           'jax.compute_dtype': 'float32' if args.platform == 'cpu' else 'bfloat16',
+           'run.envs': args.envs, 'run.train_ratio': train_ratio,
+           'agent.imag_length': args.imag_length,
+           'agent.imag_last': args.imag_last, 'seed': args.seed})
+    frozen_holdout = (verify_frozen_holdout(
+        args.frozen_holdout, args.seed, logdir, spec)
+        if args.frozen_holdout else None)
+    if args.steps >= 100000 and frozen_holdout is None:
+        print(
+            'Warning: continuing a 100k run without a frozen holdout; '
+            'formal holdout evaluation remains unavailable.',
+            file=sys.stderr)
+    validate_episode_horizon(spec, config.batch_length, config.replay_context)
+    replay_length = int(config.batch_length) + int(config.replay_context)
+    required_replay_items = validate_replay_budget(
+        args.steps, args.envs, config.batch_size, replay_length, args.prefill_steps)
+    specs = worker_specs(spec, args.envs, args.worker_gpus,
+                         args.worker_gpu_offset,
+                         output_root=logdir / 'habitat_workers')
+    scheduled_scene_ids = [scene_id for item in specs
+                           for scene_id in item.get('scene_schedule_ids',())]
+    semantic_defaults = dict(semantic_miss_probability=.15,
+        semantic_position_std_m=.08,semantic_confidence_mean=.85,
+        semantic_confidence_std=.08,semantic_max_delay_segments=2,
+        semantic_stale_after_segments=8)
+    semantic_noise = {name:spec.get('kwargs',{}).get(name,value)
+                      for name,value in semantic_defaults.items()}
+    manifest = dict(upstream_commit=UPSTREAM_COMMIT,
+                    encoder='heterograph_with_observed_candidate_context',
+                    decoder='bernoulli_masks_with_active_node_reconstruction',
+                    action='joint_plan_identity_and_physical_semantics',
+                    global_skill_order=[skill.value for skill in GLOBAL_SKILL_ORDER],
+                    robot_skill_support={name:[skill.value for skill in GLOBAL_SKILL_ORDER
+                                               if skill in profile['supports']]
+                                         for name,profile in ROBOT_PROFILES.items()},
+                    worker_spec=spec, size=args.size, seed=args.seed,
+                    workers=specs, num_envs=args.envs, worker_threads=args.worker_threads,
+                    worker_gpus=args.worker_gpus,
+                    worker_gpu_offset=args.worker_gpu_offset,
+                    train_ratio=train_ratio, train_ratio_source=ratio_source,
+                    batch_steps=batch_steps,
+                    target_updates_per_env_step=target_updates_per_env_step,
+                    imag_length=args.imag_length,
+                    imag_last=args.imag_last,
+                    platform=args.platform,
+                    jax_profiler=False,
+                    checkpoint_every_env_steps=args.save_every,
+                    prefill_steps=args.prefill_steps,
+                    min_new_updates=args.min_new_updates,
+                    replay_length=replay_length,
+                    required_replay_items=required_replay_items,
+                    scene_curriculum=dict(total=len(scheduled_scene_ids),
+                        unique=len(set(scheduled_scene_ids)),ids=scheduled_scene_ids,
+                        assignment='round_robin_episode_rotation'),
+                    semantic_observation=dict(
+                        source='c3_noisy_simulator_semantics',
+                        direct_annotation_pose_exposed=False,parameters=semantic_noise),
+                    action_proposal=dict(
+                        max_atoms_per_robot=int(spec.get('kwargs',{}).get(
+                            'max_atoms_per_robot',8)),
+                        frontier_min_cluster_size=int(spec.get('kwargs',{}).get(
+                            'frontier_min_cluster_size',2)),
+                        rgbd_pixel_stride=int(spec.get('kwargs',{}).get(
+                            'rgbd_pixel_stride',4)),
+                        priority='coalition_then_interaction_then_shortest_route',
+                        hard_legality_authority='PlanningSnapshot',
+                        frontier_endpoint_observation='face_patch_and_four_rgbd_views_3p6_seconds',
+                        frontier_approach_tolerance_m=.6,
+                        body_clearance='body_radius_minus_baked_navmesh_radius',
+                        macro_route_progress='continue_after_executed_prefix',
+                        search_spawn='target_floor_and_island_off_target',
+                        exploration_spawn='largest_navmesh_island_body_safe'),
+                    scope='upstream RSSM + imagination + actor critic; no Q8 scalarizer',
+                    reward='dimensionless_clipped_components',
+                    coverage='shared_navmesh_support_and_each_floor_threshold',
+                    max_unfinished_all_hold_menus=20,
+                    temporal_discount='per decision segment, not per physical second')
+    if teacher_bc_enabled:
+        manifest['teacher_bc'] = dict(
+            scale=args.teacher_bc_scale,
+            min_teacher_rows_per_update=args.min_teacher_rows_per_update,
+            target_sample_fraction=args.teacher_sample_fraction,
+            teacher_event_sampling='uniform_nonempty_event_then_uniform_item',
+            source_key='teacher_mask',
+            online_rows_are_teacher=False,
+            audit='cumulative_rows_per_completed_metric_update')
+    manifest['frozen_holdout'] = frozen_holdout
+    if args.nondeterministic_gpu:
+        manifest['jax_deterministic'] = False
+    manifest['prefill_behavior'] = (
+        '75_percent_observed_skill_priority_then_uniform_valid_plan')
+    manifest_path = logdir / 'integration.json'
+    write_or_verify_manifest(manifest_path, manifest)
+    if (logdir / 'config.yaml').exists():
+        saved_config = elements.Config.load(str(logdir / 'config.yaml'))
+        # Teacher BC strength is an intentional continuation knob. Keep the
+        # observation/action ABI, world-model shape, seed, and optimizer
+        # contract strict while allowing this supervised auxiliary weight to
+        # be tuned without creating a fresh experiment directory.
+        saved_config = saved_config.update(
+            **{'agent.teacher_bc_scale': config.agent.teacher_bc_scale})
+        if saved_config != config:
+            raise ValueError('resume config differs; use a new output directory')
+    config.save(str(logdir / 'config.yaml'))
+    portal.setup()
+    import jax
+    expected = 'gpu' if args.platform == 'cuda' else 'cpu'
+    devices = jax.devices(expected)
+    if not devices or any(d.platform != expected for d in devices):
+        raise RuntimeError(f'requested learner backend unavailable: {args.platform}')
+    if (args.platform == 'cuda' and
+            args.worker_gpu_offset + args.worker_gpus > len(devices)):
+        raise RuntimeError(
+            f'worker GPU range [{args.worker_gpu_offset}, '
+            f'{args.worker_gpu_offset + args.worker_gpus}) exceeds '
+            f'{len(devices)} visible devices')
+    workers = []
+    replay = driver = None
+    try:
+        # Only launches isolated interpreters from threads; Habitat itself never
+        # runs inside learner threads. Collect all futures for reliable cleanup.
+        with ThreadPoolExecutor(max_workers=args.envs) as pool:
+            futures = [pool.submit(WorkerEnv,args.worker_python,item,
+                                  args.worker_timeout,args.worker_threads) for item in specs]
+            errors = []
+            for future in futures:
+                try:
+                    workers.append(future.result())
+                except BaseException as error:
+                    errors.append(error)
+            if errors:
+                raise errors[0]
+        env = workers[0]
+        for worker in workers[1:]:
+            if not same_spaces(worker.obs_space, env.obs_space) or not same_spaces(worker.act_space, env.act_space):
+                raise ValueError('parallel workers must share observation/action spaces')
+        obs_space = {k: v for k, v in env.obs_space.items() if not k.startswith('log/')}
+        validate_frozen_observation_spaces(frozen_holdout,obs_space)
+        act_space = {k: v for k, v in env.act_space.items() if k != 'reset'}
+        agent = Agent(obs_space, act_space, elements.Config(**config.agent,
+            logdir=config.logdir, seed=config.seed, jax=config.jax,
+            batch_size=config.batch_size, batch_length=config.batch_length,
+            replay_context=config.replay_context, report_length=config.report_length,
+            replica=0, replicas=1))
+        replay = make_replay(config, 'replay')
+        step, updates = elements.Counter(), elements.Counter()
+        cp = elements.Checkpoint(elements.Path(str(logdir / 'ckpt')))
+        cp.agent, cp.replay, cp.step, cp.updates = agent, replay, step, updates
+        cp.load_or_save()
+        teacher_replay_start = validate_teacher_replay_schema(
+            replay, teacher_bc_enabled)
+        teacher_sampler_start = (install_teacher_sequence_selector(
+            replay, args.teacher_sample_fraction, config.replay_context, args.seed)
+            if teacher_bc_enabled else None)
+        learner_devices = parameter_devices(agent, expected)
+        (logdir/'runtime.json').write_text(json.dumps(dict(
+            learner_devices=learner_devices, workers=[w.worker_info for w in workers],
+            num_envs=args.envs, collect='batched_send_then_receive',
+            worker_gpus=args.worker_gpus,
+            worker_gpu_offset=args.worker_gpu_offset,
+            train_ratio=train_ratio, batch_steps=batch_steps,
+            target_updates_per_env_step=target_updates_per_env_step,
+            teacher_bc=dict(
+                enabled=teacher_bc_enabled,
+                scale=args.teacher_bc_scale,
+                min_teacher_rows_per_update=args.min_teacher_rows_per_update,
+                target_sample_fraction=args.teacher_sample_fraction,
+                replay_start=teacher_replay_start,
+                sampler=teacher_sampler_start)),indent=2)+'\n')
+        encoder_before = {k:np.asarray(jax.device_get(v)).copy()
+                          for k,v in agent.params.items() if k.startswith('enc/')}
+        # Upstream driver aligns obs_t/action_t/reward_t and resets RSSM at is_first.
+        driver = ParallelHabitatDriver(workers)
+        data_guard = DecisionDataGuard()
+        def check_data(row, worker):
+            try:
+                data_guard.check(row,worker)
+            except RuntimeError as error:
+                (logdir/'data_failure.json').write_text(json.dumps(dict(
+                    step=int(step),worker=int(worker),reason=str(error)),indent=2)+'\n')
+                raise
+        driver.on_step(check_data)
+        driver.on_step(lambda row, worker: step.increment())
+        def add_replay(row, worker):
+            if teacher_bc_enabled:
+                # This is training-only metadata. Copy the transition so the
+                # environment observation and the actor policy ABI stay fixed.
+                row = dict(row, teacher_mask=np.bool_(False))
+            replay.add(row, worker)
+        driver.on_step(add_replay)
+        stream = iter(agent.stream(make_stream(config, replay, 'train')))
+        carry = [agent.init_train(config.batch_size)]
+        scheduler = TrainRatioScheduler(train_ratio, batch_steps)
+        eligible_env_steps = [0]
+        max_abs_policy_loss = [0.0]
+        max_imag_invalid_action_rate = [0.0]
+        teacher_bc_audit = dict(
+            audited_updates=0, total_teacher_rows=0.0,
+            weighted_loss=0.0, weighted_accuracy=0.0,
+            weighted_valid_fraction=0.0, zero_teacher_updates=0)
+        metrics_path = logdir / 'training_metrics.jsonl'
+        def update(row, worker):
+            if int(step) < args.prefill_steps:
+                return
+            if len(replay) < required_replay_items:
+                return
+            eligible_env_steps[0] += 1
+            for _ in range(scheduler.step()):
+                batch = next(stream)
+                validate_teacher_training_batch(batch, teacher_bc_enabled)
+                carry[0], outs, metrics = agent.train(carry[0], batch)
+                if 'replay' in outs:
+                    replay.update(outs['replay'])
+                scalar = {k: float(np.asarray(v)) for k, v in metrics.items()
+                          if np.asarray(v).shape == ()}
+                validate_training_metrics(scalar, args.teacher_bc_scale)
+                max_abs_policy_loss[0] = max(
+                    max_abs_policy_loss[0], abs(scalar.get('loss/policy', 0.0)))
+                max_imag_invalid_action_rate[0] = max(
+                    max_imag_invalid_action_rate[0],
+                    scalar.get('imag/invalid_action_rate', 0.0))
+                if teacher_bc_enabled and 'bc/teacher_count' in scalar:
+                    count = scalar['bc/teacher_count']
+                    teacher_bc_audit['audited_updates'] += 1
+                    teacher_bc_audit['total_teacher_rows'] += count
+                    teacher_bc_audit['weighted_loss'] += scalar['bc/loss'] * count
+                    teacher_bc_audit['weighted_accuracy'] += (
+                        scalar['bc/accuracy'] * count)
+                    teacher_bc_audit['weighted_valid_fraction'] += (
+                        scalar['bc/valid_teacher_fraction'] * count)
+                    teacher_bc_audit['zero_teacher_updates'] += int(count == 0.0)
+                updates.increment()
+                with metrics_path.open('a') as f:
+                    f.write(json.dumps(dict(step=int(step), updates=int(updates),
+                        eligible_env_steps=eligible_env_steps[0], train_ratio=train_ratio,
+                        target_updates_per_env_step=target_updates_per_env_step,
+                        teacher_bc_scale=args.teacher_bc_scale,
+                        min_teacher_rows_per_update=(
+                            args.min_teacher_rows_per_update),
+                        **scalar)) + '\n')
+        driver.on_step(update)
+        driver.reset(agent.init_policy)
+        def policy(carry, obs):
+            carry, actions, outputs = agent.policy(carry, obs, mode='train')
+            if int(step) < args.prefill_steps:
+                # Bootstrap with observed valid joint plans so padding cannot
+                # consume the initial replay. This is behavior exploration,
+                # not an oracle mask injected into imagined future states.
+                actions = {'plan': observed_prefill_actions(obs, args.seed, int(step))}
+                contexts = np.asarray(obs['candidatecontext'], np.float32).reshape(
+                    len(actions['plan']), -1,
+                    carry[-1]['_semantic'][0].shape[-1])
+                semantic = contexts[np.arange(len(actions['plan'])), actions['plan']]
+                # Keep the RSSM carry equal to the plan Habitat receives and
+                # attach that plan's observed physical meaning for next state.
+                import jax
+                previous = {
+                    'plan': [jax.device_put(value, carry[-1]['plan'][i].sharding)
+                             for i, value in enumerate(actions['plan'])],
+                    '_semantic': [
+                        jax.device_put(value, carry[-1]['_semantic'][i].sharding)
+                        for i, value in enumerate(semantic)]}
+                carry = (*carry[:3], previous)
+            return carry, actions, outputs
+        started = time.monotonic()
+        start_step = int(step)
+        start_updates = int(updates)
+        next_save = (start_step // args.save_every + 1) * args.save_every
+        while int(step) < args.steps:
+            # Longer driver windows keep the next Habitat segment in flight
+            # across most learner callbacks instead of draining the pipeline
+            # for every ten aggregate environment transitions.
+            driver_window = max(10,args.envs * 10)
+            driver(policy,steps=min(driver_window,args.steps-int(step)))
+            print(f'C3 DreamerV3: steps={int(step)} updates={int(updates)}', flush=True)
+            if int(step) >= next_save:
+                cp.save()
+                next_save = (int(step) // args.save_every + 1) * args.save_every
+        # Large JAX graphs can temporarily exceed host RAM while pickling a
+        # checkpoint. Long continuation runs may deliberately defer this write
+        # and keep collecting/training; metrics and replay remain durable.
+        if not args.no_final_save:
+            cp.save()
+        new_steps = int(step) - start_step
+        new_updates = int(updates) - start_updates
+        actual_updates_per_env_step = new_updates/new_steps if new_steps else None
+        actual_updates_per_eligible_env_step = (new_updates/eligible_env_steps[0]
+                                                if eligible_env_steps[0] else None)
+        actual_train_ratio = (actual_updates_per_env_step*batch_steps
+                              if actual_updates_per_env_step is not None else None)
+        actual_train_ratio_eligible = (actual_updates_per_eligible_env_step*batch_steps
+                                       if actual_updates_per_eligible_env_step is not None else None)
+        trajectory_audit = (audit_trajectory_diversity(specs)
+                            if spec['qualification'] == 'habitat_observed_exploration'
+                            else None)
+        teacher_rows = teacher_bc_audit['total_teacher_rows']
+        audited_bc_updates = teacher_bc_audit['audited_updates']
+        teacher_loss = (teacher_bc_audit['weighted_loss'] / teacher_rows
+                        if teacher_rows else None)
+        teacher_accuracy = (teacher_bc_audit['weighted_accuracy'] / teacher_rows
+                            if teacher_rows else None)
+        teacher_valid_fraction = (
+            teacher_bc_audit['weighted_valid_fraction'] / teacher_rows
+            if teacher_rows else None)
+        teacher_bc_report = dict(
+            enabled=teacher_bc_enabled,
+            scale=args.teacher_bc_scale,
+            min_teacher_rows_per_update=args.min_teacher_rows_per_update,
+            replay_start=teacher_replay_start,
+            sampler=teacher_sampler_start,
+            target_sample_fraction=args.teacher_sample_fraction,
+            audited_updates=audited_bc_updates,
+            unaudited_new_updates=max(0, new_updates - audited_bc_updates),
+            total_teacher_rows=teacher_rows,
+            teacher_count=teacher_rows,
+            mean_teacher_rows_per_update=(
+                teacher_rows / audited_bc_updates if audited_bc_updates else None),
+            zero_teacher_updates=teacher_bc_audit['zero_teacher_updates'],
+            loss=teacher_loss,
+            accuracy=teacher_accuracy,
+            valid_teacher_fraction=teacher_valid_fraction)
+        report = dict(steps=int(step), updates=int(updates), upstream_commit=UPSTREAM_COMMIT,
+                      qualification=spec['qualification'], trained=bool(int(updates)),
+                      learner_devices=parameter_devices(agent,expected), num_envs=args.envs,
+                      worker_steps=[w.step_count for w in workers],
+                      collection_training_seconds=time.monotonic()-started,
+                      new_steps=new_steps, new_updates=new_updates,
+                      eligible_env_steps=eligible_env_steps[0], batch_steps=batch_steps,
+                      train_ratio=train_ratio,
+                      target_updates_per_env_step=target_updates_per_env_step,
+                      actual_updates_per_env_step=actual_updates_per_env_step,
+                      actual_train_ratio=actual_train_ratio,
+                      actual_updates_per_eligible_env_step=actual_updates_per_eligible_env_step,
+                      actual_train_ratio_eligible=actual_train_ratio_eligible,
+                      max_abs_policy_loss=max_abs_policy_loss[0],
+                      max_imag_invalid_action_rate=max_imag_invalid_action_rate[0],
+                      teacher_bc=teacher_bc_report,
+                      trajectory_diversity=trajectory_audit,
+                      maximum_unfinished_all_hold_menus=data_guard.maximum)
+        if encoder_before is not None:
+            squares = [np.square(np.asarray(jax.device_get(agent.params[k]))-v).sum(dtype=np.float64)
+                       for k,v in encoder_before.items()]
+            report['gnn_parameter_update_l2'] = float(np.sqrt(sum(squares)))
+            report['gnn_parameter_count'] = sum(v.size for v in encoder_before.values())
+        (logdir / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
+        validate_training_progress(report, args.min_new_updates)
+        return report
+    finally:
+        for worker in workers:
+            worker.close()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        '--upstream', default=DEFAULT_UPSTREAM,
+        help='pinned DreamerV3 source (default: repository third_party/dreamerv3)')
+    p.add_argument('--worker-python', required=True)
+    p.add_argument('--worker-spec', required=True)
+    p.add_argument('--logdir', required=True)
+    p.add_argument('--platform', choices=['cpu', 'cuda'], default='cuda')
+    p.add_argument('--nondeterministic-gpu', action='store_true',
+                   help='allow parallel GPU scatter reductions for faster training')
+    p.add_argument('--size', choices=['size1m', 'size12m', 'size25m', 'size50m', 'size100m', 'size200m', 'size400m'], default='size12m')
+    p.add_argument('--steps', type=int, default=100000)
+    p.add_argument('--batch-size', type=int, default=8)
+    p.add_argument('--batch-length', type=int, default=32)
+    p.add_argument('--imag-length', type=int, default=15)
+    p.add_argument('--imag-last', type=int, default=8,
+                   help='number of latest posterior states used as imagination starts; 0 uses all')
+    p.add_argument('--replay-size', type=int, default=100000)
+    p.add_argument('--train-ratio', type=float)
+    p.add_argument('--train-every', type=int, help=argparse.SUPPRESS)
+    p.add_argument('--prefill-steps', type=int, default=256)
+    p.add_argument('--min-new-updates', type=int, default=1)
+    p.add_argument('--teacher-bc-scale', type=float, default=0.0,
+                   help='weight of teacher-only actor cross-entropy; 0 disables BC')
+    p.add_argument('--min-teacher-rows-per-update', type=int, default=0,
+                   help='minimum cumulative mean teacher rows per audited update')
+    p.add_argument('--teacher-sample-fraction', type=float, default=0.5,
+                   help='fraction of train sequences sampled from replay items that contain usable teacher rows')
+    p.add_argument('--save-every', type=int, default=1000)
+    p.add_argument(
+        '--no-final-save', action='store_true',
+        help='skip the final checkpoint write to avoid host-RAM spikes')
+    p.add_argument('--worker-timeout', type=int, default=900)
+    p.add_argument('--seed', type=int, default=20260909)
+    p.add_argument('--envs', type=int, default=4)
+    p.add_argument('--worker-threads', type=int, default=1)
+    p.add_argument('--worker-gpus', type=int, default=1)
+    p.add_argument('--worker-gpu-offset', type=int, default=0)
+    p.add_argument('--allow-contract-test', action='store_true')
+    p.add_argument('--frozen-holdout', type=Path)
+    args = p.parse_args()
+    if min(args.steps, args.batch_size, args.batch_length, args.imag_length,
+           args.save_every,
+           args.envs, args.worker_threads, args.worker_gpus) < 1:
+        p.error('step and batch parameters must be positive')
+    if args.imag_last < 0 or args.imag_last > args.batch_length:
+        p.error('imag-last must be zero or no larger than batch-length')
+    try:
+        resolve_train_ratio(args.train_ratio, args.train_every,
+                            args.batch_size, args.batch_length)
+    except ValueError as error:
+        p.error(str(error))
+    if args.prefill_steps < 0:
+        p.error('prefill steps must be nonnegative')
+    if args.min_new_updates < 0:
+        p.error('minimum new updates must be nonnegative')
+    try:
+        validate_teacher_bc_options(
+            args.teacher_bc_scale, args.min_teacher_rows_per_update,
+            args.teacher_sample_fraction)
+    except ValueError as error:
+        p.error(str(error))
+    if args.worker_gpu_offset < 0:
+        p.error('worker GPU offset must be nonnegative')
+    print(json.dumps(train(args), indent=2))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,39 @@
+name: c3-habitat
+channels:
+  - pytorch
+  - conda-forge
+dependencies:
+  - python=3.10.20
+  - pip
+  - git
+  - git-lfs
+  - cmake>=3.27,<4
+  - ninja
+  - pkg-config
+  - cxx-compiler
+  - numpy=1.26.4
+  - scipy=1.15.2
+  - pillow=12.3.0
+  - pytorch=2.1.2
+  - cpuonly
+  # Habitat-Sim itself is installed from the validated commit with --no-deps
+  # by deploy/dreamer/create_conda_environments.sh. This preserves the tested
+  # NumPy 1.26 tensor ABI instead of accepting Habitat's newer NumPy metadata.
+  - pip:
+      - attrs==26.1.0
+      - GitPython==3.1.56
+      - imageio==2.37.0
+      - imageio-ffmpeg==0.6.0
+      - jsonschema==4.26.0
+      - matplotlib==3.10.9
+      - numba==0.61.2
+      - numpy-quaternion==2024.0.13
+      - opencv-python-headless==4.11.0.86
+      - psutil==7.2.2
+      - pytest==9.1.1
+      - PyYAML==6.0.3
+      - tqdm==4.69.1
+variables:
+  PYTHONNOUSERSITE: "1"
+  HABITAT_SIM_LOG: quiet
+  MAGNUM_LOG: quiet

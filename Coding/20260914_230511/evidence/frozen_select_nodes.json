@@ -1,0 +1,9 @@
+{
+  "dataset": "/data/user/leviccdong/c3_dreamer/evaluations/iclr_65d9a6c_frozen",
+  "counts": {
+    "multi_select_frames": 126,
+    "identical_facility_frames": 59,
+    "identical_base_frames": 0,
+    "identical_full_node_frames": 0
+  }
+}

@@ -1,0 +1,71 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+htmlcov/
+
+# ===== Virtual envs =====
+.env
+.env.*
+!.env.example
+!.env.template
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+.venv*/
+venv/
+env/
+.conda/
+*.egg
+
+# ===== Checkpoints / model weights (never commit) =====
+checkpoints/
+ckpt/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.bin
+
+# ===== Training / run outputs =====
+runs/
+samples/
+outputs/
+output/
+artifacts/
+logs/
+*.log
+wandb/
+lightning_logs/
+*.rrd
+*.rbl
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+*.zip
+*.tar
+*.tar.gz
+
+# ===== Noteboook / editor =====
+.ipynb_checkpoints/
+.idea/
+.vscode/
+*.swp
+
+# ===== OS =====
+.DS_Store
+Thumbs.db

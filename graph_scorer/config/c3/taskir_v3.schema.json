@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "taskir_v3",
+  "title": "TaskIR v3 - canonical semantic task IR (SEM.1, production chain)",
+  "description": "C3 TaskIR v3 with named preference profiles, closed-set semantic goals, coverage targets, and precedence. The LLM may only emit these fields; completion_predicate_id / requires_open_vocab / cap_req floats / w / frontier ids / array indices / controller goals / model names / robot ids / device / gpu / thresholds / inference frequencies are all illegal and rejected by additionalProperties=false plus parse-time checks. additionalProperties=false is frozen.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "subtasks"],
+  "properties": {
+    "schema_version": {"const": "taskir_v3"},
+    "preference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile"],
+      "properties": {
+        "profile": {
+          "type": "string",
+          "enum": [
+            "balanced",
+            "coverage_first",
+            "comm_first",
+            "time_first",
+            "energy_first",
+            "success_first"
+          ],
+          "description": "Named preference profile; resolved to the frozen 4-d intent vector by c3.task_ir.preference, used by the long-term reward and observation contract."
+        }
+      },
+      "default": {"profile": "balanced"}
+    },
+    "risk_attitude": {
+      "type": "string",
+      "enum": ["mean", "cautious", "aggressive"],
+      "default": "mean",
+      "description": "Phase 1 admits ONLY mean; cautious/aggressive fail closed until TR.1 passes its gate."
+    },
+    "subtasks": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "type"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,32}$"},
+          "type": {
+            "type": "string",
+            "enum": [
+              "explore_flat",
+              "explore_rough",
+              "enter_rooms",
+              "coverage",
+              "manipulate",
+              "semantic_search",
+              "comm_relay",
+              "stair_traversal",
+              "portal_traversal"
+            ]
+          },
+          "floor": {"type": ["integer", "null"], "default": null},
+          "hint": {"type": ["string", "null"], "maxLength": 64, "default": null},
+          "target": {"type": ["string", "null"], "maxLength": 64, "default": null},
+          "priority": {"type": "integer", "minimum": 1, "maximum": 3, "default": 2},
+          "coalition_required": {"type": "boolean", "default": false},
+          "support": {"type": ["string", "null"], "default": null},
+          "coverage_target_pct": {
+            "type": ["integer", "null"],
+            "minimum": 1,
+            "maximum": 100,
+            "default": null,
+            "description": "Required (non-null) exactly for type=coverage."
+          },
+          "discovery_closure_ref": {
+            "type": ["string", "null"],
+            "maxLength": 64,
+            "default": null,
+            "description": "Frozen discovery-closure identity; mandatory for object count/all goals, else the completion compiler fails closed."
+          },
+          "semantic_goal": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["target_kind", "operation", "quantifier", "label"],
+            "properties": {
+              "target_kind": {
+                "type": "string",
+                "enum": ["object_instance", "structure_class", "room_class"]
+              },
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "locate",
+                  "identify",
+                  "verify",
+                  "count",
+                  "inspect",
+                  "enter",
+                  "press",
+                  "pick",
+                  "place",
+                  "open",
+                  "close"
+                ]
+              },
+              "quantifier": {
+                "type": "string",
+                "enum": ["any", "all", "at_least_one"]
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32,
+                "pattern": "^[\\w\\u4e00-\\u9fff][\\w\\u4e00-\\u9fff .-]{0,31}$",
+                "description": "Only restricted, normalized labels may take open values."
+              }
+            },
+            "default": null,
+            "description": "LLM extracts and normalizes WHAT/operation/quantity only; the completion predicate is derived by semantic_completion_compiler_v1, never by the LLM."
+          }
+        }
+      }
+    },
+    "precedence": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": {"type": "string"},
+        "description": "[before_id, after_id] - decode-time precedence only"
+      }
+    }
+  }
+}

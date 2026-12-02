@@ -1,0 +1,104 @@
+{
+  "schema": "c3_frozen_facility_persistence_audit",
+  "frozen_sha256": "0f09e50bf47d4091bde4a3e93f53531a7fd687d6710743c1744a4909eccbabf7",
+  "burnin": 8,
+  "facility_horizons": {
+    "h1": {
+      "valid_episodes": 10,
+      "facility_nodes": 6,
+      "root_available": 4,
+      "persistence_correct": 0,
+      "root_consensus_nodes": 6,
+      "root_consensus_correct": 0,
+      "idle_correct": 0,
+      "state_counts": [
+        0,
+        0,
+        6,
+        0,
+        0,
+        0
+      ],
+      "persistence_accuracy": 0.0,
+      "root_consensus_accuracy": 0.0,
+      "idle_accuracy": 0.0,
+      "best_constant_class": 2,
+      "best_constant_accuracy": 1.0
+    },
+    "h5": {
+      "valid_episodes": 5,
+      "facility_nodes": 5,
+      "root_available": 2,
+      "persistence_correct": 0,
+      "root_consensus_nodes": 5,
+      "root_consensus_correct": 0,
+      "idle_correct": 0,
+      "state_counts": [
+        0,
+        0,
+        3,
+        0,
+        0,
+        2
+      ],
+      "persistence_accuracy": 0.0,
+      "root_consensus_accuracy": 0.0,
+      "idle_accuracy": 0.0,
+      "best_constant_class": 2,
+      "best_constant_accuracy": 0.6
+    },
+    "h10": {
+      "valid_episodes": 5,
+      "facility_nodes": 5,
+      "root_available": 2,
+      "persistence_correct": 0,
+      "root_consensus_nodes": 5,
+      "root_consensus_correct": 0,
+      "idle_correct": 0,
+      "state_counts": [
+        0,
+        0,
+        3,
+        0,
+        0,
+        2
+      ],
+      "persistence_accuracy": 0.0,
+      "root_consensus_accuracy": 0.0,
+      "idle_accuracy": 0.0,
+      "best_constant_class": 2,
+      "best_constant_accuracy": 0.6
+    },
+    "h20": {
+      "valid_episodes": 4,
+      "facility_nodes": 5,
+      "root_available": 2,
+      "persistence_correct": 0,
+      "root_consensus_nodes": 5,
+      "root_consensus_correct": 0,
+      "idle_correct": 0,
+      "state_counts": [
+        0,
+        0,
+        3,
+        0,
+        0,
+        2
+      ],
+      "persistence_accuracy": 0.0,
+      "root_consensus_accuracy": 0.0,
+      "idle_accuracy": 0.0,
+      "best_constant_class": 2,
+      "best_constant_accuracy": 0.6
+    }
+  },
+  "observed_select": {
+    "episodes": 2,
+    "observed_times": 4,
+    "valid_slots": 4
+  },
+  "select_node_fields": {
+    "multi_node_times": 126,
+    "identical_facility_pair_times": 59
+  }
+}

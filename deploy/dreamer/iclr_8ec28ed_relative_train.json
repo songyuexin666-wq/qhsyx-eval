@@ -1,0 +1,37 @@
+{
+  "qualification": "habitat_observed_exploration",
+  "factory": "c3_dreamerv3_habitat_env:make_env",
+  "scene_manifest": "/data/user/leviccdong/c3_dreamer/datasets/training_scenes_50/MANIFEST.json",
+  "exclude_scene_ids": [
+    "g1_simple_two_floor_elevator",
+    "apt_5",
+    "WYY7iVyf5p8",
+    "v3_sc3_staging_18",
+    "v3_sc2_staging_18"
+  ],
+  "kwargs": {
+    "output": "replaced_by_parallel_workers",
+    "segment_ticks": 60,
+    "episode_segments": 96,
+    "max_plans": 64,
+    "max_nodes": 32,
+    "max_topology": 192,
+    "max_frontiers": 96,
+    "max_edges": 2048,
+    "max_atoms_per_robot": 8,
+    "seed": 20260911,
+    "coverage_scale_m2": 100.0,
+    "time_scale_s": 6.0,
+    "collision_scale_count": 100.0,
+    "energy_scale_wh": 0.2,
+    "communication_range_m": 8.0,
+    "semantic_miss_probability": 0.15,
+    "semantic_position_std_m": 0.08,
+    "semantic_confidence_mean": 0.85,
+    "semantic_confidence_std": 0.08,
+    "semantic_max_delay_segments": 2,
+    "semantic_stale_after_segments": 8,
+    "frontier_min_cluster_size": 2,
+    "rgbd_pixel_stride": 4
+  }
+}

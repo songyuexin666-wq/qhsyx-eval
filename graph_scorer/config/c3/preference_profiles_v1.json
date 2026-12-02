@@ -1,0 +1,19 @@
+{
+  "schema_version": "preference_profiles_v1",
+  "frozen": true,
+  "description": "Named preference profiles (TaskIR preference contract). Each profile resolves to a frozen 4-d intent vector (speed_vs_coverage, risk_tolerance, energy_frugality, comm_conservatism). risk_attitude is phase-1 restricted to mean by the parser.",
+  "intent_dims": ["speed_vs_coverage", "risk_tolerance", "energy_frugality", "comm_conservatism"],
+  "profiles": {
+    "balanced": {"intent": [0.5, 0.5, 0.5, 0.5]},
+    "coverage_first": {"intent": [0.2, 0.55, 0.45, 0.35]},
+    "comm_first": {"intent": [0.35, 0.4, 0.5, 0.9]},
+    "time_first": {"intent": [0.9, 0.65, 0.3, 0.4]},
+    "energy_first": {"intent": [0.3, 0.35, 0.9, 0.55]},
+    "success_first": {"intent": [0.45, 0.2, 0.5, 0.6]}
+  },
+  "risk_attitudes": {
+    "mean": {"phase1_admitted": true},
+    "cautious": {"phase1_admitted": false, "gate": "TR.1"},
+    "aggressive": {"phase1_admitted": false, "gate": "TR.1"}
+  }
+}

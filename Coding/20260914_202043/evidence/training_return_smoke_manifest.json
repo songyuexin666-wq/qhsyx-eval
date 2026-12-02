@@ -1,0 +1,132 @@
+{
+  "schema": "c3_training_crossfloor_replay_v1",
+  "source": "training_scene_only",
+  "scene_id": "g1_simple_two_floor_elevator",
+  "worker_spec_sha256": "6beca1a71948d40ae111381f224c9dc5121c46f46df7327973943137a8f58a3d",
+  "environment_source_sha256": "1d22eba67865b2b699400766e1296563871b2c44f151de45df61f51796494f6b",
+  "source_checkpoint_config_sha256": "87c9a2d85ba7a916c6bad1e640932af2956201f45de1296e88767a2f82c6cea0",
+  "source_checkpoint_agent_sha256": "d5e4661046dc0f8043565fec33c678cf776c0ccbbeca7da6e9ecb3122b0240e4",
+  "policy_impl_sha256": "10585628bab819ebf1fb7468c2d18df9478ca6c2bb00e31468f7076e6a355f9e",
+  "behavior": "observed_skill_priority",
+  "seed": 20260916,
+  "max_segments": 64,
+  "observation_spaces": {
+    "graphnodes": {
+      "dtype": "<f4",
+      "shape": [
+        35088
+      ]
+    },
+    "graphmask": {
+      "dtype": "<f4",
+      "shape": [
+        516
+      ]
+    },
+    "graphtypes": {
+      "dtype": "<f4",
+      "shape": [
+        516
+      ]
+    },
+    "graphedges": {
+      "dtype": "<f4",
+      "shape": [
+        57344
+      ]
+    },
+    "edgemask": {
+      "dtype": "<f4",
+      "shape": [
+        2048
+      ]
+    },
+    "candidates": {
+      "dtype": "<f4",
+      "shape": [
+        11328
+      ]
+    },
+    "candidatevalid": {
+      "dtype": "<f4",
+      "shape": [
+        64
+      ]
+    },
+    "candidatecontext": {
+      "dtype": "<f4",
+      "shape": [
+        4096
+      ]
+    },
+    "frameage": {
+      "dtype": "<f4",
+      "shape": [
+        6
+      ]
+    },
+    "reward": {
+      "dtype": "<f4",
+      "shape": []
+    },
+    "is_first": {
+      "dtype": "|b1",
+      "shape": []
+    },
+    "is_last": {
+      "dtype": "|b1",
+      "shape": []
+    },
+    "is_terminal": {
+      "dtype": "|b1",
+      "shape": []
+    }
+  },
+  "action_space": {
+    "dtype": "<i4",
+    "shape": [],
+    "low": 0,
+    "high": 64
+  },
+  "replay_extras": [
+    "dyn/deter",
+    "dyn/stoch"
+  ],
+  "episodes": [
+    {
+      "file": "episode_000.npz",
+      "sha256": "71b3d58b265d0351dcac69f0c99b669c930e127bb7c38e76a94edc4f33e4849a",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1",
+      "episode_seed": 2128888679,
+      "observations": 15,
+      "transitions": 14,
+      "task_complete": true,
+      "crossings": 1,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_001.npz",
+      "sha256": "057bae6c0f9f05569091891cdeb38a0bf03472514ceb7d72aa6b3a9f128503da",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1_0",
+      "episode_seed": 1385954181,
+      "observations": 25,
+      "transitions": 24,
+      "task_complete": true,
+      "crossings": 2,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    }
+  ],
+  "completed_episode_count": 2,
+  "successful_crossings": 3,
+  "task_successes": 2
+}

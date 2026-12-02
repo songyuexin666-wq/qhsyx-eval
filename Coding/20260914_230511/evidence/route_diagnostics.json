@@ -1,0 +1,356 @@
+{
+  "schema": "c3_interaction_route_replay_v1",
+  "episode_id": "habitat-observed:ed1d8a391781486484acb374fd2e5944",
+  "episode_seed": 2576179849,
+  "assignment_scene_id": "pRbA3pwrgk9",
+  "variant_id": "pRbA3pwrgk9:pick_place_cup",
+  "matches": [
+    {
+      "segment": 1,
+      "plan_id": "plan:2bf26b7ead94a833b08c6259756d49e30c344ef8bf95a36772a02f623480d090",
+      "plan_slot": 27,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        0.2794800102710724,
+        0.05223269760608673,
+        -1.6520500183105469
+      ],
+      "expected_g1_xyz": [
+        0.2794800102710724,
+        0.05223269760608673,
+        -1.6520500183105469
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 2,
+      "plan_id": "status_quo:85c36ae70a5df2a48a626892045fe421028a73c5869549fe99a12450329ec8f5",
+      "plan_slot": 0,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        0.2794800102710724,
+        0.05223269760608673,
+        -1.6520500183105469
+      ],
+      "expected_g1_xyz": [
+        0.2794800102710724,
+        0.05223269760608673,
+        -1.6520500183105469
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 3,
+      "plan_id": "plan:d700d98477c08424df7b003411e6a629727a593571dc79957847e2501b82d815",
+      "plan_slot": 2,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        0.2794800102710724,
+        0.05223269760608673,
+        -1.6520500183105469
+      ],
+      "expected_g1_xyz": [
+        0.2794800102710724,
+        0.05223269760608673,
+        -1.6520500183105469
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 4,
+      "plan_id": "status_quo:85c36ae70a5df2a48a626892045fe421028a73c5869549fe99a12450329ec8f5",
+      "plan_slot": 0,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        0.2794800102710724,
+        0.05223269760608673,
+        -1.6520500183105469
+      ],
+      "expected_g1_xyz": [
+        0.2794800102710724,
+        0.05223269760608673,
+        -1.6520500183105469
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 5,
+      "plan_id": "plan:9b10377fc21fcb4d2b74e6609d7211655bd3ecdf4534887e55c557892351de0c",
+      "plan_slot": 5,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        -0.9540556073188782,
+        0.033804893493652344,
+        -1.1621183156967163
+      ],
+      "expected_g1_xyz": [
+        -0.9540556073188782,
+        0.033804893493652344,
+        -1.1621183156967163
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 6,
+      "plan_id": "plan:b34cea97f5c296a0d1ba08f0f3fc8fc2226278fdae79e87356694f64993670cf",
+      "plan_slot": 10,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        -0.5245299935340881,
+        0.033804893493652344,
+        -1.1011323928833008
+      ],
+      "expected_g1_xyz": [
+        -0.5245299935340881,
+        0.033804893493652344,
+        -1.1011323928833008
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 7,
+      "plan_id": "plan:3b023b7f4fd98cde744547e5275b54b006c990c323ebd69f7bd29ac0fd3c2d40",
+      "plan_slot": 28,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        -0.5245299935340881,
+        0.033804893493652344,
+        -1.1011323928833008
+      ],
+      "expected_g1_xyz": [
+        -0.5245299935340881,
+        0.033804893493652344,
+        -1.1011323928833008
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 8,
+      "plan_id": "plan:84371e542a8c423129901ac9ea09ccd47d420b8e408851038b3ffe6b12c0d22b",
+      "plan_slot": 26,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        -0.5245299935340881,
+        0.033804893493652344,
+        -1.1011323928833008
+      ],
+      "expected_g1_xyz": [
+        -0.5245299935340881,
+        0.033804893493652344,
+        -1.1011323928833008
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 9,
+      "plan_id": "plan:178b16682de5cb289fa1342d2e3e7e716a018ff22a910f0067d4d1391ea08a11",
+      "plan_slot": 20,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        -0.5245299935340881,
+        0.033804893493652344,
+        -1.1011323928833008
+      ],
+      "expected_g1_xyz": [
+        -0.5245299935340881,
+        0.033804893493652344,
+        -1.1011323928833008
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 10,
+      "plan_id": "plan:271a7445dcd6ba3cd212ef5d718e395cf6061e2f40122a8a9cf07f26ffa078fb",
+      "plan_slot": 12,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        0.9794800281524658,
+        0.033804893493652344,
+        -2.5520501136779785
+      ],
+      "expected_g1_xyz": [
+        0.9794800281524658,
+        0.033804893493652344,
+        -2.5520501136779785
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 11,
+      "plan_id": "plan:a3908e44e79f11314fe8ba1cb84ade922804bd81767a8f6d2bc6a7f07c1669fe",
+      "plan_slot": 49,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        0.6663578748703003,
+        0.03771395608782768,
+        -2.4237842559814453
+      ],
+      "expected_g1_xyz": [
+        0.6663578748703003,
+        0.03771395608782768,
+        -2.4237842559814453
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 12,
+      "plan_id": "plan:9234956b9fe7b9e863ece30d8f5e1ee7afac574a93b1607e146f351dd3f85f2d",
+      "plan_slot": 24,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        0.42315006256103516,
+        0.0710538923740387,
+        -1.727880597114563
+      ],
+      "expected_g1_xyz": [
+        0.42315006256103516,
+        0.0710538923740387,
+        -1.727880597114563
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 13,
+      "plan_id": "plan:2cfefc5c399145f7835c45011ecb9bf8d406cfcf1d2cbd7014a1234887d7150d",
+      "plan_slot": 37,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        0.42315006256103516,
+        0.0710538923740387,
+        -1.727880597114563
+      ],
+      "expected_g1_xyz": [
+        0.42315006256103516,
+        0.0710538923740387,
+        -1.727880597114563
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 14,
+      "plan_id": "plan:9edbe196b8b0df18fca897b8f3a6debf7137aecf207749bc9a84521a57d3c68d",
+      "plan_slot": 9,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        0.42315006256103516,
+        0.0710538923740387,
+        -1.727880597114563
+      ],
+      "expected_g1_xyz": [
+        0.42315006256103516,
+        0.0710538923740387,
+        -1.727880597114563
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 15,
+      "plan_id": "plan:21f790a3d17a2ed025434d5d092af22a91729c8813d0ef62b771235bee6b6357",
+      "plan_slot": 39,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        0.42315006256103516,
+        0.0710538923740387,
+        -1.727880597114563
+      ],
+      "expected_g1_xyz": [
+        0.42315006256103516,
+        0.0710538923740387,
+        -1.727880597114563
+      ],
+      "terminal": false
+    }
+  ],
+  "routes": [
+    {
+      "segment": 11,
+      "skill": "PICK",
+      "robot": "g1",
+      "target_id": "track:pRbA3pwrgk9:cup",
+      "target_xyz": [
+        0.27948,
+        1.04841,
+        -1.65205
+      ],
+      "low_level_end_xyz": [
+        0.6663578748703003,
+        0.03771395608782768,
+        -2.4237842559814453
+      ],
+      "route_waypoints": 3,
+      "progress_index": 3,
+      "route_end_xz": [
+        0.5794800102710731,
+        -2.352050018310546
+      ],
+      "low_level_distance_to_target_m": 0.8632776215791734,
+      "route_end_distance_to_target_m": 0.7615773314624122,
+      "commit_stop_reason": "route_exhausted",
+      "commit_stop_index": 3,
+      "predicted_commit_end_xyz": [
+        0.6663578748703003,
+        0.03771395608782768,
+        -2.4237842559814453
+      ],
+      "predicted_end_distance_to_target_m": 0.8632776215791734,
+      "low_level_stationary_ticks": 200,
+      "actual_commit_end_xyz": [
+        0.6663578748703003,
+        0.03771395608782768,
+        -2.4237842559814453
+      ],
+      "actual_end_distance_to_target_m": 0.8632776215791734
+    },
+    {
+      "segment": 15,
+      "skill": "PLACE",
+      "robot": "g1",
+      "target_id": "track:pRbA3pwrgk9:receptacle",
+      "target_xyz": [
+        2.01521,
+        0.42799,
+        -0.2615
+      ],
+      "low_level_end_xyz": [
+        0.42315006256103516,
+        0.0710538923740387,
+        -1.727880597114563
+      ],
+      "route_waypoints": 8,
+      "progress_index": 1,
+      "route_end_xz": [
+        1.3794800102710738,
+        -0.7520500183105447
+      ],
+      "low_level_distance_to_target_m": 2.164469195898205,
+      "route_end_distance_to_target_m": 0.8029893774547809,
+      "blocked_requested_xyz": [
+        0.5794800102710731,
+        0.0710538923740387,
+        -1.5520500183105455
+      ],
+      "blocked_candidate_xyz": [
+        0.579479992389679,
+        0.033804893493652344,
+        -1.552049994468689
+      ],
+      "blocked_step_m": 0.2352773847760127,
+      "blocked_clearance_m": 0.02535177394747734,
+      "commit_stop_reason": "body_clearance_blocks",
+      "commit_stop_index": 1,
+      "predicted_commit_end_xyz": [
+        0.42315006256103516,
+        0.0710538923740387,
+        -1.727880597114563
+      ],
+      "predicted_end_distance_to_target_m": 2.164469195898205,
+      "low_level_stationary_ticks": 224,
+      "actual_commit_end_xyz": [
+        0.42315006256103516,
+        0.0710538923740387,
+        -1.727880597114563
+      ],
+      "actual_end_distance_to_target_m": 2.164469195898205
+    }
+  ]
+}

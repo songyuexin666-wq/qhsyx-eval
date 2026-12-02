@@ -1,0 +1,237 @@
+{
+  "schema": "c3_interaction_route_replay_v1",
+  "episode_id": "habitat-observed:137d25c19fe04bae820455b10e6edf94",
+  "episode_seed": 1798257848,
+  "assignment_scene_id": "ULsKaCPVFJR",
+  "variant_id": "ULsKaCPVFJR:pick_place_cup",
+  "matches": [
+    {
+      "segment": 1,
+      "plan_id": "plan:fa9ba7ee1790caacbdc85afc626e955e2cb3d694f8569b4eb0b78b0dffe1f17e",
+      "plan_slot": 15,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "expected_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 2,
+      "plan_id": "plan:492f12e8d1cb922d8db6f543fd8c139c34b2e4898efc9387ffeccd407207f870",
+      "plan_slot": 53,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "expected_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 3,
+      "plan_id": "plan:570ecb740f2f6a32e3f7517a7008b09ae9bb3d977b3cda984b2690cca68fdc00",
+      "plan_slot": 53,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "expected_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 4,
+      "plan_id": "plan:4cf5d02223830396f6c4cc86e23162ba17783f8e49b23c2e96b91f529e73a162",
+      "plan_slot": 6,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "expected_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 5,
+      "plan_id": "plan:6acf8090c8fb45ef0f6c768c4cbd76cffb69fc0dbae4b9a1ac711444a5d7c32c",
+      "plan_slot": 8,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "expected_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 6,
+      "plan_id": "plan:12dba3a00d0a299023b80466f4afa41c670b0fe756522263dde835d60e2850aa",
+      "plan_slot": 46,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "expected_g1_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 7,
+      "plan_id": "plan:23e9f3fc3a82bc5763f9c200710bbf173dada9921c65d9cdcd81a3db1352301d",
+      "plan_slot": 58,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        7.682135581970215,
+        2.8835620880126953,
+        13.51187515258789
+      ],
+      "expected_g1_xyz": [
+        7.682135581970215,
+        2.8835620880126953,
+        13.51187515258789
+      ],
+      "terminal": false
+    },
+    {
+      "segment": 8,
+      "plan_id": "plan:51b85068b8b8d3220423122fada0e68ff220d756c7e9b2c5f11f8f3f9afe3be7",
+      "plan_slot": 8,
+      "g1_endpoint_match": true,
+      "actual_g1_xyz": [
+        7.682135581970215,
+        2.8835620880126953,
+        13.51187515258789
+      ],
+      "expected_g1_xyz": [
+        7.682135581970215,
+        2.8835620880126953,
+        13.51187515258789
+      ],
+      "terminal": false
+    }
+  ],
+  "routes": [
+    {
+      "segment": 4,
+      "skill": "PICK",
+      "robot": "g1",
+      "target_id": "track:ULsKaCPVFJR:cup",
+      "target_xyz": [
+        7.38423,
+        3.12247,
+        13.49572
+      ],
+      "low_level_end_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "route_waypoints": 1,
+      "progress_index": 1,
+      "route_end_xz": [
+        7.721105575561523,
+        13.60396957397461
+      ],
+      "low_level_distance_to_target_m": 0.35384053424613787,
+      "route_end_distance_to_target_m": 0.35384053424613787,
+      "commit_stop_reason": "route_exhausted",
+      "commit_stop_index": 1,
+      "predicted_commit_end_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "predicted_end_distance_to_target_m": 0.35384053424613787,
+      "low_level_stationary_ticks": 218,
+      "actual_commit_end_xyz": [
+        7.721105575561523,
+        2.8835620880126953,
+        13.60396957397461
+      ],
+      "actual_end_distance_to_target_m": 0.35384053424613787
+    },
+    {
+      "segment": 8,
+      "skill": "PLACE",
+      "robot": "g1",
+      "target_id": "track:ULsKaCPVFJR:receptacle",
+      "target_xyz": [
+        7.96467,
+        3.27775,
+        10.70151
+      ],
+      "low_level_end_xyz": [
+        7.682135581970215,
+        2.8835620880126953,
+        13.51187515258789
+      ],
+      "route_waypoints": 12,
+      "progress_index": 1,
+      "route_end_xz": [
+        7.78199396133423,
+        11.359158897399904
+      ],
+      "low_level_distance_to_target_m": 2.8245314634912075,
+      "route_end_distance_to_target_m": 0.6825486117148925,
+      "blocked_requested_xyz": [
+        7.78199396133423,
+        2.8835620880126953,
+        13.359158897399904
+      ],
+      "blocked_candidate_xyz": [
+        7.781993865966797,
+        2.8835620880126953,
+        13.359158515930176
+      ],
+      "blocked_step_m": 0.18246656678631987,
+      "blocked_clearance_m": 0.16035990417003632,
+      "commit_stop_reason": "body_clearance_blocks",
+      "commit_stop_index": 1,
+      "predicted_commit_end_xyz": [
+        7.682135581970215,
+        2.8835620880126953,
+        13.51187515258789
+      ],
+      "predicted_end_distance_to_target_m": 2.8245314634912075,
+      "low_level_stationary_ticks": 194,
+      "actual_commit_end_xyz": [
+        7.682135581970215,
+        2.8835620880126953,
+        13.51187515258789
+      ],
+      "actual_end_distance_to_target_m": 2.8245314634912075
+    }
+  ]
+}

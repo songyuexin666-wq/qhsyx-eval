@@ -1,0 +1,27 @@
+{
+  "schema": "c3_crossfloor_replay_fork_v1",
+  "mode": "mixed",
+  "source_run": "/data/user/leviccdong/c3_dreamer/evaluations/iclr_cd81ffd_milestones_20260914/step_020000",
+  "source_checkpoint": "20260914T092057F034335",
+  "source_dataset": "/data/user/leviccdong/c3_dreamer/diagnostics/crossfloor_training_20260914/training_twofloor_20",
+  "source_dataset_manifest_sha256": "e79c3f7c8bdb287b1d56c1c5c7f8b3edff5511abe8323e2fba06fec95ac25185",
+  "collected_episodes": 20,
+  "episodes": 20,
+  "successful_crossings": 20,
+  "repeat": 4,
+  "unique_rows": 213,
+  "initial_replay_items": 19872,
+  "added_rows": 852,
+  "final_replay_items": 20692,
+  "reloaded_replay_items": 20692,
+  "replay_tree": {
+    "files": 334,
+    "bytes": 262251796,
+    "sha256": "cd957478c4f67aade522726933f03e248ae197be80e883581dee7ccb954d1064"
+  },
+  "checkpoint_tree": {
+    "files": 6,
+    "bytes": 508160440,
+    "sha256": "de61a2268edc9d6387873ed547fdecebf3ab918140072ef4dc192c38d25d771b"
+  }
+}

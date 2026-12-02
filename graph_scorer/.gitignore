@@ -1,0 +1,9 @@
+__pycache__/
+tmp_teacher_samples/
+tmp_teacher_samples_parallel/
+tmp_teacher_samples_vis_demo/
+samples/
+runs/
+models/
+outputs/
+*.egg-info/

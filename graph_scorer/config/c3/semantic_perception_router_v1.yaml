@@ -1,0 +1,39 @@
+schema_version: semantic_perception_router_v1
+frozen: true
+description: >
+  Router contract for observed world-state semantics. Freezes per-robot latest-slot policy, L2
+  floor priority, YOLOE admission budget, age eviction, deterministic
+  tie-break and the full drop-reason taxonomy. The router reads ONLY TaskIR's
+  validated PerceptionRequirement_v1 plus the capability manifest; it never
+  parses raw NL and never switches on embodiment strings, w, candidate
+  scores or model outputs.
+
+scheduling:
+  shared_gpu_workers: 1
+  frame_policy: latest_frame_wins
+  queue_bound: 8
+  l2_keyframe_policy: low_frequency_and_event_keyframes
+  l2_floor_priority: 100          # L2 is never starved by YOLOE
+  yoloe_admission_budget_per_decision: 4
+  age_eviction_s: 5.0
+  tie_break: deterministic_robot_id_then_frame_id
+
+drop_reasons:
+  - capability_unsupported
+  - network_unavailable
+  - sensor_no_sample
+  - model_contract_rejected
+  - queue_expired
+  - route_generation_stale
+  - latest_only_evicted
+  - switch_off
+  - calibration_rejected
+
+status_enums:
+  route_status: [NOT_ELIGIBLE, BLOCKED, READY]
+  request_status: [SUBMITTED, CANCELLED]
+  inference_status: [QUEUED, RUNNING, PROCESSED_POSITIVE, PROCESSED_NEGATIVE, DROPPED, REJECTED]
+  track_status: [NONE, TENTATIVE, CONFIRMED, LOST, SUPERSEDED, ATTACHED]
+  completion_status: [ACTIVE, DONE, CANCELLED, FAILED, BLOCKED]
+
+timing_chain: "capture_time <= frame_server_arrival_time <= inference_ready_time <= policy_delivery_time <= cutoff"

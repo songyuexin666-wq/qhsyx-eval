@@ -1,0 +1,150 @@
+[
+  {
+    "scene_id": "ULsKaCPVFJR",
+    "navmesh": "/data/user/leviccdong/c3_dreamer/datasets/training_scenes_50/interactive_objects_mp3d_ycb/mp3d/ULsKaCPVFJR/ULsKaCPVFJR.navmesh",
+    "cup_xyz": [
+      7.38423,
+      3.12247,
+      13.49572
+    ],
+    "receptacle_xyz": [
+      7.96467,
+      3.27775,
+      10.70151
+    ],
+    "cup_anchor_xyz": [
+      7.384230136871338,
+      2.8835620880126953,
+      13.495719909667969
+    ],
+    "cup_island": 0,
+    "direct_snap_xyz": [
+      7.964670181274414,
+      2.8835620880126953,
+      10.701510429382324
+    ],
+    "direct_snap_planar_distance_m": 4.6607895568938e-07,
+    "navmesh_baked_agent_radius_m": 0.10000000149011612,
+    "probe_count": 7776,
+    "best_same_floor_island": {
+      "point_xyz": [
+        7.939670085906982,
+        2.8835620880126953,
+        10.701510429382324
+      ],
+      "planar_distance_m": 0.024999914096704892
+    },
+    "within_g1_reach": true
+  },
+  {
+    "scene_id": "i5noydFURQK",
+    "navmesh": "/data/user/leviccdong/c3_dreamer/datasets/training_scenes_50/interactive_objects_mp3d_ycb/mp3d/i5noydFURQK/i5noydFURQK.navmesh",
+    "cup_xyz": [
+      -3.16548,
+      0.7946,
+      2.71101
+    ],
+    "receptacle_xyz": [
+      -2.00653,
+      1.26871,
+      2.22844
+    ],
+    "cup_anchor_xyz": [
+      -3.165479898452759,
+      0.18682312965393066,
+      2.711009979248047
+    ],
+    "cup_island": 0,
+    "direct_snap_xyz": [
+      -2.0065300464630127,
+      0.18682312965393066,
+      2.228440046310425
+    ],
+    "direct_snap_planar_distance_m": 6.560081541306439e-08,
+    "navmesh_baked_agent_radius_m": 0.10000000149011612,
+    "probe_count": 7776,
+    "best_same_floor_island": {
+      "point_xyz": [
+        -2.0065300464630127,
+        0.18682312965393066,
+        1.9784400463104248
+      ],
+      "planar_distance_m": 0.24999995368957947
+    },
+    "within_g1_reach": true
+  },
+  {
+    "scene_id": "pRbA3pwrgk9",
+    "navmesh": "/data/user/leviccdong/c3_dreamer/datasets/training_scenes_50/interactive_objects_mp3d_ycb/mp3d/pRbA3pwrgk9/pRbA3pwrgk9.navmesh",
+    "cup_xyz": [
+      0.27948,
+      1.04841,
+      -1.65205
+    ],
+    "receptacle_xyz": [
+      2.01521,
+      0.42799,
+      -0.2615
+    ],
+    "cup_anchor_xyz": [
+      0.2794800102710724,
+      0.05223269760608673,
+      -1.6520500183105469
+    ],
+    "cup_island": 0,
+    "direct_snap_xyz": [
+      2.015209913253784,
+      0.033804893493652344,
+      -0.2615000009536743
+    ],
+    "direct_snap_planar_distance_m": 8.675145810269585e-08,
+    "navmesh_baked_agent_radius_m": 0.10000000149011612,
+    "probe_count": 7776,
+    "best_same_floor_island": {
+      "point_xyz": [
+        1.915424108505249,
+        0.033804893493652344,
+        -0.25495967268943787
+      ],
+      "planar_distance_m": 0.10000000011365767
+    },
+    "within_g1_reach": true
+  },
+  {
+    "scene_id": "yqstnuAEVhm",
+    "navmesh": "/data/user/leviccdong/c3_dreamer/datasets/training_scenes_50/interactive_objects_mp3d_ycb/mp3d/yqstnuAEVhm/yqstnuAEVhm.navmesh",
+    "cup_xyz": [
+      3.31147,
+      3.52338,
+      -10.13635
+    ],
+    "receptacle_xyz": [
+      4.07298,
+      3.5084,
+      -8.55336
+    ],
+    "cup_anchor_xyz": [
+      3.3114700317382812,
+      3.119565725326538,
+      -10.13634967803955
+    ],
+    "cup_island": 0,
+    "direct_snap_xyz": [
+      4.072979927062988,
+      3.114213228225708,
+      -8.553359985351562
+    ],
+    "direct_snap_planar_distance_m": 7.439344344592467e-08,
+    "navmesh_baked_agent_radius_m": 0.10000000149011612,
+    "probe_count": 7776,
+    "best_same_floor_island": {
+      "point_xyz": [
+        4.029678821563721,
+        3.1222007274627686,
+        -8.578359603881836
+      ],
+      "planar_distance_m": 0.04999972248142231
+    },
+    "within_g1_reach": true
+  }
+]

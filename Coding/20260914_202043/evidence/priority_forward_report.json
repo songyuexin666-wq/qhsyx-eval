@@ -1,0 +1,47 @@
+{
+  "schema": "c3_frozen_closedloop_report",
+  "method": "priority",
+  "action_selection": "priority",
+  "policy_platform": null,
+  "policy_impl_sha256": null,
+  "checkpoint_id": "20260914T092057F034335",
+  "checkpoint_agent_sha256": "d5e4661046dc0f8043565fec33c678cf776c0ccbbeca7da6e9ecb3122b0240e4",
+  "frozen_sha256": "0f09e50bf47d4091bde4a3e93f53531a7fd687d6710743c1744a4909eccbabf7",
+  "episode_count": 1,
+  "completion_rate": 1.0,
+  "mean_coverage_fraction": 1.0,
+  "mean_minimum_floor_coverage_fraction": 0.9999999999999828,
+  "mean_return": 21.452459830790758,
+  "failure_reasons": {},
+  "episodes": [
+    {
+      "index": 0,
+      "scene_id": "habitat_three_floor_asset",
+      "variant_id": "habitat_three_floor_asset:team:all_floors_1_2",
+      "episode_seed": 4042577659,
+      "initial_observation_sha256": "4a7fdbb42b5c9f59f2976a07948943cef2840b87a5ca2ab421f3f62c327eb674",
+      "steps": 51,
+      "terminal": true,
+      "truncated": false,
+      "task_complete": true,
+      "task_failed": false,
+      "return_": 21.452459830790758,
+      "coverage_fraction": 1.0,
+      "minimum_floor_coverage_fraction": 0.9999999999999828,
+      "task_order_valid": true,
+      "task_completion_order": {
+        "cover_floor0": 1,
+        "call_floor0_leg0": 2,
+        "select_floor1_leg0": 3,
+        "cover_floor1": 4,
+        "inspect_floor1": 5,
+        "call_floor1_leg1": 6,
+        "select_floor2_leg1": 7,
+        "cover_floor2": 8,
+        "inspect_floor2": 9
+      },
+      "task_order_rejected": [],
+      "failure_reason": ""
+    }
+  ]
+}

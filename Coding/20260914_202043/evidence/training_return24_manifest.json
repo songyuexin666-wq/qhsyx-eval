@@ -1,0 +1,356 @@
+{
+  "schema": "c3_training_crossfloor_replay_v1",
+  "source": "training_scene_only",
+  "scene_id": "g1_simple_two_floor_elevator",
+  "worker_spec_sha256": "6beca1a71948d40ae111381f224c9dc5121c46f46df7327973943137a8f58a3d",
+  "environment_source_sha256": "1d22eba67865b2b699400766e1296563871b2c44f151de45df61f51796494f6b",
+  "source_checkpoint_config_sha256": "87c9a2d85ba7a916c6bad1e640932af2956201f45de1296e88767a2f82c6cea0",
+  "source_checkpoint_agent_sha256": "d5e4661046dc0f8043565fec33c678cf776c0ccbbeca7da6e9ecb3122b0240e4",
+  "policy_impl_sha256": "10585628bab819ebf1fb7468c2d18df9478ca6c2bb00e31468f7076e6a355f9e",
+  "behavior": "observed_skill_priority",
+  "seed": 20260917,
+  "max_segments": 64,
+  "observation_spaces": {
+    "graphnodes": {
+      "dtype": "<f4",
+      "shape": [
+        35088
+      ]
+    },
+    "graphmask": {
+      "dtype": "<f4",
+      "shape": [
+        516
+      ]
+    },
+    "graphtypes": {
+      "dtype": "<f4",
+      "shape": [
+        516
+      ]
+    },
+    "graphedges": {
+      "dtype": "<f4",
+      "shape": [
+        57344
+      ]
+    },
+    "edgemask": {
+      "dtype": "<f4",
+      "shape": [
+        2048
+      ]
+    },
+    "candidates": {
+      "dtype": "<f4",
+      "shape": [
+        11328
+      ]
+    },
+    "candidatevalid": {
+      "dtype": "<f4",
+      "shape": [
+        64
+      ]
+    },
+    "candidatecontext": {
+      "dtype": "<f4",
+      "shape": [
+        4096
+      ]
+    },
+    "frameage": {
+      "dtype": "<f4",
+      "shape": [
+        6
+      ]
+    },
+    "reward": {
+      "dtype": "<f4",
+      "shape": []
+    },
+    "is_first": {
+      "dtype": "|b1",
+      "shape": []
+    },
+    "is_last": {
+      "dtype": "|b1",
+      "shape": []
+    },
+    "is_terminal": {
+      "dtype": "|b1",
+      "shape": []
+    }
+  },
+  "action_space": {
+    "dtype": "<i4",
+    "shape": [],
+    "low": 0,
+    "high": 64
+  },
+  "replay_extras": [
+    "dyn/deter",
+    "dyn/stoch"
+  ],
+  "episodes": [
+    {
+      "file": "episode_000.npz",
+      "sha256": "0ddaeba28888986beb0c509b7eca0b72946eb2c9d7dd9250a1f5d91d0261fc4b",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1",
+      "episode_seed": 513930858,
+      "observations": 6,
+      "transitions": 5,
+      "task_complete": true,
+      "crossings": 1,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9956672443674001
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_001.npz",
+      "sha256": "1a7bed4a668fe55165c01e5edc40ed00cb273526ce33bb6c2dee54b16d55112a",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1_0",
+      "episode_seed": 2615752434,
+      "observations": 12,
+      "transitions": 11,
+      "task_complete": true,
+      "crossings": 2,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_002.npz",
+      "sha256": "a060470ab43e8ca80c94029ce4ed1512ba616bcf92fa0882304f319935319715",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1",
+      "episode_seed": 236879846,
+      "observations": 14,
+      "transitions": 13,
+      "task_complete": true,
+      "crossings": 1,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_003.npz",
+      "sha256": "49b3f2670dffb9a1978b22921050d1b8573656634aa34ab100380db947aa33d2",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1_0",
+      "episode_seed": 3307797552,
+      "observations": 10,
+      "transitions": 9,
+      "task_complete": true,
+      "crossings": 2,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_004.npz",
+      "sha256": "1837736e44fb1d3e61a73b696bea4419ebe530bbffc1b919ed2739fd61101317",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1",
+      "episode_seed": 2824609097,
+      "observations": 6,
+      "transitions": 5,
+      "task_complete": true,
+      "crossings": 1,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9965337954939165
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_005.npz",
+      "sha256": "26d16ee253d5ed5fe263e5ed5cd2a85a165076a4c5b9f2aa994dfb11dc3591c0",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1_0",
+      "episode_seed": 1023810901,
+      "observations": 23,
+      "transitions": 22,
+      "task_complete": true,
+      "crossings": 2,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_006.npz",
+      "sha256": "766860779744fa5894d4a3f9f130fcf6d65703ac0e112c86562317ddec1cf7f8",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1",
+      "episode_seed": 213353657,
+      "observations": 17,
+      "transitions": 16,
+      "task_complete": true,
+      "crossings": 1,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9991334488734659
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_007.npz",
+      "sha256": "d16968c34d89ed73855b7a2ddfb110076de12244d02dec37fe4acb3a0c4b2da4",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1_0",
+      "episode_seed": 1041870142,
+      "observations": 15,
+      "transitions": 14,
+      "task_complete": true,
+      "crossings": 2,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_008.npz",
+      "sha256": "c3a90f7fb0d4383f51f43acb1734caa0bae2dbf1adc3e227ab9b20936d3a6a38",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1",
+      "episode_seed": 1902135788,
+      "observations": 8,
+      "transitions": 7,
+      "task_complete": true,
+      "crossings": 1,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.997400346620433
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_009.npz",
+      "sha256": "48b5b1ad84277d1cb951c96f8ee68fb16c597e501907afe638be6e3463026ede",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1_0",
+      "episode_seed": 2953657686,
+      "observations": 13,
+      "transitions": 12,
+      "task_complete": true,
+      "crossings": 2,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_010.npz",
+      "sha256": "945ce4126e1269b81bd2b962b3d8e47fbfe3d78b3510ed8bb962189a29de1b53",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1",
+      "episode_seed": 1332870007,
+      "observations": 11,
+      "transitions": 10,
+      "task_complete": true,
+      "crossings": 1,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_011.npz",
+      "sha256": "cd06815101564b75c2106cef2f7df45b74f78839df33523882cf2d1e88c6d86c",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1_0",
+      "episode_seed": 2182327966,
+      "observations": 33,
+      "transitions": 32,
+      "task_complete": true,
+      "crossings": 2,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_012.npz",
+      "sha256": "58eac94ebf62040a460b79f4e58b1d07ac1f9e3372930f1c22d94569b95e9534",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1",
+      "episode_seed": 1538369074,
+      "observations": 9,
+      "transitions": 8,
+      "task_complete": true,
+      "crossings": 1,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_013.npz",
+      "sha256": "94ca0c64c4f1db72f90571263f2238ff66f0e85301703eb33ece8ef91543bf84",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1_0",
+      "episode_seed": 4128435470,
+      "observations": 21,
+      "transitions": 20,
+      "task_complete": true,
+      "crossings": 2,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_014.npz",
+      "sha256": "8b97dd91d8dba1e53fbb66dc56d63a3e7d79e29180e6cc50df6fcc800d63b5b7",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1",
+      "episode_seed": 814829561,
+      "observations": 15,
+      "transitions": 14,
+      "task_complete": true,
+      "crossings": 1,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.997400346620433
+      },
+      "failure_reason": ""
+    },
+    {
+      "file": "episode_015.npz",
+      "sha256": "eda7cafe003414cee96bfd8d59e3db9dca3671f920a8de4be834c659461da0e9",
+      "scene_id": "g1_simple_two_floor_elevator",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1_0",
+      "episode_seed": 475186739,
+      "observations": 16,
+      "transitions": 15,
+      "task_complete": true,
+      "crossings": 2,
+      "final_floor_coverage": {
+        "0": 0.9999999999999822,
+        "1": 0.9999999999999823
+      },
+      "failure_reason": ""
+    }
+  ],
+  "completed_episode_count": 16,
+  "successful_crossings": 24,
+  "task_successes": 16
+}

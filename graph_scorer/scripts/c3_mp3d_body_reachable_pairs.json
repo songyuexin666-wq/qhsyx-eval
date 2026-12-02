@@ -1,0 +1,39 @@
+{
+  "body_radius_m": 0.36,
+  "episode_dataset_sha256": "ca0a4579aeb98e301d9b01387632bd7f40772ee1de0279c89837cc9cd6699f2c",
+  "g1_planar_reach_m": 1.3,
+  "navmesh_baked_radius_m": 0.1,
+  "probe_resolution_m": 0.15,
+  "scenes": {
+    "ULsKaCPVFJR": {
+      "cup_handle": "065-b_cups.object_config.json",
+      "episode_id": 303,
+      "nearest_body_reachable_distance_m": 0.04032,
+      "planar_distance_m": 0.933095,
+      "receptacle_handle": "frl_apartment_wall_cabinet_02_:0003"
+    },
+    "WYY7iVyf5p8": {
+      "cup_handle": "065-i_cups.object_config.json",
+      "episode_id": 4,
+      "nearest_body_reachable_distance_m": 0.23771,
+      "planar_distance_m": 2.052563,
+      "receptacle_handle": "frl_apartment_basket_:0000"
+    },
+    "i5noydFURQK": {
+      "cup_handle": "065-f_cups.object_config.json",
+      "episode_id": 395,
+      "nearest_body_reachable_distance_m": 1.119258,
+      "planar_distance_m": 1.150664,
+      "receptacle_handle": "frl_apartment_wall_cabinet_02_:0000"
+    },
+    "pRbA3pwrgk9": null,
+    "yqstnuAEVhm": {
+      "cup_handle": "065-e_cups.object_config.json",
+      "episode_id": 366,
+      "nearest_body_reachable_distance_m": 0.302285,
+      "planar_distance_m": 6.085981,
+      "receptacle_handle": "frl_apartment_basket_:0001"
+    }
+  },
+  "schema": "c3_mp3d_body_reachable_pairs_v1"
+}

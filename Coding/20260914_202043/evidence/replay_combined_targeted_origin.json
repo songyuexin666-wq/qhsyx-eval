@@ -1,0 +1,39 @@
+{
+  "schema": "c3_crossfloor_replay_fork_v1",
+  "mode": "targeted",
+  "source_run": "/data/user/leviccdong/c3_dreamer/evaluations/iclr_cd81ffd_milestones_20260914/step_020000",
+  "source_checkpoint": "20260914T092057F034335",
+  "source_datasets": [
+    {
+      "path": "/data/user/leviccdong/c3_dreamer/diagnostics/crossfloor_training_20260914/training_twofloor_20",
+      "manifest_sha256": "e79c3f7c8bdb287b1d56c1c5c7f8b3edff5511abe8323e2fba06fec95ac25185",
+      "collected_episodes": 20,
+      "imported_episodes": 20
+    },
+    {
+      "path": "/data/user/leviccdong/c3_dreamer/diagnostics/crossfloor_training_20260914/training_with_return_24",
+      "manifest_sha256": "aef619df9c2a9f050e89cf00feed7235c15f32b3241cc3e1bc7a2f2e90fef268",
+      "collected_episodes": 16,
+      "imported_episodes": 16
+    }
+  ],
+  "collected_episodes": 36,
+  "episodes": 36,
+  "successful_crossings": 44,
+  "repeat": 1,
+  "unique_rows": 442,
+  "initial_replay_items": 0,
+  "added_rows": 442,
+  "final_replay_items": 410,
+  "reloaded_replay_items": 410,
+  "replay_tree": {
+    "files": 7,
+    "bytes": 5249693,
+    "sha256": "765a0950fb8442e97ab0bf4ce069efb59e7ee6a882853d6e97c76ffe8fa1e683"
+  },
+  "checkpoint_tree": {
+    "files": 6,
+    "bytes": 508160440,
+    "sha256": "de61a2268edc9d6387873ed547fdecebf3ab918140072ef4dc192c38d25d771b"
+  }
+}

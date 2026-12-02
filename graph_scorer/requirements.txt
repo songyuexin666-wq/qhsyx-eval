@@ -1,0 +1,8 @@
+# C³ 图观测和 Habitat worker 依赖。JAX learner 依赖由 deploy/dreamer 管理。
+# PyTorch 请按目标 CUDA 版本选择官方安装源。
+torch>=2.5
+numpy<3
+scipy>=1.10
+PyYAML>=5.4
+jsonschema>=4.18
+pytest>=7.0

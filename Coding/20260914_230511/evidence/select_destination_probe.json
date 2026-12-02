@@ -1,0 +1,28 @@
+{
+  "internal_target_floors": {
+    "select:1": 1,
+    "select:2": 2
+  },
+  "observed_destination_floors": {
+    "select:1": -1,
+    "select:2": -1
+  },
+  "observed_states_equal": true,
+  "observed_fields": [
+    "observed",
+    "held_by",
+    "placed_on",
+    "opened",
+    "pressed",
+    "facility_type",
+    "facility_state",
+    "facility_action",
+    "current_floor",
+    "destination_floor",
+    "served_floor",
+    "door_open",
+    "occupants",
+    "capacity",
+    "route_enabled"
+  ]
+}

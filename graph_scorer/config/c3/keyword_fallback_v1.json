@@ -1,0 +1,25 @@
+{
+  "schema_version": "keyword_fallback_v1",
+  "frozen": true,
+  "description": "TF.2 frozen keyword rule fallback. The keyword fallback must NOT create object queries by default; only the frozen positive micro-grammar below, when it simultaneously confirms the ABSENCE of negation/quotation/exemplification scopes, may produce a semantic search task. Otherwise the fallback emits clarification_required + pure_explore_degraded + empty query set. Matching is case-insensitive on the normalized text.",
+  "negation_markers": ["不要", "别", "不用", "无需", "不需要", "禁止", "除了", "do not", "don't", "dont", "not", "avoid", "skip", "except", "no need"],
+  "quotation_markers": ["\"", "“", "”", "例如", "比如", "举例", "such as", "for example", "e.g.", "quote"],
+  "object_keywords": {
+    "灭火器": "fire_extinguisher",
+    "fire extinguisher": "fire_extinguisher",
+    "extinguisher": "fire_extinguisher",
+    "伤员": "injured_person",
+    "victim": "injured_person",
+    "injured person": "injured_person",
+    "急救包": "first_aid_kit",
+    "first aid kit": "first_aid_kit",
+    "gas valve": "gas_valve",
+    "燃气阀": "gas_valve"
+  },
+  "room_all_keywords": ["所有房间", "所有可进入房间", "所有能够进入的房间", "所有能进入的房间", "每个房间", "all rooms", "all accessible rooms", "every room"],
+  "positive_grammar_templates": [
+    "^(请|麻烦)?(寻找|找到|找出|搜索|locate|find)\\s*(?P<label>.+)$",
+    "^(寻找|找到|找出|搜索|locate|find)\\s*(?P<label>.+)(并|然后)?.*$"
+  ],
+  "pure_explore_keywords": ["探索", "勘察", "explore", "exploration", "巡逻", "patrol"]
+}

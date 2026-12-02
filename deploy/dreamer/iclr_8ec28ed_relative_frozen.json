@@ -1,0 +1,1036 @@
+{
+  "qualification": "habitat_observed_exploration",
+  "factory": "c3_dreamerv3_habitat_env:make_env",
+  "worker_scenes": [
+    {
+      "scene_id": "g1_simple_two_floor_elevator",
+      "scene_category": "elevator_multifloor",
+      "interaction": "multi-floor traversal via elevator car (call panel button press, cabin ascent/descent, landing doors open/close on arrival)",
+      "scene": "/data/user/leviccdong/c3_dreamer/datasets/training_scenes_50/elevator/g1_simple_two_floor_elevator/scenes/g1_simple_two_floor_elevator.scene_instance.json",
+      "navmesh": "/data/user/leviccdong/c3_dreamer/datasets/training_scenes_50/elevator/g1_simple_two_floor_elevator/floor_navmeshes/g1_simple_two_floor_elevator/g1_simple_two_floor_elevator.g1.navmesh",
+      "scene_dataset_config": "/data/user/leviccdong/c3_dreamer/datasets/training_scenes_50/elevator/g1_simple_two_floor_elevator/g1_simple_two_floor_elevator.scene_dataset_config.json",
+      "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1",
+      "instruction": "探索全部楼层且每层覆盖率达到95%；按一楼上行电梯呼叫按钮和一楼电梯上行按钮前往二楼并找到二楼巡检标记；完成全部巡检任务，尽可能减少步数并保持团队通信连接",
+      "taskir": {
+        "schema_version": "taskir_v3",
+        "preference": {
+          "profile": "success_first"
+        },
+        "risk_attitude": "mean",
+        "subtasks": [
+          {
+            "id": "cover_floor0",
+            "type": "coverage",
+            "priority": 3,
+            "floor": 0,
+            "coverage_target_pct": 95
+          },
+          {
+            "id": "cover_floor1",
+            "type": "coverage",
+            "priority": 3,
+            "floor": 1,
+            "coverage_target_pct": 95
+          },
+          {
+            "id": "call_floor0_leg0",
+            "type": "manipulate",
+            "priority": 2,
+            "floor": 0,
+            "semantic_goal": {
+              "target_kind": "structure_class",
+              "operation": "press",
+              "quantifier": "any",
+              "label": "一楼上行电梯呼叫按钮"
+            }
+          },
+          {
+            "id": "select_up_leg0",
+            "type": "manipulate",
+            "priority": 2,
+            "floor": 0,
+            "semantic_goal": {
+              "target_kind": "structure_class",
+              "operation": "press",
+              "quantifier": "any",
+              "label": "一楼电梯上行按钮"
+            }
+          },
+          {
+            "id": "inspect_floor1",
+            "type": "semantic_search",
+            "priority": 3,
+            "floor": 1,
+            "semantic_goal": {
+              "target_kind": "object_instance",
+              "operation": "locate",
+              "quantifier": "any",
+              "label": "二楼巡检标记"
+            }
+          },
+          {
+            "id": "maintain_team_link",
+            "type": "comm_relay",
+            "priority": 2
+          }
+        ],
+        "precedence": [
+          [
+            "call_floor0_leg0",
+            "select_up_leg0"
+          ],
+          [
+            "select_up_leg0",
+            "inspect_floor1"
+          ]
+        ]
+      },
+      "skill_targets": [
+        {
+          "target_id": "track:g1_simple_two_floor_elevator:call:0",
+          "kind": "button",
+          "label": "一楼上行电梯呼叫按钮",
+          "position_xyz": [
+            0.68,
+            0.0,
+            1.02
+          ],
+          "detection_radius_m": 3.0,
+          "facility": {
+            "facility_id": "elevator:g1_simple_two_floor_elevator",
+            "type": "elevator",
+            "floor_levels_m": [
+              0.0,
+              4.1
+            ],
+            "cabin_xz": [
+              0.0,
+              -0.35
+            ],
+            "portal_xz": [
+              0.0,
+              1.02
+            ],
+            "boarding_radius_m": 2.75,
+            "capacity": 3,
+            "required_occupants": [
+              "g1",
+              "go2",
+              "wheeled"
+            ],
+            "action": "call",
+            "served_floor": 0
+          }
+        },
+        {
+          "target_id": "track:g1_simple_two_floor_elevator:select:0:up",
+          "kind": "button",
+          "label": "一楼电梯上行按钮",
+          "position_xyz": [
+            0.0,
+            0.0,
+            1.02
+          ],
+          "detection_radius_m": 3.0,
+          "facility": {
+            "facility_id": "elevator:g1_simple_two_floor_elevator",
+            "type": "elevator",
+            "floor_levels_m": [
+              0.0,
+              4.1
+            ],
+            "cabin_xz": [
+              0.0,
+              -0.35
+            ],
+            "portal_xz": [
+              0.0,
+              1.02
+            ],
+            "boarding_radius_m": 2.75,
+            "capacity": 3,
+            "required_occupants": [
+              "g1",
+              "go2",
+              "wheeled"
+            ],
+            "action": "select",
+            "served_floor": 0,
+            "floor_step": 1,
+            "minimum_departure_coverage_pct": 95.0
+          }
+        },
+        {
+          "target_id": "track:g1_simple_two_floor_elevator:goal:1",
+          "kind": "receptacle",
+          "label": "二楼巡检标记",
+          "position_xyz": [
+            1.37,
+            4.1,
+            1.55
+          ],
+          "detection_radius_m": 1.8
+        }
+      ],
+      "spawn_center_xyz": [
+        1.37,
+        0.0,
+        1.55
+      ],
+      "task_variants": [
+        {
+          "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1",
+          "instruction": "探索全部楼层且每层覆盖率达到95%；按一楼上行电梯呼叫按钮和一楼电梯上行按钮前往二楼并找到二楼巡检标记；完成全部巡检任务，尽可能减少步数并保持团队通信连接",
+          "taskir": {
+            "schema_version": "taskir_v3",
+            "preference": {
+              "profile": "success_first"
+            },
+            "risk_attitude": "mean",
+            "subtasks": [
+              {
+                "id": "cover_floor0",
+                "type": "coverage",
+                "priority": 3,
+                "floor": 0,
+                "coverage_target_pct": 95
+              },
+              {
+                "id": "cover_floor1",
+                "type": "coverage",
+                "priority": 3,
+                "floor": 1,
+                "coverage_target_pct": 95
+              },
+              {
+                "id": "call_floor0_leg0",
+                "type": "manipulate",
+                "priority": 2,
+                "floor": 0,
+                "semantic_goal": {
+                  "target_kind": "structure_class",
+                  "operation": "press",
+                  "quantifier": "any",
+                  "label": "一楼上行电梯呼叫按钮"
+                }
+              },
+              {
+                "id": "select_up_leg0",
+                "type": "manipulate",
+                "priority": 2,
+                "floor": 0,
+                "semantic_goal": {
+                  "target_kind": "structure_class",
+                  "operation": "press",
+                  "quantifier": "any",
+                  "label": "一楼电梯上行按钮"
+                }
+              },
+              {
+                "id": "inspect_floor1",
+                "type": "semantic_search",
+                "priority": 3,
+                "floor": 1,
+                "semantic_goal": {
+                  "target_kind": "object_instance",
+                  "operation": "locate",
+                  "quantifier": "any",
+                  "label": "二楼巡检标记"
+                }
+              },
+              {
+                "id": "maintain_team_link",
+                "type": "comm_relay",
+                "priority": 2
+              }
+            ],
+            "precedence": [
+              [
+                "call_floor0_leg0",
+                "select_up_leg0"
+              ],
+              [
+                "select_up_leg0",
+                "inspect_floor1"
+              ]
+            ]
+          },
+          "skill_targets": [
+            {
+              "target_id": "track:g1_simple_two_floor_elevator:call:0",
+              "kind": "button",
+              "label": "一楼上行电梯呼叫按钮",
+              "position_xyz": [
+                0.68,
+                0.0,
+                1.02
+              ],
+              "detection_radius_m": 3.0,
+              "facility": {
+                "facility_id": "elevator:g1_simple_two_floor_elevator",
+                "type": "elevator",
+                "floor_levels_m": [
+                  0.0,
+                  4.1
+                ],
+                "cabin_xz": [
+                  0.0,
+                  -0.35
+                ],
+                "portal_xz": [
+                  0.0,
+                  1.02
+                ],
+                "boarding_radius_m": 2.75,
+                "capacity": 3,
+                "required_occupants": [
+                  "g1",
+                  "go2",
+                  "wheeled"
+                ],
+                "action": "call",
+                "served_floor": 0
+              }
+            },
+            {
+              "target_id": "track:g1_simple_two_floor_elevator:select:0:up",
+              "kind": "button",
+              "label": "一楼电梯上行按钮",
+              "position_xyz": [
+                0.0,
+                0.0,
+                1.02
+              ],
+              "detection_radius_m": 3.0,
+              "facility": {
+                "facility_id": "elevator:g1_simple_two_floor_elevator",
+                "type": "elevator",
+                "floor_levels_m": [
+                  0.0,
+                  4.1
+                ],
+                "cabin_xz": [
+                  0.0,
+                  -0.35
+                ],
+                "portal_xz": [
+                  0.0,
+                  1.02
+                ],
+                "boarding_radius_m": 2.75,
+                "capacity": 3,
+                "required_occupants": [
+                  "g1",
+                  "go2",
+                  "wheeled"
+                ],
+                "action": "select",
+                "served_floor": 0,
+                "floor_step": 1,
+                "minimum_departure_coverage_pct": 95.0
+              }
+            },
+            {
+              "target_id": "track:g1_simple_two_floor_elevator:goal:1",
+              "kind": "receptacle",
+              "label": "二楼巡检标记",
+              "position_xyz": [
+                1.37,
+                4.1,
+                1.55
+              ],
+              "detection_radius_m": 1.8
+            }
+          ],
+          "spawn_center_xyz": [
+            1.37,
+            0.0,
+            1.55
+          ]
+        },
+        {
+          "variant_id": "g1_simple_two_floor_elevator:team:all_floors_1_0",
+          "instruction": "探索全部楼层且每层覆盖率达到95%；按一楼上行电梯呼叫按钮和一楼电梯上行按钮前往二楼并找到二楼巡检标记；按二楼下行电梯呼叫按钮和二楼电梯下行按钮前往一楼并找到一楼返程巡检标记；完成全部巡检任务，尽可能减少步数并保持团队通信连接",
+          "taskir": {
+            "schema_version": "taskir_v3",
+            "preference": {
+              "profile": "success_first"
+            },
+            "risk_attitude": "mean",
+            "subtasks": [
+              {
+                "id": "cover_floor0",
+                "type": "coverage",
+                "priority": 3,
+                "floor": 0,
+                "coverage_target_pct": 95
+              },
+              {
+                "id": "cover_floor1",
+                "type": "coverage",
+                "priority": 3,
+                "floor": 1,
+                "coverage_target_pct": 95
+              },
+              {
+                "id": "call_floor0_leg0",
+                "type": "manipulate",
+                "priority": 2,
+                "floor": 0,
+                "semantic_goal": {
+                  "target_kind": "structure_class",
+                  "operation": "press",
+                  "quantifier": "any",
+                  "label": "一楼上行电梯呼叫按钮"
+                }
+              },
+              {
+                "id": "select_up_leg0",
+                "type": "manipulate",
+                "priority": 2,
+                "floor": 0,
+                "semantic_goal": {
+                  "target_kind": "structure_class",
+                  "operation": "press",
+                  "quantifier": "any",
+                  "label": "一楼电梯上行按钮"
+                }
+              },
+              {
+                "id": "inspect_floor1",
+                "type": "semantic_search",
+                "priority": 3,
+                "floor": 1,
+                "semantic_goal": {
+                  "target_kind": "object_instance",
+                  "operation": "locate",
+                  "quantifier": "any",
+                  "label": "二楼巡检标记"
+                }
+              },
+              {
+                "id": "call_floor1_leg1",
+                "type": "manipulate",
+                "priority": 2,
+                "floor": 1,
+                "semantic_goal": {
+                  "target_kind": "structure_class",
+                  "operation": "press",
+                  "quantifier": "any",
+                  "label": "二楼下行电梯呼叫按钮"
+                }
+              },
+              {
+                "id": "select_down_leg1",
+                "type": "manipulate",
+                "priority": 2,
+                "floor": 1,
+                "semantic_goal": {
+                  "target_kind": "structure_class",
+                  "operation": "press",
+                  "quantifier": "any",
+                  "label": "二楼电梯下行按钮"
+                }
+              },
+              {
+                "id": "inspect_floor0",
+                "type": "semantic_search",
+                "priority": 3,
+                "floor": 0,
+                "semantic_goal": {
+                  "target_kind": "object_instance",
+                  "operation": "locate",
+                  "quantifier": "any",
+                  "label": "一楼返程巡检标记"
+                }
+              },
+              {
+                "id": "maintain_team_link",
+                "type": "comm_relay",
+                "priority": 2
+              }
+            ],
+            "precedence": [
+              [
+                "call_floor0_leg0",
+                "select_up_leg0"
+              ],
+              [
+                "select_up_leg0",
+                "inspect_floor1"
+              ],
+              [
+                "inspect_floor1",
+                "call_floor1_leg1"
+              ],
+              [
+                "call_floor1_leg1",
+                "select_down_leg1"
+              ],
+              [
+                "select_down_leg1",
+                "inspect_floor0"
+              ]
+            ]
+          },
+          "skill_targets": [
+            {
+              "target_id": "track:g1_simple_two_floor_elevator:call:0",
+              "kind": "button",
+              "label": "一楼上行电梯呼叫按钮",
+              "position_xyz": [
+                0.68,
+                0.0,
+                1.02
+              ],
+              "detection_radius_m": 3.0,
+              "facility": {
+                "facility_id": "elevator:g1_simple_two_floor_elevator",
+                "type": "elevator",
+                "floor_levels_m": [
+                  0.0,
+                  4.1
+                ],
+                "cabin_xz": [
+                  0.0,
+                  -0.35
+                ],
+                "portal_xz": [
+                  0.0,
+                  1.02
+                ],
+                "boarding_radius_m": 2.75,
+                "capacity": 3,
+                "required_occupants": [
+                  "g1",
+                  "go2",
+                  "wheeled"
+                ],
+                "action": "call",
+                "served_floor": 0
+              }
+            },
+            {
+              "target_id": "track:g1_simple_two_floor_elevator:select:0:up",
+              "kind": "button",
+              "label": "一楼电梯上行按钮",
+              "position_xyz": [
+                0.0,
+                0.0,
+                1.02
+              ],
+              "detection_radius_m": 3.0,
+              "facility": {
+                "facility_id": "elevator:g1_simple_two_floor_elevator",
+                "type": "elevator",
+                "floor_levels_m": [
+                  0.0,
+                  4.1
+                ],
+                "cabin_xz": [
+                  0.0,
+                  -0.35
+                ],
+                "portal_xz": [
+                  0.0,
+                  1.02
+                ],
+                "boarding_radius_m": 2.75,
+                "capacity": 3,
+                "required_occupants": [
+                  "g1",
+                  "go2",
+                  "wheeled"
+                ],
+                "action": "select",
+                "served_floor": 0,
+                "floor_step": 1,
+                "minimum_departure_coverage_pct": 95.0
+              }
+            },
+            {
+              "target_id": "track:g1_simple_two_floor_elevator:goal:1",
+              "kind": "receptacle",
+              "label": "二楼巡检标记",
+              "position_xyz": [
+                1.37,
+                4.1,
+                1.55
+              ],
+              "detection_radius_m": 1.8
+            },
+            {
+              "target_id": "track:g1_simple_two_floor_elevator:call:1",
+              "kind": "button",
+              "label": "二楼下行电梯呼叫按钮",
+              "position_xyz": [
+                0.68,
+                4.1,
+                1.02
+              ],
+              "detection_radius_m": 3.0,
+              "facility": {
+                "facility_id": "elevator:g1_simple_two_floor_elevator",
+                "type": "elevator",
+                "floor_levels_m": [
+                  0.0,
+                  4.1
+                ],
+                "cabin_xz": [
+                  0.0,
+                  -0.35
+                ],
+                "portal_xz": [
+                  0.0,
+                  1.02
+                ],
+                "boarding_radius_m": 2.75,
+                "capacity": 3,
+                "required_occupants": [
+                  "g1",
+                  "go2",
+                  "wheeled"
+                ],
+                "action": "call",
+                "served_floor": 1
+              }
+            },
+            {
+              "target_id": "track:g1_simple_two_floor_elevator:select:1:down",
+              "kind": "button",
+              "label": "二楼电梯下行按钮",
+              "position_xyz": [
+                0.0,
+                4.1,
+                1.02
+              ],
+              "detection_radius_m": 3.0,
+              "facility": {
+                "facility_id": "elevator:g1_simple_two_floor_elevator",
+                "type": "elevator",
+                "floor_levels_m": [
+                  0.0,
+                  4.1
+                ],
+                "cabin_xz": [
+                  0.0,
+                  -0.35
+                ],
+                "portal_xz": [
+                  0.0,
+                  1.02
+                ],
+                "boarding_radius_m": 2.75,
+                "capacity": 3,
+                "required_occupants": [
+                  "g1",
+                  "go2",
+                  "wheeled"
+                ],
+                "action": "select",
+                "served_floor": 1,
+                "floor_step": -1,
+                "minimum_departure_coverage_pct": 95.0
+              }
+            },
+            {
+              "target_id": "track:g1_simple_two_floor_elevator:goal:0",
+              "kind": "receptacle",
+              "label": "一楼返程巡检标记",
+              "position_xyz": [
+                1.37,
+                0.0,
+                1.55
+              ],
+              "detection_radius_m": 1.8
+            }
+          ],
+          "spawn_center_xyz": [
+            1.37,
+            0.0,
+            1.55
+          ]
+        }
+      ]
+    },
+    {
+      "scene_id": "apt_5",
+      "scene_category": "openable_doors",
+      "interaction": "openable room doors (door1/door2/door3/doubledoor URDF) plus shared fridge/cabinet/kitchen-cupboard/drawer articulation in the same apartment",
+      "scene": "/data/user/leviccdong/c3_dreamer/datasets/ReplicaCAD_dataset/configs/scenes/apt_5.scene_instance.json",
+      "navmesh": "/data/user/leviccdong/c3_dreamer/datasets/ReplicaCAD_dataset/navmeshes/apt_5.navmesh",
+      "scene_dataset_config": "/data/user/leviccdong/c3_dreamer/datasets/ReplicaCAD_dataset/replicaCAD.scene_dataset_config.json",
+      "instruction": "打开房间门，让轮式车通过并到达门后巡检标记；探索全部可达区域且覆盖率达到95%，尽可能减少步数并保持团队通信连接",
+      "taskir": {
+        "schema_version": "taskir_v3",
+        "preference": {
+          "profile": "success_first"
+        },
+        "risk_attitude": "mean",
+        "subtasks": [
+          {
+            "id": "cover_building",
+            "type": "coverage",
+            "priority": 3,
+            "coverage_target_pct": 95
+          },
+          {
+            "id": "open_shared_door",
+            "type": "manipulate",
+            "priority": 3,
+            "semantic_goal": {
+              "target_kind": "structure_class",
+              "operation": "open",
+              "quantifier": "any",
+              "label": "房间门"
+            }
+          },
+          {
+            "id": "inspect_behind_door",
+            "type": "semantic_search",
+            "priority": 3,
+            "semantic_goal": {
+              "target_kind": "structure_class",
+              "operation": "locate",
+              "quantifier": "any",
+              "label": "门后巡检标记"
+            }
+          },
+          {
+            "id": "maintain_team_link",
+            "type": "comm_relay",
+            "priority": 2
+          }
+        ],
+        "precedence": [
+          [
+            "open_shared_door",
+            "inspect_behind_door"
+          ]
+        ]
+      },
+      "spawn_center_xyz": [
+        -0.35,
+        0.1,
+        -1.4
+      ],
+      "skill_targets": [
+        {
+          "target_id": "track:apt_5:door2",
+          "kind": "door",
+          "label": "房间门",
+          "position_xyz": [
+            -0.35,
+            0.1,
+            -2.0
+          ],
+          "detection_radius_m": 3.0,
+          "physical": {
+            "articulated_template": "door2",
+            "joint_position_offset": 0,
+            "open_joint_position": -1.7,
+            "closed_joint_position": 0.0,
+            "gate_axis": "z",
+            "gate_coordinate": -2.65,
+            "gate_span_axis": "x",
+            "gate_span": [
+              -1.4,
+              0.7
+            ]
+          }
+        },
+        {
+          "target_id": "track:apt_5:behind_door",
+          "kind": "receptacle",
+          "label": "门后巡检标记",
+          "position_xyz": [
+            -0.35,
+            0.1,
+            -4.1
+          ],
+          "detection_radius_m": 3.0,
+          "completion_robot_id": "wheeled",
+          "completion_radius_m": 0.8,
+          "requires_open_target_id": "track:apt_5:door2"
+        }
+      ]
+    },
+    {
+      "scene_id": "WYY7iVyf5p8",
+      "scene_category": "interactive_objects_cups",
+      "interaction": "pick-up/rearrangement of loose YCB rigid objects (each episode includes a cup/mug among ~15 placed objects) on top of a real MP3D house scan",
+      "scene": "/data/user/leviccdong/c3_dreamer/datasets/training_scenes_50/interactive_objects_mp3d_ycb/mp3d/WYY7iVyf5p8/WYY7iVyf5p8.habitat_geometry_only.glb",
+      "navmesh": "/data/user/leviccdong/c3_dreamer/datasets/training_scenes_50/interactive_objects_mp3d_ycb/mp3d/WYY7iVyf5p8/WYY7iVyf5p8.navmesh",
+      "variant_id": "WYY7iVyf5p8:explore_and_find_cup",
+      "instruction": "探索当前建筑并找到杯子；任务期间保持团队通信连接，优先保证任务成功并缩短完成时间",
+      "taskir": {
+        "schema_version": "taskir_v3",
+        "preference": {
+          "profile": "success_first"
+        },
+        "risk_attitude": "mean",
+        "subtasks": [
+          {
+            "id": "cover_building",
+            "type": "coverage",
+            "priority": 3,
+            "coverage_target_pct": 95
+          },
+          {
+            "id": "find_cup",
+            "type": "semantic_search",
+            "priority": 3,
+            "semantic_goal": {
+              "target_kind": "object_instance",
+              "operation": "locate",
+              "quantifier": "any",
+              "label": "杯子"
+            }
+          },
+          {
+            "id": "maintain_team_link",
+            "type": "comm_relay",
+            "priority": 2
+          }
+        ],
+        "precedence": []
+      },
+      "spawn_center_xyz": null,
+      "skill_targets": [
+        {
+          "target_id": "track:WYY7iVyf5p8:cup",
+          "kind": "object",
+          "label": "杯子",
+          "position_xyz": [
+            -3.73464,
+            -1.95493,
+            1.39813
+          ],
+          "detection_radius_m": 2.0
+        }
+      ],
+      "task_variants": [
+        {
+          "variant_id": "WYY7iVyf5p8:explore_and_find_cup",
+          "instruction": "探索当前建筑并找到杯子；任务期间保持团队通信连接，优先保证任务成功并缩短完成时间",
+          "taskir": {
+            "schema_version": "taskir_v3",
+            "preference": {
+              "profile": "success_first"
+            },
+            "risk_attitude": "mean",
+            "subtasks": [
+              {
+                "id": "cover_building",
+                "type": "coverage",
+                "priority": 3,
+                "coverage_target_pct": 95
+              },
+              {
+                "id": "find_cup",
+                "type": "semantic_search",
+                "priority": 3,
+                "semantic_goal": {
+                  "target_kind": "object_instance",
+                  "operation": "locate",
+                  "quantifier": "any",
+                  "label": "杯子"
+                }
+              },
+              {
+                "id": "maintain_team_link",
+                "type": "comm_relay",
+                "priority": 2
+              }
+            ],
+            "precedence": []
+          },
+          "spawn_center_xyz": null,
+          "skill_targets": [
+            {
+              "target_id": "track:WYY7iVyf5p8:cup",
+              "kind": "object",
+              "label": "杯子",
+              "position_xyz": [
+                -3.73464,
+                -1.95493,
+                1.39813
+              ],
+              "detection_radius_m": 2.0
+            }
+          ]
+        },
+        {
+          "instruction": "把杯子放进篮子；探索全部可达区域且覆盖率达到95%，尽可能减少步数并保持团队通信连接",
+          "taskir": {
+            "schema_version": "taskir_v3",
+            "preference": {
+              "profile": "success_first"
+            },
+            "risk_attitude": "mean",
+            "subtasks": [
+              {
+                "id": "cover_building",
+                "type": "coverage",
+                "priority": 3,
+                "coverage_target_pct": 95
+              },
+              {
+                "id": "pick_cup",
+                "type": "manipulate",
+                "semantic_goal": {
+                  "target_kind": "object_instance",
+                  "operation": "pick",
+                  "quantifier": "any",
+                  "label": "杯子"
+                }
+              },
+              {
+                "id": "place_cup",
+                "type": "manipulate",
+                "semantic_goal": {
+                  "target_kind": "object_instance",
+                  "operation": "place",
+                  "quantifier": "any",
+                  "label": "篮子"
+                }
+              },
+              {
+                "id": "maintain_team_link",
+                "type": "comm_relay",
+                "priority": 2
+              }
+            ],
+            "precedence": [
+              [
+                "pick_cup",
+                "place_cup"
+              ]
+            ]
+          },
+          "spawn_center_xyz": [
+            -3.73464,
+            -1.95493,
+            1.39813
+          ],
+          "skill_targets": [
+            {
+              "target_id": "track:WYY7iVyf5p8:cup",
+              "kind": "object",
+              "label": "杯子",
+              "position_xyz": [
+                -3.73464,
+                -1.95493,
+                1.39813
+              ],
+              "detection_radius_m": 2.0
+            },
+            {
+              "target_id": "track:WYY7iVyf5p8:receptacle",
+              "kind": "receptacle",
+              "label": "篮子",
+              "position_xyz": [
+                -3.98112,
+                -2.29917,
+                3.43584
+              ],
+              "detection_radius_m": 3.0
+            }
+          ],
+          "source_episode_id": 4,
+          "source_object_config": "065-i_cups.object_config.json",
+          "source_receptacle_handle": "frl_apartment_basket_:0000",
+          "source_receptacle_planar_distance_m": 2.052562894164269,
+          "source_receptacle_vertical_delta_m": 0.3442400000000001,
+          "source_body_reachable": true,
+          "variant_id": "WYY7iVyf5p8:pick_place_cup"
+        }
+      ]
+    },
+    {
+      "scene_id": "v3_sc3_staging_18",
+      "scene_category": "general_physical",
+      "interaction": "same shared fridge/cabinet/drawer/door articulation, spread evenly across all 4 macro furniture-arrangement variations (sc0-sc3) for layout diversity",
+      "scene": "/data/user/leviccdong/c3_dreamer/datasets/ReplicaCAD_dataset/configs/scenes/v3_sc3_staging_18.scene_instance.json",
+      "navmesh": "/data/user/leviccdong/c3_dreamer/datasets/ReplicaCAD_dataset/navmeshes/v3_sc3_staging_18.navmesh",
+      "scene_dataset_config": "/data/user/leviccdong/c3_dreamer/datasets/ReplicaCAD_dataset/replicaCAD.scene_dataset_config.json",
+      "instruction": "探索全部可达区域且覆盖率达到95%，尽可能减少步数，同时保持团队通信连接",
+      "taskir": {
+        "schema_version": "taskir_v3",
+        "preference": {
+          "profile": "coverage_first"
+        },
+        "risk_attitude": "mean",
+        "subtasks": [
+          {
+            "id": "cover_building",
+            "type": "coverage",
+            "priority": 3,
+            "coverage_target_pct": 95
+          },
+          {
+            "id": "maintain_team_link",
+            "type": "comm_relay",
+            "priority": 2
+          }
+        ],
+        "precedence": []
+      }
+    },
+    {
+      "scene_id": "v3_sc2_staging_18",
+      "scene_category": "general_physical",
+      "interaction": "same shared fridge/cabinet/drawer/door articulation, spread evenly across all 4 macro furniture-arrangement variations (sc0-sc3) for layout diversity",
+      "scene": "/data/user/leviccdong/c3_dreamer/datasets/ReplicaCAD_dataset/configs/scenes/v3_sc2_staging_18.scene_instance.json",
+      "navmesh": "/data/user/leviccdong/c3_dreamer/datasets/ReplicaCAD_dataset/navmeshes/v3_sc2_staging_18.navmesh",
+      "scene_dataset_config": "/data/user/leviccdong/c3_dreamer/datasets/ReplicaCAD_dataset/replicaCAD.scene_dataset_config.json",
+      "instruction": "探索全部可达区域且覆盖率达到95%，尽可能减少步数，同时保持团队通信连接",
+      "taskir": {
+        "schema_version": "taskir_v3",
+        "preference": {
+          "profile": "coverage_first"
+        },
+        "risk_attitude": "mean",
+        "subtasks": [
+          {
+            "id": "cover_building",
+            "type": "coverage",
+            "priority": 3,
+            "coverage_target_pct": 95
+          },
+          {
+            "id": "maintain_team_link",
+            "type": "comm_relay",
+            "priority": 2
+          }
+        ],
+        "precedence": []
+      }
+    }
+  ],
+  "kwargs": {
+    "output": "replaced_by_frozen_collector",
+    "segment_ticks": 60,
+    "episode_segments": 64,
+    "max_plans": 64,
+    "max_nodes": 32,
+    "max_topology": 192,
+    "max_frontiers": 96,
+    "max_edges": 2048,
+    "max_atoms_per_robot": 8,
+    "seed": 20270015,
+    "coverage_scale_m2": 100.0,
+    "time_scale_s": 6.0,
+    "collision_scale_count": 100.0,
+    "energy_scale_wh": 0.2,
+    "communication_range_m": 8.0,
+    "semantic_miss_probability": 0.15,
+    "semantic_position_std_m": 0.08,
+    "semantic_confidence_mean": 0.85,
+    "semantic_confidence_std": 0.08,
+    "semantic_max_delay_segments": 2,
+    "semantic_stale_after_segments": 8,
+    "frontier_min_cluster_size": 2,
+    "rgbd_pixel_stride": 4
+  }
+}

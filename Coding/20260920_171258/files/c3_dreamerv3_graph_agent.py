@@ -1,0 +1,960 @@
+"""C3 heterograph world model on the pinned DreamerV3 learner.
+
+Joint plans remain the only environment action. The RSSM transition also gets
+the selected plan's observed physical descriptor, so slot reuse across states
+cannot silently change the action meaning seen by the dynamics model.
+"""
+import math
+
+import elements
+import jax
+import jax.numpy as jnp
+import ninjax as nj
+import embodied.jax
+import embodied.jax.nets as nn
+from dreamerv3.agent import (
+    Agent as UpstreamAgent, concat, f32, imag_loss, isimage, prefix,
+    repl_loss, sample, sg)
+from dreamerv3.rssm import Decoder, RSSM as UpstreamRSSM
+
+# Must match the numeric suffix emitted by world_model.raw_graph. Keep this
+# module importable in the JAX-only learner environment.
+SKILL_STATE_WIDTH = 26
+GRAPH_NODE_WIDTH = 70
+PLAN_ROBOTS = 3
+PLAN_SKILLS = 8
+PLAN_SKILL_OFFSET = 4
+GOTO_SKILL_INDEX = 1
+INTERACTION_SKILL_BEGIN = 2
+
+
+def teacher_plan_distribution(candidates, observed_valid, target_plan):
+    """Turn one demonstrated plan into a graded distribution over legal plans.
+
+    Plans are equivalent when their robot-specific interaction skills and
+    interaction targets match and they use the same number of robots for GOTO.
+    This intentionally ignores which frontier a supporting robot explores.
+    Plans that preserve the demonstrated interaction but use less exploration
+    remain acceptable with lower weight; every other legal plan gets a small
+    floor instead of being treated as categorically wrong.
+    """
+    observed_valid = jnp.asarray(observed_valid, bool)
+    target_plan = jnp.asarray(target_plan, jnp.int32)
+    candidates = jnp.asarray(candidates, jnp.float32)
+    plans = observed_valid.shape[-1]
+    prefix_shape = observed_valid.shape[:-1]
+    if target_plan.shape != prefix_shape or candidates.shape[:-1] != prefix_shape:
+        raise ValueError(dict(
+            candidates=candidates.shape, observed_valid=observed_valid.shape,
+            target_plan=target_plan.shape))
+    packed = plans * PLAN_ROBOTS
+    if candidates.shape[-1] % packed:
+        raise ValueError(
+            f'candidate width {candidates.shape[-1]} is not divisible by {packed}')
+    control_width = candidates.shape[-1] // packed
+    if control_width < PLAN_SKILL_OFFSET + PLAN_SKILLS:
+        raise ValueError(f'candidate control width is too small: {control_width}')
+    controls = candidates.reshape(
+        (*prefix_shape, plans, PLAN_ROBOTS, control_width))
+    safe_target = jnp.clip(target_plan, 0, plans - 1)
+    selected = jnp.take_along_axis(
+        controls, safe_target[..., None, None, None], axis=-3).squeeze(-3)
+
+    skill_begin = PLAN_SKILL_OFFSET
+    interaction_begin = skill_begin + INTERACTION_SKILL_BEGIN
+    interaction_end = skill_begin + PLAN_SKILLS
+    interaction = controls[..., interaction_begin:interaction_end] > .5
+    selected_interaction = selected[..., interaction_begin:interaction_end] > .5
+    same_skills = jnp.all(
+        interaction == selected_interaction[..., None, :, :], axis=(-1, -2))
+    interaction_active = jnp.any(interaction, axis=-1)
+    selected_active = jnp.any(selected_interaction, axis=-1)
+    target_valid = controls[..., 1] > .5
+    selected_target_valid = selected[..., 1] > .5
+    target_index = controls[..., 0].astype(jnp.int32)
+    selected_target_index = selected[..., 0].astype(jnp.int32)
+    same_targets = jnp.all(
+        ~interaction_active | (
+            target_valid & selected_target_valid[..., None, :]
+            & (target_index == selected_target_index[..., None, :])), axis=-1)
+    same_interaction = same_skills & same_targets
+
+    goto_column = skill_begin + GOTO_SKILL_INDEX
+    goto_count = (controls[..., goto_column] > .5).sum(-1)
+    selected_goto_count = (selected[..., goto_column] > .5).sum(-1)
+    same_support = goto_count == selected_goto_count[..., None]
+    exact = jax.nn.one_hot(safe_target, plans, dtype=bool)
+    weights = jnp.where(
+        same_interaction & same_support, 1.0,
+        jnp.where(same_interaction, 0.35, 0.02))
+    weights = jnp.where(exact, 1.0, weights)
+    weights = jnp.where(observed_valid, weights, 0.0)
+    return weights / jnp.maximum(weights.sum(-1, keepdims=True), 1e-8)
+
+
+def teacher_behavior_cloning(
+        logits, observed_valid, target_plan, teacher_mask, is_last,
+        candidates=None):
+    """Masked teacher cross entropy, normalized over usable teacher rows.
+
+    The inputs are all aligned to the same observation time step. Invalid or
+    terminal teacher rows never contribute a gradient, but remain visible via
+    ``bc/valid_teacher_fraction`` so corrupt Replay cannot silently look healthy.
+    """
+    logits = jnp.asarray(logits, jnp.float32)
+    observed_valid = jnp.asarray(observed_valid, bool)
+    target_plan = jnp.asarray(target_plan, jnp.int32)
+    teacher_mask = jnp.asarray(teacher_mask, bool)
+    is_last = jnp.asarray(is_last, bool)
+    if (observed_valid.shape != logits.shape
+            or target_plan.shape != logits.shape[:-1]
+            or teacher_mask.shape != target_plan.shape
+            or is_last.shape != target_plan.shape):
+        raise ValueError(dict(
+            logits=logits.shape, observed_valid=observed_valid.shape,
+            target_plan=target_plan.shape, teacher_mask=teacher_mask.shape,
+            is_last=is_last.shape))
+
+    plans = logits.shape[-1]
+    requested = teacher_mask & ~is_last
+    in_range = (target_plan >= 0) & (target_plan < plans)
+    safe_target = jnp.clip(target_plan, 0, plans - 1)
+    target_valid = jnp.take_along_axis(
+        observed_valid, safe_target[..., None], axis=-1)[..., 0]
+    usable = requested & in_range & target_valid
+
+    masked_logits = jnp.where(observed_valid, logits, -1e30)
+    log_probability = jax.nn.log_softmax(masked_logits, axis=-1)
+    if candidates is None:
+        target_distribution = jax.nn.one_hot(
+            safe_target, plans, dtype=jnp.float32)
+    else:
+        target_distribution = teacher_plan_distribution(
+            candidates, observed_valid, target_plan)
+    nll = -(target_distribution * log_probability).sum(-1)
+    teacher_count = requested.astype(jnp.float32).sum()
+    usable_count = usable.astype(jnp.float32).sum()
+    denominator = jnp.maximum(usable_count, 1.)
+    # GraphAgent.loss reduces every per-row loss with mean(). Rescale here so
+    # the resulting scalar is a teacher-row mean, independent of batch mix.
+    loss = (nll * usable.astype(jnp.float32)
+            * (target_plan.size / denominator))
+    prediction = jnp.argmax(masked_logits, axis=-1).astype(jnp.int32)
+    accuracy = (
+        ((prediction == target_plan) & usable).astype(jnp.float32).sum()
+        / denominator)
+    prediction_score = jnp.take_along_axis(
+        target_distribution, prediction[..., None], axis=-1)[..., 0]
+    best_score = target_distribution.max(-1)
+    class_accuracy = (
+        ((prediction_score >= best_score - 1e-6) & usable)
+        .astype(jnp.float32).sum() / denominator)
+    target_entropy = (-(target_distribution * jnp.log(jnp.maximum(
+        target_distribution, 1e-8))).sum(-1) * usable).sum() / denominator
+    metrics = {
+        'bc/loss': loss.mean(),
+        'bc/teacher_count': teacher_count,
+        'bc/accuracy': accuracy,
+        'bc/class_accuracy': class_accuracy,
+        'bc/target_entropy': target_entropy,
+        'bc/valid_teacher_fraction': (
+            usable_count / jnp.maximum(teacher_count, 1.)),
+    }
+    return loss, metrics
+
+class GraphEncoder(nj.Module):
+    units: int = 64
+    layers: int = 3
+
+    def __init__(self, obs_space):
+        self.spaces = obs_space
+        self.nodes = obs_space['graphmask'].shape[0]
+        self.edges = obs_space['edgemask'].shape[0]
+        self.plans = obs_space['candidatevalid'].shape[0]
+        self.node_width = obs_space['graphnodes'].shape[0] // self.nodes
+        if (obs_space['graphnodes'].shape[0] != self.nodes * GRAPH_NODE_WIDTH
+                or self.node_width != GRAPH_NODE_WIDTH):
+            raise ValueError(
+                f'C3 graph-node ABI requires width {GRAPH_NODE_WIDTH}; '
+                f'got {self.node_width}. Old replay and checkpoints need '
+                'their original release.')
+        self.edge_width = obs_space['graphedges'].shape[0] // self.edges
+        self.action_width = obs_space['candidates'].shape[0] // (self.plans * 3)
+
+    @property
+    def entry_space(self): return {}
+
+    def initial(self, batch_size): return {}
+
+    def truncate(self, entries, carry=None): return {}
+
+    def __call__(self, carry, obs, reset, training, single=False):
+        shape = reset.shape
+        batch = math.prod(shape)
+        cast = lambda x: jnp.asarray(x, jnp.float32)
+        nodes = cast(obs['graphnodes']).reshape(batch, self.nodes, self.node_width)
+        mask = cast(obs['graphmask']).reshape(batch, self.nodes)
+        types = obs['graphtypes'].reshape(batch, self.nodes).astype(jnp.int32)
+        edges = cast(obs['graphedges']).reshape(batch, self.edges, self.edge_width)
+        edge_mask = cast(obs['edgemask']).reshape(batch, self.edges)
+        source = edges[:, :, 0].astype(jnp.int32)
+        target = edges[:, :, 1].astype(jnp.int32)
+        relation = edges[:, :, 2].astype(jnp.int32)
+        symlog = lambda x: jnp.sign(x) * jnp.log1p(jnp.abs(x))
+        linear = lambda name, value, width=self.units: self.sub(
+            name, nn.Linear, width)(nn.cast(value))
+        x = linear('node', jnp.concatenate([
+            symlog(nodes), jax.nn.one_hot(types, 9)], -1))
+        x = jax.nn.silu(x) * mask[:, :, None]
+        edge_input = jnp.concatenate([
+            symlog(edges[:, :, 3:]), jax.nn.one_hot(relation, 64)], -1)
+        gather = lambda data, index: jax.vmap(lambda a, i: a[i])(data, index)
+        segment_sum = jax.vmap(lambda a, i: jax.ops.segment_sum(a, i, self.nodes))
+        segment_max = jax.vmap(lambda a, i: jax.ops.segment_max(a, i, self.nodes))
+        for layer in range(self.layers):
+            q = linear(f'q{layer}', x)
+            k = linear(f'k{layer}', x)
+            v = linear(f'v{layer}', x)
+            edge_value = linear(f'e{layer}', edge_input)
+            score = (gather(q, target) * (gather(k, source) + edge_value)).sum(-1)
+            score = score / math.sqrt(self.units)
+            score = jnp.where(edge_mask > 0, score, -1e30)
+            maximum = gather(segment_max(score, target), target)
+            weight = jnp.exp(score - maximum) * edge_mask
+            weight = weight / (gather(segment_sum(weight, target), target) + 1e-8)
+            message = segment_sum(
+                (gather(v, source) + edge_value) * weight[:, :, None], target)
+            delta = linear(f'out{layer}', jax.nn.silu(message))
+            x = self.sub(f'norm{layer}', nn.Norm, 'rms')(
+                nn.cast(x + delta)) * mask[:, :, None]
+        pooled = []
+        for kind in range(9):
+            active = mask * (types == kind)
+            pooled.append((x * active[:, :, None]).sum(1) /
+                          (active.sum(1)[:, None] + 1e-8))
+        plans = cast(obs['candidates']).reshape(
+            batch, self.plans, 3, self.action_width)
+        target_index = plans[:, :, :, 0].reshape(batch, -1).astype(jnp.int32)
+        task_index = plans[:, :, :, 2].reshape(batch, -1).astype(jnp.int32)
+        target_tokens = gather(x, target_index).reshape(
+            batch, self.plans, 3, self.units) * plans[:, :, :, 1:2]
+        task_tokens = gather(x, task_index).reshape(
+            batch, self.plans, 3, self.units) * plans[:, :, :, 3:4]
+        robot_tokens = jnp.broadcast_to(x[:, None, :3, :], target_tokens.shape)
+        controls = jnp.concatenate([
+            robot_tokens, target_tokens, task_tokens, symlog(plans[:, :, :, 4:])], -1)
+        controls = jax.nn.silu(linear('control', controls))
+        joint = linear('joint', controls.reshape(batch, self.plans, -1))
+        valid = cast(obs['candidatevalid']).reshape(batch, self.plans)
+        joint = joint * valid[:, :, None]
+        token = jnp.concatenate([
+            x[:, :3].reshape(batch, -1), *pooled, joint.reshape(batch, -1),
+            valid, cast(obs['frameage']).reshape(batch, -1)], -1)
+        token = jax.nn.silu(linear('output', token, self.units * 4))
+        return carry, {}, token.reshape((*shape, -1))
+
+
+class GraphDecoder(Decoder):
+    """Bernoulli masks and active-node weighted continuous reconstruction."""
+    units: int = 1024
+    norm: str = 'rms'
+    act: str = 'gelu'
+    outscale: float = 1.0
+    depth: int = 64
+    mults: tuple = (2, 3, 4, 4)
+    layers: int = 3
+    kernel: int = 5
+    symlog: bool = True
+    bspace: int = 8
+    outer: bool = False
+    strided: bool = False
+
+    def _hidden(self, feat, bshape):
+        inp = [nn.cast(feat[k]) for k in ('stoch', 'deter')]
+        inp = [x.reshape((math.prod(bshape), -1)) for x in inp]
+        inp = jnp.concatenate(inp, -1)
+        kw = dict(**self.kw, act=self.act, norm=self.norm)
+        x = self.sub('mlp', nn.MLP, self.layers, self.units, **kw)(inp)
+        return x.reshape((*bshape, *x.shape[1:]))
+
+    def candidate_logits(self, feat, bdims):
+        x = self._hidden(feat, feat['deter'].shape[:bdims])
+        shape = self.obs_space['candidatevalid'].shape
+        return self.sub('candidatevalid_logit', nn.Linear, shape,
+                        **dict(**self.kw, outscale=self.outscale))(x)
+
+    def __call__(self, carry, feat, reset, training, single=False):
+        x = self._hidden(feat, reset.shape)
+        heads = {}
+        for key in ('graphnodes', 'frameage'):
+            shape = self.obs_space[key].shape
+            pred = self.sub(f'{key}_pred', nn.Linear, shape,
+                            **dict(**self.kw, outscale=self.outscale))(x)
+            output = embodied.jax.outs.MSE(
+                pred, nn.symlog if self.symlog else None)
+            heads[key] = embodied.jax.outs.Agg(output, len(shape), jnp.mean)
+        graph_shape = self.obs_space['graphmask'].shape
+        graph_logit = self.sub('graphmask_logit', nn.Linear, graph_shape,
+                               **dict(**self.kw, outscale=self.outscale))(x)
+        heads['graphmask'] = embodied.jax.outs.Agg(
+            embodied.jax.outs.Binary(graph_logit), len(graph_shape), jnp.mean)
+        candidate_shape = self.obs_space['candidatevalid'].shape
+        candidate_logit = self.sub(
+            'candidatevalid_logit', nn.Linear, candidate_shape,
+            **dict(**self.kw, outscale=self.outscale))(x)
+        heads['candidatevalid'] = embodied.jax.outs.Agg(
+            embodied.jax.outs.Binary(candidate_logit),
+            len(candidate_shape), jnp.mean)
+        return carry, {}, heads
+
+
+class SemanticActionRSSM(UpstreamRSSM):
+    """RSSM transition conditioned on plan identity and physical semantics."""
+
+    # Ninjax fields are not inherited by its metaclass. Repeat the upstream
+    # RSSM field contract so the subclass receives the same configured state.
+    deter: int = 4096
+    hidden: int = 2048
+    stoch: int = 32
+    classes: int = 32
+    norm: str = 'rms'
+    act: str = 'gelu'
+    unroll: bool = False
+    unimix: float = 0.01
+    outscale: float = 1.0
+    imglayers: int = 2
+    obslayers: int = 1
+    dynlayers: int = 1
+    absolute: bool = False
+    blocks: int = 8
+    free_nats: float = 1.0
+
+    def __init__(self, act_space, plans, context_width, **kw):
+        super().__init__(act_space, **kw)
+        self.plans = int(plans)
+        self.context_width = int(context_width)
+
+    def predict_action_contexts(self, feat):
+        stoch = feat['stoch'].reshape((*feat['stoch'].shape[:-2], -1))
+        x = jnp.concatenate([nn.cast(feat['deter']), nn.cast(stoch)], -1)
+        for index in range(2):
+            x = self.sub(f'action_context{index}', nn.Linear, self.hidden,
+                         **self.kw)(x)
+            x = nn.act(self.act)(self.sub(
+                f'action_context{index}norm', nn.Norm, self.norm)(x))
+        x = self.sub('action_context_out', nn.Linear,
+                     self.plans * self.context_width,
+                     **dict(**self.kw, outscale=self.outscale))(x)
+        return x.reshape((*x.shape[:-1], self.plans, self.context_width))
+
+    def _action_embedding(self, carry, action):
+        identity = nn.DictConcat(self.act_space, 1)(action)
+        if '_semantic' in action:
+            semantic = nn.cast(action['_semantic'])
+        else:
+            menu = self.predict_action_contexts(carry)
+            onehot = jax.nn.one_hot(
+                action['plan'].astype(jnp.int32), self.plans, dtype=menu.dtype)
+            semantic = (menu * onehot[..., None]).sum(-2)
+        return jnp.concatenate([identity, semantic], -1)
+
+    def _observe(self, carry, tokens, action, reset, training):
+        deter, stoch, action = nn.mask(
+            (carry['deter'], carry['stoch'], action), ~reset)
+        previous = dict(deter=deter, stoch=stoch)
+        action = nn.mask(self._action_embedding(previous, action), ~reset)
+        deter = self._core(deter, stoch, action)
+        tokens = tokens.reshape((*deter.shape[:-1], -1))
+        x = tokens if self.absolute else jnp.concatenate([deter, tokens], -1)
+        for index in range(self.obslayers):
+            x = self.sub(f'obs{index}', nn.Linear, self.hidden, **self.kw)(x)
+            x = nn.act(self.act)(self.sub(
+                f'obs{index}norm', nn.Norm, self.norm)(x))
+        logit = self._logit('obslogit', x)
+        stoch = nn.cast(self._dist(logit).sample(seed=nj.seed()))
+        carry = dict(deter=deter, stoch=stoch)
+        feat = dict(deter=deter, stoch=stoch, logit=logit)
+        entry = dict(deter=deter, stoch=stoch)
+        return carry, (entry, feat)
+
+    def imagine(self, carry, policy, length, training, single=False):
+        if single:
+            action = policy(jax.lax.stop_gradient(carry)) if callable(policy) else policy
+            actemb = self._action_embedding(carry, action)
+            deter = self._core(carry['deter'], carry['stoch'], actemb)
+            logit = self._prior(deter)
+            stoch = nn.cast(self._dist(logit).sample(seed=nj.seed()))
+            carry = nn.cast(dict(deter=deter, stoch=stoch))
+            feat = nn.cast(dict(deter=deter, stoch=stoch, logit=logit))
+            return carry, (feat, action)
+        unroll = length if self.unroll else 1
+        if callable(policy):
+            carry, (feat, action) = nj.scan(
+                lambda state, _: self.imagine(
+                    state, policy, 1, training, single=True),
+                nn.cast(carry), (), length, unroll=unroll, axis=1)
+        else:
+            carry, (feat, action) = nj.scan(
+                lambda state, act: self.imagine(
+                    state, act, 1, training, single=True),
+                nn.cast(carry), nn.cast(policy), length,
+                unroll=unroll, axis=1)
+        return carry, feat, action
+
+
+class GraphAgent(UpstreamAgent):
+    eval_action_selection = 'argmax_observed_valid'
+    def __init__(self, obs_space, act_space, config):
+        self.teacher_bc_scale = float(getattr(
+            config, 'teacher_bc_scale', 0.0))
+        if (not math.isfinite(self.teacher_bc_scale)
+                or self.teacher_bc_scale < 0):
+            raise ValueError(
+                'agent.teacher_bc_scale must be a finite non-negative float')
+        super().__init__(obs_space, act_space, config)
+        if set(act_space) != {'plan'}:
+            raise ValueError('C3 long-term learner expects one joint-plan action')
+        self.plans = obs_space['candidatevalid'].shape[0]
+        self.context_width = obs_space['candidatecontext'].shape[0] // self.plans
+        self.dyn = SemanticActionRSSM(
+            act_space, self.plans, self.context_width,
+            **config.dyn[config.dyn.typ], name='dyn')
+        exclude = {'reward', 'is_first', 'is_last', 'is_terminal'}
+        enc_space = {k: v for k, v in obs_space.items() if k not in exclude}
+        self.enc = GraphEncoder(
+            enc_space, units=min(config.enc.simple.units, 256),
+            layers=3, name='enc')
+        decode_keys = {'graphnodes', 'graphmask', 'candidatevalid', 'frameage'}
+        dec_space = {k: v for k, v in obs_space.items() if k in decode_keys}
+        self.dec = GraphDecoder(dec_space, **config.dec.simple, name='dec')
+        self.modules = [
+            self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
+        self.opt = embodied.jax.Optimizer(
+            self.modules, self._make_opt(**config.opt), summary_depth=1, name='opt')
+        scales = self.config.loss_scales.copy()
+        rec = scales.pop('rec')
+        scales.update(graphnodes=rec, graphmask=rec, candidatevalid=rec,
+                      nodestate=rec, frameage=.1 * rec, actsem=.25 * rec)
+        # BC reuses the existing policy head, so enabling it creates no new
+        # trainable parameters and old checkpoints remain shape-compatible.
+        # Keep the disabled loss graph identical to the pre-BC learner.
+        if self.teacher_bc_scale > 0:
+            scales['bc'] = self.teacher_bc_scale
+        self.scales = scales
+
+    @property
+    def ext_space(self):
+        spaces = dict(super().ext_space)
+        if self.teacher_bc_scale > 0:
+            # Replay-only provenance. It is deliberately absent from obs_space
+            # and therefore can never enter GraphEncoder or Habitat policy obs.
+            spaces['teacher_mask'] = elements.Space(bool)
+        return spaces
+
+    def init_policy(self, batch_size):
+        carry = super().init_policy(batch_size)
+        previous = dict(carry[-1])
+        previous['_semantic'] = jnp.zeros(
+            (batch_size, self.context_width), jnp.float32)
+        return (*carry[:-1], previous)
+
+    def init_train(self, batch_size):
+        return super().init_policy(batch_size)
+
+    def init_report(self, batch_size):
+        return super().init_policy(batch_size)
+
+    def _select_context(self, context, plan):
+        context = jnp.asarray(context, jnp.float32).reshape(
+            (*plan.shape, self.plans, self.context_width))
+        onehot = jax.nn.one_hot(
+            jnp.asarray(plan, jnp.int32), self.plans, dtype=context.dtype)
+        return (context * onehot[..., None]).sum(-2)
+
+    def _masked_policy(self, feat, bdims, observed_valid=None,
+                       return_valid=False):
+        policy = self.pol(self.feat2tensor(feat), bdims)
+        if observed_valid is None:
+            validity_logit = self.dec.candidate_logits(feat, bdims)
+            valid = validity_logit >= 0
+            best = jax.nn.one_hot(
+                jnp.argmax(validity_logit, -1), self.plans, dtype=bool)
+            valid = valid | best
+        else:
+            valid = jnp.asarray(observed_valid, bool)
+        logits = jnp.where(valid, policy['plan'].logits, -1e30)
+        result = {'plan': embodied.jax.outs.Categorical(logits)}
+        return (result, valid) if return_valid else result
+
+    def policy(self, carry, obs, mode='train'):
+        enc_carry, dyn_carry, dec_carry, prevact = carry
+        reset = obs['is_first']
+        enc_carry, enc_entry, tokens = self.enc(
+            enc_carry, obs, reset, training=False, single=True)
+        dyn_carry, dyn_entry, feat = self.dyn.observe(
+            dyn_carry, tokens, prevact, reset, training=False, single=True)
+        dec_entry = {}
+        if dec_carry:
+            dec_carry, dec_entry, _ = self.dec(
+                dec_carry, feat, reset, training=False, single=True)
+        policy = self._masked_policy(feat, 1, obs['candidatevalid'])
+        if mode == 'eval':
+            # The upstream policy samples in every mode. For checkpoint
+            # comparison, evaluate the highest-scoring observed-valid plan.
+            act = {'plan': jnp.argmax(policy['plan'].logits, axis=-1).astype(jnp.int32)}
+        else:
+            act = sample(policy)
+        fullact = dict(act)
+        fullact['_semantic'] = self._select_context(
+            obs['candidatecontext'], act['plan'])
+        out = {'finite': elements.tree.flatdict(jax.tree.map(
+            lambda x: jnp.isfinite(x).all(range(1, x.ndim)),
+            dict(obs=obs, carry=carry, tokens=tokens, feat=feat, act=fullact)))}
+        if mode == 'eval':
+            # Diagnostics use the exact masked logits that produced argmax.
+            # The train policy output and replay schema remain unchanged.
+            out['log/policy_logits'] = policy['plan'].logits
+            out['log/predicted_candidatevalid_logits'] = (
+                self.dec.candidate_logits(feat, 1))
+        if self.teacher_bc_scale > 0:
+            # Online rows are not demonstrations. Teacher Replay construction
+            # replaces this field with True only for verified teacher actions.
+            out['teacher_mask'] = jnp.zeros_like(reset, dtype=bool)
+        carry = (enc_carry, dyn_carry, dec_carry, fullact)
+        if self.config.replay_context:
+            out.update(elements.tree.flatdict(dict(
+                enc=enc_entry, dyn=dyn_entry, dec=dec_entry)))
+        return carry, act, out
+
+    def _teacher_supervision(self, data, obs):
+        """Align current-observation teacher actions after replay burn-in."""
+        offset = int(self.config.replay_context)
+        target_plan = jnp.asarray(data['plan'][:, offset:], jnp.int32)
+        expected = obs['is_first'].shape
+        if target_plan.shape != expected:
+            raise ValueError(
+                f'teacher plan alignment {target_plan.shape} != {expected}')
+        if self.teacher_bc_scale > 0:
+            # Deliberately fail closed when a BC run uses an unmarked Replay.
+            teacher_mask = jnp.asarray(
+                data['teacher_mask'][:, offset:], bool)
+            if teacher_mask.shape != expected:
+                raise ValueError(
+                    f'teacher mask alignment {teacher_mask.shape} != {expected}')
+        else:
+            teacher_mask = jnp.zeros(expected, bool)
+        return target_plan, teacher_mask
+
+    def train(self, carry, data):
+        if self.teacher_bc_scale <= 0:
+            return super().train(carry, data)
+        carry, obs, prevact, stepid = self._apply_replay_context(carry, data)
+        teacher_plan, teacher_mask = self._teacher_supervision(data, obs)
+        metrics, (carry, entries, outs, mets) = self.opt(
+            self.loss, carry, obs, prevact, training=True,
+            teacher_plan=teacher_plan, teacher_mask=teacher_mask,
+            has_aux=True)
+        metrics.update(mets)
+        self.slowval.update()
+        outs = {}
+        if self.config.replay_context:
+            updates = elements.tree.flatdict(dict(
+                stepid=stepid, enc=entries[0], dyn=entries[1], dec=entries[2]))
+            batch, length = obs['is_first'].shape
+            assert all(value.shape[:2] == (batch, length)
+                       for value in updates.values()), (
+                (batch, length),
+                {key: value.shape for key, value in updates.items()})
+            outs['replay'] = updates
+        carry = (*carry, {key: data[key][:, -1] for key in self.act_space})
+        return carry, outs, metrics
+
+    @staticmethod
+    def _weighted_mean(value, weight):
+        value = jnp.asarray(value, jnp.float32)
+        weight = jnp.asarray(weight, jnp.float32)
+        while weight.ndim < value.ndim:
+            weight = weight[..., None]
+        weight = jnp.broadcast_to(weight, value.shape)
+        return (value * weight).sum() / jnp.maximum(weight.sum(), 1.)
+
+    def _binary_audit(self, logit, target, weight, prefix_name):
+        target = jnp.asarray(target, jnp.float32)
+        probability = jax.nn.sigmoid(logit)
+        predicted = probability >= .5
+        actual = target >= .5
+        expanded_weight = jnp.asarray(weight, jnp.float32)
+        while expanded_weight.ndim < target.ndim:
+            expanded_weight = expanded_weight[..., None]
+        expanded_weight = jnp.broadcast_to(expanded_weight, target.shape)
+        true_positive = (expanded_weight * (predicted & actual)).sum()
+        false_positive = (expanded_weight * (predicted & ~actual)).sum()
+        false_negative = (expanded_weight * (~predicted & actual)).sum()
+        return {
+            f'{prefix_name}/bce': self._weighted_mean(
+                jax.nn.softplus(logit) - target * logit, weight),
+            f'{prefix_name}/accuracy': self._weighted_mean(
+                predicted == actual, weight),
+            f'{prefix_name}/tp': true_positive,
+            f'{prefix_name}/fp': false_positive,
+            f'{prefix_name}/fn': false_negative,
+            f'{prefix_name}/f1': (
+                2 * true_positive /
+                jnp.maximum(2 * true_positive + false_positive + false_negative, 1.)),
+        }
+
+    def report(self, carry, data):
+        """Frozen open-loop audit from an observed prefix and recorded actions.
+
+        Future observations are used only as metric targets. The RSSM receives
+        the recorded joint action and its descriptor at each transition, which
+        is the command available to the environment at that decision boundary.
+        """
+        carry, obs, prevact, _ = self._apply_replay_context(carry, data)
+        enc_carry, dyn_carry, dec_carry = carry
+        reset = obs['is_first']
+        batch, length = reset.shape
+        burnin = min(8, length - 1)
+        enc_carry, _, tokens = self.enc(
+            enc_carry, obs, reset, training=False)
+        dyn_carry, _, _ = self.dyn.observe(
+            dyn_carry,
+            jax.tree.map(lambda value: value[:, :burnin], tokens),
+            jax.tree.map(lambda value: value[:, :burnin], prevact),
+            reset[:, :burnin], training=False)
+        future_actions = jax.tree.map(
+            lambda value: value[:, burnin:], prevact)
+        _, imagined, _ = self.dyn.imagine(
+            dyn_carry, future_actions, length=length - burnin, training=False)
+        audit_select = bool(getattr(self.config, 'audit_select_recall', False))
+        if audit_select:
+            # Compare the imagined-policy legality source with actual observed
+            # SELECT candidates at posterior states. This is a diagnostic
+            # proxy, not a free-running imagination measurement.
+            _, _, posterior = self.dyn.observe(
+                dyn_carry, tokens, prevact, reset, training=False)
+            posterior_valid = self.dec.candidate_logits(posterior, 2) >= 0
+            if self.enc.node_width < SKILL_STATE_WIDTH or self.enc.action_width < 12:
+                raise ValueError('SELECT audit requires the fixed facility/skill ABI')
+            all_nodes = jnp.asarray(obs['graphnodes'], jnp.float32).reshape(
+                batch, length, self.enc.nodes, self.enc.node_width)
+            all_controls = jnp.asarray(obs['candidates'], jnp.float32).reshape(
+                batch, length, self.plans, 3, self.enc.action_width)
+            target_index = all_controls[..., 0].astype(jnp.int32)
+            select_target = jnp.take_along_axis(
+                all_nodes[:, :, None, None, :, self.enc.node_width - SKILL_STATE_WIDTH + 14],
+                target_index[..., None], axis=-1).squeeze(-1)
+            select_slot = jnp.any(
+                (select_target > .5) & (all_controls[..., 1] > .5)
+                & (all_controls[..., 8] > .5), axis=-1)  # PRESS_BUTTON, index 4.
+            actual_valid_select = (select_slot
+                                   & (jnp.asarray(obs['candidatevalid']) > .5)
+                                   & (~reset)[:, :, None]
+                                   & (~obs['is_last'])[:, :, None])
+        dec_carry, _, predictions = self.dec(
+            dec_carry, imagined, jnp.zeros_like(reset[:, burnin:]),
+            training=False)
+        reward = self.rew(self.feat2tensor(imagined), 2).pred()
+        continuation = self.con(self.feat2tensor(imagined), 2).prob(1)
+        predicted_context = self.dyn.predict_action_contexts(imagined)
+        target_context = jnp.asarray(
+            obs['candidatecontext'][:, burnin:], jnp.float32).reshape(
+                batch, length - burnin, self.plans, self.context_width)
+        candidate_target = jnp.asarray(
+            obs['candidatevalid'][:, burnin:], jnp.float32)
+
+        nodes = self.enc.nodes
+        width = self.enc.node_width
+        # Facility state occupies the final 26 values of every raw node. Keep
+        # this JAX module independent of the PyTorch graph builder import tree.
+        suffix = width - SKILL_STATE_WIDTH
+        if suffix < 0:
+            raise ValueError('graph node width cannot contain facility state')
+        target_nodes = jnp.asarray(obs['graphnodes'], jnp.float32).reshape(
+            batch, length, nodes, width)[:, burnin:]
+        target_mask = jnp.asarray(obs['graphmask'][:, burnin:], jnp.float32)
+        target_types = jnp.asarray(obs['graphtypes'][:, burnin:], jnp.int32)
+        node_prediction = predictions['graphnodes'].pred().reshape(
+            batch, length - burnin, nodes, width)
+        graph_logit = predictions['graphmask'].output.logit
+        candidate_logit = predictions['candidatevalid'].output.logit
+        symlog_target = nn.symlog(target_nodes)
+        raw_prediction = jnp.sign(node_prediction) * jnp.expm1(
+            jnp.abs(node_prediction))
+
+        metrics = {}
+        if audit_select:
+            metrics.update({
+                'audit/posterior_select_valid/tp': jnp.sum(
+                    actual_valid_select & posterior_valid),
+                'audit/posterior_select_valid/fn': jnp.sum(
+                    actual_valid_select & ~posterior_valid),
+                'audit/posterior_select_valid/count': jnp.sum(actual_valid_select),
+            })
+        root = burnin - 1
+        for horizon in (1, 5, 10, 20):
+            index = horizon - 1
+            if index >= length - burnin:
+                continue
+            # A transition into a terminal boundary is valid; transitions
+            # starting after an is_last boundary are padding and are excluded.
+            valid = jnp.all(~obs['is_last'][:, root:root + horizon], axis=1)
+            count = valid.astype(jnp.float32).sum()
+            name = f'openloop/h{horizon}'
+            active = valid[:, None] * target_mask[:, index]
+            node_mse = self._weighted_mean(
+                jnp.square(node_prediction[:, index, :, :suffix]
+                           - symlog_target[:, index, :, :suffix]),
+                active)
+            metrics[f'{name}/valid_count'] = count
+            metrics[f'{name}/active_base_symlog_rmse'] = jnp.sqrt(node_mse)
+            metrics.update(self._binary_audit(
+                graph_logit[:, index], target_mask[:, index], valid, f'{name}/graphmask'))
+            metrics.update(self._binary_audit(
+                candidate_logit[:, index], candidate_target[:, index], valid,
+                f'{name}/candidatevalid'))
+            context_weight = valid[:, None] * candidate_target[:, index]
+            metrics[f'{name}/candidatecontext_rmse'] = jnp.sqrt(
+                self._weighted_mean(jnp.square(
+                    predicted_context[:, index] - target_context[:, index]),
+                    context_weight))
+            metrics[f'{name}/reward_mae'] = self._weighted_mean(
+                jnp.abs(reward[:, index] - obs['reward'][:, burnin + index]), valid)
+            actual_continue = ~obs['is_terminal'][:, burnin + index]
+            metrics[f'{name}/continue_accuracy'] = self._weighted_mean(
+                (continuation[:, index] >= .5) == actual_continue, valid)
+
+            facility = (valid[:, None] * target_mask[:, index]
+                        * (target_types[:, index] == 6)
+                        * (target_nodes[:, index, :, suffix + 5] > .5))
+            metrics[f'{name}/facility_node_count'] = facility.sum()
+            target_state = jnp.argmax(
+                target_nodes[:, index, :, suffix + 6:suffix + 12], -1)
+            predicted_state = jnp.argmax(
+                node_prediction[:, index, :, suffix + 6:suffix + 12], -1)
+            metrics[f'{name}/facility_state_accuracy'] = self._weighted_mean(
+                predicted_state == target_state, facility)
+            metrics[f'{name}/facility_floor_mae'] = self._weighted_mean(
+                jnp.abs(raw_prediction[:, index, :, suffix + 15]
+                        - target_nodes[:, index, :, suffix + 15]), facility)
+            select_target = facility * (target_nodes[:, index, :, suffix + 14] > .5)
+            metrics[f'{name}/select_direction_count'] = select_target.sum()
+            metrics[f'{name}/select_direction_accuracy'] = self._weighted_mean(
+                jnp.all(
+                    (node_prediction[:, index, :, suffix + 24:suffix + 26] >= 0.)
+                    == (target_nodes[:, index, :, suffix + 24:suffix + 26] >= .5),
+                    axis=-1), select_target)
+            metrics[f'{name}/facility_occupant_accuracy'] = self._weighted_mean(
+                (node_prediction[:, index, :, suffix + 19:suffix + 22] >= 0.)
+                == (target_nodes[:, index, :, suffix + 19:suffix + 22] >= .5),
+                facility)
+            metrics[f'{name}/facility_route_accuracy'] = self._weighted_mean(
+                (node_prediction[:, index, :, suffix + 23] >= 0.)
+                == (target_nodes[:, index, :, suffix + 23] >= .5), facility)
+
+        new_carry = (enc_carry, dyn_carry, dec_carry,
+                     {key: data[key][:, -1] for key in self.act_space})
+        return new_carry, metrics
+
+    def _apply_replay_context(self, carry, data):
+        carry, obs, prevact, stepid = super()._apply_replay_context(carry, data)
+        context = jnp.asarray(data['candidatecontext'], jnp.float32).reshape(
+            (*data['candidatecontext'].shape[:2], self.plans,
+             self.context_width))
+        offset = int(self.config.replay_context)
+        if offset:
+            previous_context = context[:, offset - 1:-1]
+        else:
+            previous_context = jnp.concatenate([
+                jnp.zeros_like(context[:, :1]), context[:, :-1]], 1)
+        prevact = dict(prevact)
+        prevact['_semantic'] = self._select_context(
+            previous_context.reshape((*previous_context.shape[:2], -1)),
+            prevact['plan'])
+        return carry, obs, prevact, stepid
+
+    def loss(self, carry, obs, prevact, training,
+             teacher_plan=None, teacher_mask=None):
+        enc_carry, dyn_carry, dec_carry = carry
+        reset = obs['is_first']
+        batch, length = reset.shape
+        losses, metrics = {}, {}
+        enc_carry, enc_entries, tokens = self.enc(
+            enc_carry, obs, reset, training)
+        dyn_carry, dyn_entries, dyn_losses, repfeat, dyn_metrics = self.dyn.loss(
+            dyn_carry, tokens, prevact, reset, training)
+        losses.update(dyn_losses)
+        metrics.update(dyn_metrics)
+        dec_carry, dec_entries, recons = self.dec(
+            dec_carry, repfeat, reset, training)
+        reward_input = sg(
+            self.feat2tensor(repfeat), skip=self.config.reward_grad)
+        losses['rew'] = self.rew(reward_input, 2).loss(obs['reward'])
+        continuation = f32(~obs['is_terminal'])
+        if self.config.contdisc:
+            continuation *= 1 - 1 / self.config.horizon
+        losses['con'] = self.con(self.feat2tensor(repfeat), 2).loss(continuation)
+        for key, recon in recons.items():
+            space, value = self.obs_space[key], obs[key]
+            assert value.dtype == space.dtype, (key, space, value.dtype)
+            target = f32(value) / 255 if isimage(space) else value
+            if key != 'graphnodes':
+                losses[key] = recon.loss(sg(target))
+                continue
+            nodes = obs['graphmask'].shape[-1]
+            width = target.shape[-1] // nodes
+            if width * nodes != target.shape[-1]:
+                raise ValueError(
+                    'graphnodes width is not divisible by graphmask width')
+            suffix = width - SKILL_STATE_WIDTH
+            if suffix < 0:
+                raise ValueError('graph node width cannot contain facility state')
+            node_target = jnp.asarray(target, jnp.float32).reshape(
+                batch, length, nodes, width)
+            node_prediction = recon.output.pred().reshape(
+                batch, length, nodes, width)
+            mask = jnp.asarray(obs['graphmask'], jnp.float32)
+            types = jnp.asarray(obs['graphtypes'], jnp.int32)
+            def reduce_features(value, node_mask):
+                weight = node_mask[..., None]
+                return ((value * weight).sum((-2, -1)) /
+                        jnp.maximum(jnp.broadcast_to(
+                            weight, value.shape).sum((-2, -1)), 1.))
+            base_error = jnp.square(
+                node_prediction[..., :suffix]
+                - nn.symlog(node_target[..., :suffix]))
+            losses[key] = reduce_features(base_error, mask)
+            robot_mask = mask * (types == 0)
+            semantic_mask = mask * (types == 6)
+            robot_continuous = jnp.square(
+                node_prediction[..., suffix + 1:suffix + 2]
+                - nn.symlog(node_target[..., suffix + 1:suffix + 2]))
+            semantic_continuous_fields = jnp.asarray((15, 16, 17, 22)) + suffix
+            semantic_continuous = jnp.square(
+                node_prediction[..., semantic_continuous_fields]
+                - nn.symlog(node_target[..., semantic_continuous_fields]))
+            robot_binary_fields = jnp.asarray((0, 2)) + suffix
+            semantic_binary_fields = jnp.asarray(
+                (0, 1, 2, 3, 4, 5, 18, 19, 20, 21, 23, 24, 25)) + suffix
+            def binary_loss(fields, node_mask):
+                logits = node_prediction[..., fields]
+                truth = node_target[..., fields]
+                return reduce_features(
+                    jax.nn.softplus(logits) - truth * logits, node_mask)
+            state_target = node_target[..., suffix + 6:suffix + 12]
+            action_target = node_target[..., suffix + 12:suffix + 15]
+            state_loss = -(state_target * jax.nn.log_softmax(
+                node_prediction[..., suffix + 6:suffix + 12], -1)).sum(-1)
+            action_loss = -(action_target * jax.nn.log_softmax(
+                node_prediction[..., suffix + 12:suffix + 15], -1)).sum(-1)
+            state_loss = ((state_loss * semantic_mask).sum(-1) /
+                          jnp.maximum(semantic_mask.sum(-1), 1.))
+            action_loss = ((action_loss * semantic_mask).sum(-1) /
+                           jnp.maximum(semantic_mask.sum(-1), 1.))
+            state_terms = (
+                reduce_features(robot_continuous, robot_mask),
+                binary_loss(robot_binary_fields, robot_mask),
+                reduce_features(semantic_continuous, semantic_mask),
+                binary_loss(semantic_binary_fields, semantic_mask),
+                state_loss, action_loss)
+            losses['nodestate'] = sum(state_terms) / len(state_terms)
+            metrics['recon/active_node_fraction'] = mask.mean()
+            metrics['recon/node_state_loss'] = losses['nodestate'].mean()
+        predicted_context = self.dyn.predict_action_contexts(repfeat)
+        target_context = jnp.asarray(
+            obs['candidatecontext'], jnp.float32).reshape(
+                batch, length, self.plans, self.context_width)
+        context_error = jnp.square(predicted_context - sg(target_context)).mean(-1)
+        context_mask = jnp.asarray(obs['candidatevalid'], jnp.float32)
+        losses['actsem'] = ((context_error * context_mask).sum(-1) /
+                            jnp.maximum(context_mask.sum(-1), 1.))
+        if self.teacher_bc_scale > 0:
+            if teacher_plan is None:
+                teacher_plan = jnp.zeros((batch, length), jnp.int32)
+            if teacher_mask is None:
+                teacher_mask = jnp.zeros((batch, length), bool)
+            # Stop the posterior at the Actor boundary: the BC term may update
+            # pol/* only, never GraphEncoder, RSSM, Decoder, or reward/value heads.
+            posterior_input = sg(self.feat2tensor(repfeat))
+            posterior_policy = self.pol(posterior_input, 2)
+            losses['bc'], bc_metrics = teacher_behavior_cloning(
+                posterior_policy['plan'].logits,
+                obs['candidatevalid'], teacher_plan, teacher_mask, obs['is_last'],
+                obs['candidates'])
+            metrics.update(bc_metrics)
+        world_shapes = {key: value.shape for key, value in losses.items()}
+        assert all(shape == (batch, length)
+                   for shape in world_shapes.values()), (
+            (batch, length), world_shapes)
+
+        keep = min(self.config.imag_last or length, length)
+        horizon = self.config.imag_length
+        starts = self.dyn.starts(dyn_entries, dyn_carry, keep)
+        def policyfn(feat):
+            policy, valid = self._masked_policy(
+                feat, 1, return_valid=True)
+            action = sample(policy)
+            # The hard predicted legality set can be numerically different
+            # when the same states are evaluated with another batch rank.
+            # Carry the exact sampling mask through imagination so actor
+            # log-probabilities use the support that produced each action.
+            action['_candidatevalid'] = valid
+            return action
+        _, imgfeat, imgprevact = self.dyn.imagine(
+            starts, policyfn, horizon, training)
+        first = jax.tree.map(
+            lambda x: x[:, -keep:].reshape(
+                (batch * keep, 1, *x.shape[2:])), repfeat)
+        imgfeat = concat([
+            sg(first, skip=self.config.ac_grads), sg(imgfeat)], 1)
+        lastact = policyfn(jax.tree.map(lambda x: x[:, -1], imgfeat))
+        lastact = jax.tree.map(lambda x: x[:, None], lastact)
+        imgact = concat([imgprevact, lastact], 1)
+        imagined_valid = imgact['_candidatevalid']
+        actor_action = {'plan': imgact['plan']}
+        selected_valid = jnp.take_along_axis(
+            imagined_valid, actor_action['plan'][..., None], axis=-1)[..., 0]
+        actor_input = self.feat2tensor(imgfeat)
+        imagined_losses, imagined_out, imagined_metrics = imag_loss(
+            actor_action,
+            self.rew(actor_input, 2).pred(),
+            self.con(actor_input, 2).prob(1),
+            self._masked_policy(imgfeat, 2, imagined_valid),
+            self.val(actor_input, 2), self.slowval(actor_input, 2),
+            self.retnorm, self.valnorm, self.advnorm,
+            update=training, contdisc=self.config.contdisc,
+            horizon=self.config.horizon, **self.config.imag_loss)
+        imagined_metrics['imag/invalid_action_rate'] = (
+            1.0 - selected_valid.astype(jnp.float32).mean())
+        losses.update({
+            key: value.mean(1).reshape((batch, keep))
+            for key, value in imagined_losses.items()})
+        metrics.update(imagined_metrics)
+
+        if self.config.repval_loss:
+            feat = sg(repfeat, skip=self.config.repval_grad)
+            last, terminal, reward = [
+                obs[key] for key in ('is_last', 'is_terminal', 'reward')]
+            boot = imagined_out['ret'][:, 0].reshape(batch, keep)
+            feat, last, terminal, reward, boot = jax.tree.map(
+                lambda x: x[:, -keep:],
+                (feat, last, terminal, reward, boot))
+            value_input = self.feat2tensor(feat)
+            replay_losses, _, replay_metrics = repl_loss(
+                last, terminal, reward, boot,
+                self.val(value_input, 2), self.slowval(value_input, 2),
+                self.valnorm, update=training, horizon=self.config.horizon,
+                **self.config.repl_loss)
+            losses.update(replay_losses)
+            metrics.update(prefix(replay_metrics, 'reploss'))
+
+        assert set(losses) == set(self.scales), (
+            sorted(losses), sorted(self.scales))
+        metrics.update({f'loss/{key}': value.mean()
+                        for key, value in losses.items()})
+        loss = sum(value.mean() * self.scales[key]
+                   for key, value in losses.items())
+        new_carry = (enc_carry, dyn_carry, dec_carry)
+        entries = (enc_entries, dyn_entries, dec_entries)
+        outputs = {'tokens': tokens, 'repfeat': repfeat, 'losses': losses}
+        return loss, (new_carry, entries, outputs, metrics)

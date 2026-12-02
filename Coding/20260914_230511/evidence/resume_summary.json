@@ -1,0 +1,62 @@
+{
+  "PLACE": {
+    "attempts": 83,
+    "successes": 10,
+    "failures": 73,
+    "failures_over_reach_1p3m": 73,
+    "failures_with_at_least_10_collisions": 73,
+    "failures_stationary_within_10cm": 44,
+    "failure_distance_median_m": 2.468070235649719,
+    "failure_distance_range_m": [
+      1.3980197324029755,
+      3.9749085628072485
+    ],
+    "success_distance_max_m": 1.0797999326970438,
+    "failed_static_navmesh_path_exists": 73,
+    "failure_targets": {
+      "track:ULsKaCPVFJR:receptacle": 36,
+      "track:pRbA3pwrgk9:receptacle": 26,
+      "track:yqstnuAEVhm:receptacle": 11
+    }
+  },
+  "PICK": {
+    "attempts": 50,
+    "successes": 20,
+    "failures": 30,
+    "failures_over_reach_1p3m": 30,
+    "failures_with_at_least_10_collisions": 30,
+    "failures_stationary_within_10cm": 12,
+    "failure_distance_median_m": 1.6393985439394592,
+    "failure_distance_range_m": [
+      1.3151444398399148,
+      2.3503615532710733
+    ],
+    "success_distance_max_m": 0.9641031656922465,
+    "failed_static_navmesh_path_exists": 30,
+    "failure_targets": {
+      "track:i5noydFURQK:cup": 28,
+      "track:yqstnuAEVhm:cup": 2
+    }
+  },
+  "OPEN": {
+    "attempts": 71,
+    "successes": 47,
+    "failures": 24,
+    "failures_over_reach_1p3m": 24,
+    "failures_with_at_least_10_collisions": 24,
+    "failures_stationary_within_10cm": 14,
+    "failure_distance_median_m": 2.129290469493542,
+    "failure_distance_range_m": [
+      1.348479132612964,
+      5.22356214499661
+    ],
+    "success_distance_max_m": 0.9871140587803554,
+    "failed_static_navmesh_path_exists": 0,
+    "failure_targets": {
+      "track:apt_0:door2": 6,
+      "track:apt_2:door2": 1,
+      "track:apt_3:door2": 2,
+      "track:apt_4:door2": 15
+    }
+  }
+}
