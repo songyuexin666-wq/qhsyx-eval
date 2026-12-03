@@ -15,3 +15,4 @@
 - 已推送到 GitHub `13825776683/IJCAI` 的 `origin/main`；远端分支核对与本地提交一致。
 - 交付文档：`docs/IJCAI_SEMANTIC_FEASIBILITY_REFACTOR_PLAN_20261203.md`。
 - 验证：`git diff --check` 通过；未运行训练，未修改奖励、环境或实验配置。
+- 复核后补强：区分referential ID与可学习语义，收紧想象候选来源，定义有有效学习目标的无想象基线，并将任务依赖违规纳入E2统计。
