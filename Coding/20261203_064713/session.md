@@ -11,4 +11,7 @@
 - 新增 `docs/IJCAI_SEMANTIC_FEASIBILITY_REFACTOR_PLAN_20261203.md`，按 A（方法/论文/release）、B（数据/实验/统计）、C（算法/工程）拆解语义未来可行性重构。
 - 计划覆盖 semantic_v2 候选 ABI、集合式候选评分器、语义动作条件 RSSM、三态可行性预测、想象候选来源、统一评估 schema、递进实验阶梯、测试门禁和回滚条件。
 - 未修改训练代码、环境、奖励或实验配置；未启动训练。
-- 待完成：提交到本地 `main` 并推送 `origin/main`，然后核对远端提交和文件内容。
+- 已提交到本地 `main`，提交为 `4b62e948a9126b934d5130d9d7c4a18a9bd6af5d`。
+- 已推送到 GitHub `13825776683/IJCAI` 的 `origin/main`；远端分支核对与本地提交一致。
+- 交付文档：`docs/IJCAI_SEMANTIC_FEASIBILITY_REFACTOR_PLAN_20261203.md`。
+- 验证：`git diff --check` 通过；未运行训练，未修改奖励、环境或实验配置。
