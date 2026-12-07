@@ -28,3 +28,5 @@
 - 22/22新MP3D候选rawGLB均已在独立子进程完成64x64 RGBD渲染及NavMesh加载，逐场景结果/原GLB SHA在results/candidate_render_qa，完整日志在logs/candidate_render_qa。不是任务/物体操作可解性验收。首选目标对的采样路径仅9条满足净空，替代目标对搜索继续，不据首对失败直接淘汰整屋。
 
 - C5修复d574c12：教师生成器递归、scratch教师来源绑定、TaskIR support/默认值规范化；36个聚焦测试及3个Habitat审计测试通过。独立复审确认3项均已解决，无新增Critical/Important；重复扫描性能Minor保留。
+
+- 用户确认semantic_set未来1/5/10/20预测接口交瑞鸿；本轮完成benchmark契约与缺失标记，数据可用窗口与已评估窗口分开，不新增模型预测能力或报假0成绩。
