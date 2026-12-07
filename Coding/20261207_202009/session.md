@@ -27,3 +27,5 @@
 - 21:24收到，立即收尾；Task3实现6d97ab1，learner205pass/1skip、Habitat90pass、49/49TaskIR；独立审查收尾保存，未标完成，不启动Task4/5。
 - 新语义Dev smoke参数误置spec顶层，已停止自有launcher及3children，残留明确aborted；spec改正kwargs，未重跑。不能算语义smoke证据。
 - 写续跑入口/PAUSED、提交root文档并制作bundle及artifact校验备份；等用户继续。
+
+- 21:26已确认复审Important：raw_graph重建未传真实mission，丢任务节点/属性/依赖边；下次优先修复。自有实验进程检查为空。
