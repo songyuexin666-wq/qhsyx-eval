@@ -13,3 +13,6 @@
 - 用户确认B1，采用默认A60/B120和扰动0.35/5/0.10；A维持场景独立，B明示已见场景上的任务/扰动留出。
 - 更新已确认设计并写5项实施计划；采用Superpowers逐项实现、测试、独立审查。
 - 所有运行缓存/日志/代码/结果限制在工作区；旧环境及其他GPU任务保持只读。
+- 基线分拆验证：Learner pytest91通过；Habitat语义集成6通过；另两模块71通过/6既有失败。完整日志在工作区logs/baseline_*.log，未掩盖失败。
+- 从Habitat复制纯Python pytest工具至工作区tools/test-python，未修改任何共享环境。
+- 实测22/22个新候选NavMesh可加载；结果results/mp3d_candidate_navmesh_inventory.json，仅为候选资产证据。

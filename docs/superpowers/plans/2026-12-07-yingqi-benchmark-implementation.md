@@ -14,7 +14,7 @@
 - User approved B1: A is strict scene-disjoint; B is known-scene task/perturbation-disjoint and must never claim scene-disjoint. Defaults A60/B120; gamma=0.997 per decision segment; maximum64 segments; success requires existing TaskIR and95% per declared floor.
 - Do not change reward, default skill behavior or expose simulator hidden state to policy. Controlled skill failure probability defaults0; B stress uses0.10 only for executable interactions before committing their effect.
 - C123 semantic_set/semantic_action_v2 ABI and arbitrary candidate capacity remain intact. Legacy replay slots must not silently be reinterpreted under a reordered menu.
-- Use PYTHONDONTWRITEBYTECODE=1, JAX_PLATFORMS=cpu for unit tests, cache/temp/log roots inside workspace. Learner=/home/aslam/anaconda3/envs/c3-dreamer/bin/python; worker=/home/aslam/c3/bin/c3-habitat-python. Native unittest avoids installing pytest in shared environments.
+- Use PYTHONDONTWRITEBYTECODE=1, JAX_PLATFORMS=cpu for unit tests, cache/temp/log roots inside workspace. Learner=/home/aslam/anaconda3/envs/c3-dreamer/bin/python; worker=/home/aslam/c3/bin/c3-habitat-python. Existing pytest and pure-Python dependencies copied from Habitat into workspace/tools/test-python allow learner pytest without changing shared environments. Run learner pytest with --ignore for test_semantic_candidate_integration.py, test_dreamerv3_environment.py, test_world_model_observations.py (PyTorch fixtures); run these three files in Habitat separately.
 - Each task follows RED→GREEN with real arrays/files. Use Ponytail/Karpathy: minimum complete change, inspect callers, no test-only production hooks. Follow root AGENTS.md and append concise session evidence; agents own separate Coding session records.
 
 ## Review Focus
@@ -35,7 +35,7 @@
 - [ ] Run tests with learner -m unittest test_holdout_audit_v2 -v; verify expected failures before implementation, log RED.
 - [ ] Implement canonical scene identity with actual effective _scene_pool specs and file identity, structural TaskIR identity for B, true reset identities, array-content fingerprints across episode/replay chunks using is_first/is_last/successors, recursive fork_origin/source_datasets provenance. Preserve byte hashes; record audit version, evidence paths/hashes and coverage. Reject absent evidence rather than silently ignoring corrupt JSON/NPZ or empty roots. Use bounded streaming and no unbounded all-replay concatenation.
 - [ ] Connect score/evaluate/verify_frozen_holdout gates before agent/JAX initialization; required scope derived explicitly from suite, defaultstrictA. Ensure source evidence/tampered certificates cannot pass from a copied status string alone. Do not let B task scope satisfy A.
-- [ ] Run focused new/existing audit tests and full learner unittest discovery once, recording pre-existing failures explicitly. Self-review, commit task-owned files and session. Expected focused tests PASS and no hidden skips.
+- [ ] Run focused new/existing audit tests and full learner pytest suite once plus Habitat PyTorch integration, recording pre-existing failures explicitly. Self-review, commit task-owned files and session. Expected focused tests PASS and no hidden skips.
 
 ### Task 2: C1 immutable checkpoint and episode metrics
 
@@ -44,7 +44,7 @@
 - [ ] Write tests: rewards[1,2,3] yield1+0.997*2+0.997**2*3; changed latest after pin leaves same bytes/id; incomplete or modified checkpoint rejected; priority baseline needs no checkpoint; legacy make_agent caller remains usable; summary handles v2 and rejects mixed gamma/suite/checkpoint evidence.
 - [ ] Run focused tests, observe RED; pin selected completed checkpoint in an output-owned immutable snapshot (do not trust shared keep=1 directory longevity), load with Checkpoint.load(path=...,keys=['agent']), verify before and after load, and report the same record at end.
 - [ ] Accumulate both returns and ledger metrics once, write episode_metrics_v2.jsonl plus existing consumer compatibility, compare reset initial observation against frozen source and fail before action if mismatched; consume Task1 gate.
-- [ ] Run focused tests plus affected legacy consumers and full learner discovery once. Expected focused PASS, fresh code IDs/hash match. Self-review and commit with session evidence.
+- [ ] Run focused tests plus affected legacy consumers and full learner pytest suite once plus Habitat PyTorch integration. Expected focused PASS, fresh code IDs/hash match. Self-review and commit with session evidence.
 
 ### Task 3: C2 sampling/BC and C6 orthogonal memory
 
@@ -53,7 +53,7 @@
 - [ ] Write and RED-run tests for all sampling/BC combinations, BC>0→0 resume and missing schema; adaptiveFalse40-row history with early elevator event returns only last32; all history/topology switch combinations; disabled history removes history-derived robot/team/frontier/portal features while topology can remain; restore respects configured flags.
 - [ ] Separate selector from loss, stable manifest audit fields and migration; retain valid legacy caller behavior and explicit semantic import boundary. Propagate controls through correct factory layers, zero appropriate model features without changing shared planner menus; pure recent-window path when adaptive disabled. Keep old memory_ablation documented as combined alias and reject contradictory explicit controls.
 - [ ] Handle ReplicaCAD asset errors fail-closed: missing mandatory files/objects are surfaced and recorded, not silently dropped. Do not patch unrelated task priority/reward contracts without tracing the actual generator.
-- [ ] Run focused tests and full learner discovery once; self-review callers, record boundaries and commit.
+- [ ] Run focused tests and full learner pytest suite once plus Habitat PyTorch integration; self-review callers, record boundaries and commit.
 
 ### Task 4: strict legal menu and K/latency profiler
 
@@ -62,7 +62,7 @@
 - [ ] Write and RED-run counterexamples: incomplete hard coalition rejected; online/oracle same untruncated legal set; rare interaction retained; target diversity and actual route distance affect truncation deterministically; cap cannot report complete; GPU asynchronous output synchronized outside timed setup and warmup excluded; percentile calculations on known samples.
 - [ ] Reuse legal_atomic_assignments/build_plan_from_members semantics, avoid repeated expensive recomputation inside every combination; interaction coverage then target diversity and distance, stable hash tie-break. Retain status quo. Explicitly version reordered menus and prevent silent legacy slot replay reuse.
 - [ ] Provide CPU fixture smoke and optional real snapshot/worker+checkpoint profiling. For actualGPU mode initialize each Kshape separately, sync trees, separate compile/reset from steady-state. Count atom-pruning and K-pruning losses separately; nested timings cannot be summed as disjoint.
-- [ ] Run focused suite and full learner discovery once; write results/menu_profile_cpu_smoke.json under workspace from actual invocation. Self-review and commit.
+- [ ] Run focused suite and full learner pytest suite once plus Habitat PyTorch integration; write results/menu_profile_cpu_smoke.json under workspace from actual invocation. Self-review and commit.
 
 ### Task 5: B1 suite preparation, physical QA and handoff
 
