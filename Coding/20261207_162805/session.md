@@ -16,3 +16,6 @@
 - 基线分拆验证：Learner pytest91通过；Habitat语义集成6通过；另两模块71通过/6既有失败。完整日志在工作区logs/baseline_*.log，未掩盖失败。
 - 从Habitat复制纯Python pytest工具至工作区tools/test-python，未修改任何共享环境。
 - 实测22/22个新候选NavMesh可加载；结果results/mp3d_candidate_navmesh_inventory.json，仅为候选资产证据。
+
+- 用户澄清旧5k/教师来源模型在新版不复用。审计缩至新版scratch与新教师实际输入；旧HPC缺失不阻塞prospective协议。保留后续显式继承的来源核查。
+- C5实现继续补实际ReplicaCAD/elevator场景实例身份，防止只支持GLB而阻断混合训练池。
