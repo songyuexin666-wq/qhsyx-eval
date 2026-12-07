@@ -19,3 +19,11 @@
 - 下一步执行Task3 C2/C6及实际谱系生产者，再Task4菜单/profiling与Task5 Suite-A/B。
 
 - 日志 logs/c1_priority_smoke_3.log；来源固定独立clone tmp/c1-priority-smoke-source，未修改共享资产。
+
+- 只读检查发现provider未实例化YCB杯子做刚体抓放；用户明确沿用高层技能并披露限制。已写入设计；Task5context保存具体代码边界。15/15路由候选杯子的config/render/collision文件齐全，哈希清单 results/mp3d_ycb_asset_inventory.json，仅文件证据。
+- Task3批准reset v2集成：完整不可删reset_history与现存Replay stepid视图分开，完整历史也纳入B审计；旧v1缺历史不通过B正式审计，fixture升级，保留既有泄露反例。
+
+## 用户21:30前暂停要求
+- 21:24收到，立即收尾；Task3实现6d97ab1，learner205pass/1skip、Habitat90pass、49/49TaskIR；独立审查收尾保存，未标完成，不启动Task4/5。
+- 新语义Dev smoke参数误置spec顶层，已停止自有launcher及3children，残留明确aborted；spec改正kwargs，未重跑。不能算语义smoke证据。
+- 写续跑入口/PAUSED、提交root文档并制作bundle及artifact校验备份；等用户继续。
