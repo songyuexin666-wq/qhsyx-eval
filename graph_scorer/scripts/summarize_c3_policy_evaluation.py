@@ -38,12 +38,30 @@ def summarize(root: Path, expected_episodes: int) -> dict:
     contract_fields = ('schema', 'method', 'action_selection', 'policy_platform',
                        'policy_impl_sha256', 'checkpoint_id',
                        'checkpoint_agent_sha256', 'frozen_sha256')
-    contract = {field: reports[0][field] for field in contract_fields}
+    v2 = 'discount_gamma' in reports[0]
+    if v2:
+        contract_fields += ('discount_gamma', 'config_sha256', 'code_commit', 'code_sha256')
+    contract = {field: reports[0].get(field) for field in contract_fields}
     for report in reports:
-        if any(report[field] != contract[field] for field in contract_fields):
+        if (('discount_gamma' in report) != v2
+                or any(report.get(field) != contract[field] for field in contract_fields)):
             raise ValueError('evaluation shards use different policy contracts')
 
     episodes = [episode for report in reports for episode in report['episodes']]
+    if v2:
+        def checkpoint_identity(value):
+            return ({key: value[key] for key in ('id', 'agent_sha256', 'config_sha256')}
+                    if value else None)
+        expected_checkpoint = checkpoint_identity(reports[0].get('checkpoint'))
+        for report in reports:
+            if checkpoint_identity(report.get('checkpoint')) != expected_checkpoint:
+                raise ValueError('evaluation shards use different checkpoint evidence')
+            for episode in report['episodes']:
+                if (episode.get('schema') != 'episode_metrics_v2'
+                        or episode.get('discount_gamma') != contract['discount_gamma']
+                        or episode.get('frozen_sha256') != contract['frozen_sha256']
+                        or checkpoint_identity(episode.get('checkpoint')) != expected_checkpoint):
+                    raise ValueError('episode v2 evidence differs from report contract')
     indices = [int(episode['index']) for episode in episodes]
     if sorted(indices) != list(range(expected_episodes)):
         raise ValueError(f'episode indices are incomplete or duplicated: {indices}')
@@ -105,8 +123,15 @@ def summarize(root: Path, expected_episodes: int) -> dict:
         return float(statistics.mean(float(row[field]) for row in episodes))
 
     independence = reports[0].get('independence')
+    extra = {}
+    if v2:
+        extra = dict(mean_discounted_return=mean('discounted_return'),
+                     mean_undiscounted_return=mean('undiscounted_return'))
+        if all('physical_totals' in row for row in episodes):
+            extra['physical_totals'] = {key: sum(row['physical_totals'][key] for row in episodes)
+                                       for key in ('time_s', 'collision_count', 'energy_wh')}
     return dict(
-        **contract,
+        **contract, **extra,
         independence=independence,
         episode_count=len(episodes),
         completed_episodes=sum(bool(row['task_complete']) for row in episodes),

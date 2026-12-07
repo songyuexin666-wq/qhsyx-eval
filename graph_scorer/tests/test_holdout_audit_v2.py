@@ -44,6 +44,7 @@ class HoldoutAuditV2Tests(unittest.TestCase):
             (run/'ckpt'/'step1').mkdir(parents=True)
             (run/'ckpt'/'latest').write_text('step1')
             (run/'ckpt'/'step1'/'agent.pkl').write_bytes(b'test checkpoint')
+            (run/'config.yaml').write_text('agent: test')
             train_asset, hold_asset = root/'train.glb', root/'hold.glb'
             _write_glb(train_asset, 2)
             _write_glb(hold_asset, 3)

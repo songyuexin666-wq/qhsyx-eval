@@ -18,6 +18,8 @@ import sys
 import numpy as np
 
 from evaluate_c3_world_model import choose_observed_plan, file_sha256, verify_dataset
+from c3_evaluation_contract import (DISCOUNT_GAMMA, pin_checkpoint, verify_checkpoint,
+    load_checkpoint, validate_checkpoint_audit, episode_metrics_v2, code_identity)
 from train_c3_dreamerv3_official import WorkerEnv, worker_specs, verify_upstream
 
 SKILL_STATE_WIDTH = 26
@@ -77,16 +79,18 @@ def observed_candidate_audit(observation):
                 call_slots=call, select_slots=select)
 
 
-def make_agent(run, output, worker, action_selection, policy_platform):
+def make_agent(run, output, worker, action_selection, policy_platform, pinned=None):
     import elements
     import c3_dreamerv3_graph_agent as agent_module
 
 
+    pinned = pinned if pinned is not None else pin_checkpoint(run, output)
+    verify_checkpoint(pinned)
     obs_space = {key: value for key, value in worker.obs_space.items()
                  if not key.startswith('log/')}
     act_space = {key: value for key, value in worker.act_space.items()
                  if key != 'reset'}
-    config = elements.Config.load(str(run / 'config.yaml')).update(
+    config = elements.Config.load(pinned['config_path']).update(
         logdir=str(output),
         **{'jax.platform': policy_platform, 'jax.prealloc': False,
            'jax.profiler': False})
@@ -105,11 +109,7 @@ def make_agent(run, output, worker, action_selection, policy_platform):
         batch_length=config.batch_length,
         replay_context=config.replay_context,
         report_length=config.report_length, replica=0, replicas=1))
-    checkpoint = elements.Checkpoint(elements.Path(str(run / 'ckpt')))
-    checkpoint.agent = agent
-    if not checkpoint.exists():
-        raise FileNotFoundError(f'checkpoint missing: {run / "ckpt"}')
-    checkpoint.load(keys=['agent'])
+    load_checkpoint(elements, agent, pinned)
     return agent, obs_space, file_sha256(Path(agent_module.__file__))
 
 
@@ -122,17 +122,25 @@ def evaluate(args):
     output.mkdir(parents=True, exist_ok=True)
     run = args.run.resolve()
     _, frozen = verify_dataset(args.dataset)
+    audit = None
     if args.require_independent:
         from c3_holdout_audit import validate_independence
         audit = validate_independence(frozen, required_scope=args.independence_scope)
         if str(args.dataset.resolve()) != audit['dataset']:
             raise ValueError('audit belongs to another holdout dataset')
-        if str(run) not in audit['source_runs']:
+        if args.method == 'actor' and str(run) not in audit['source_runs']:
             raise ValueError('evaluated run is not covered by the independence audit')
     if (frozen.get('schema') != 'c3_frozen_observed_openloop'
             or not frozen.get('training_replay_excluded')
             or file_sha256(args.worker_spec) != frozen['worker_spec_sha256']):
         raise ValueError('holdout spec or manifest mismatch')
+    pinned = pin_checkpoint(run, output, getattr(args, 'checkpoint_id', None)) if args.method == 'actor' else None
+    if pinned is not None and audit is not None:
+        validate_checkpoint_audit(pinned, audit)
+    identity = code_identity()
+    evaluation_config = dict(method=args.method, max_segments=args.max_segments,
+        action_selection=args.action_selection, worker_spec_sha256=frozen['worker_spec_sha256'])
+    config_sha256 = hashlib.sha256(json.dumps(evaluation_config, sort_keys=True).encode()).hexdigest()
     expected = frozen['episodes'][args.start_index:args.start_index + args.episodes]
     if len(expected) != args.episodes:
         raise ValueError('requested more episodes than the fixed holdout contains')
@@ -176,12 +184,12 @@ def evaluate(args):
                 sys.path.insert(0, str(upstream))
                 agent, obs_space, agent_source_sha256 = make_agent(
                     run, output, worker, args.action_selection,
-                    args.policy_platform)
+                    args.policy_platform, pinned=pinned)
             with (output / 'episode_starts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(index=index, scene_id=actual[0],
                     episode_seed=actual[2], observation_sha256=start_hash)) + '\n')
             carry = agent.init_policy(1) if agent is not None else None
-            total_reward = 0.0
+            rewards = []
             steps = 0
             for step in range(args.max_segments):
                 if agent is None:
@@ -239,7 +247,7 @@ def evaluate(args):
                     (output / 'failure.json').write_text(
                         json.dumps(failure, indent=2, ensure_ascii=False) + '\n')
                     raise
-                total_reward += float(observation['reward'])
+                rewards.append(float(observation['reward']))
                 steps += 1
                 if bool(observation['is_last']):
                     break
@@ -259,7 +267,6 @@ def evaluate(args):
                                               for v in current)),
                        task_failed=bool(sum(v['raw']['task_failure']
                                             for v in current)),
-                       return_=total_reward,
                        coverage_fraction=last['coverage_fraction'],
                        minimum_floor_coverage_fraction=(
                            last['minimum_floor_coverage_fraction']),
@@ -267,22 +274,37 @@ def evaluate(args):
                        task_completion_order=last.get('task_completion_order'),
                        task_order_rejected=last.get('task_order_rejected'),
                        failure_reason=last['failure_reason'])
+            row = episode_metrics_v2(rewards, current, **row,
+                reset_seed=actual[2],
+                reset=dict(episode_seed=actual[2], worker_seed=worker.worker_info.get('seed'),
+                    spawn_resolution_distance_m=worker.worker_info.get('spawn_resolution_distance_m')),
+                condition_id=assignment.get('condition_id', actual[1]),
+                scene_assignment_sha256=hashlib.sha256(json.dumps(
+                    assignment, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
+                frozen_sha256=frozen['frozen_sha256'],
+                episode_data_sha256=reference['sha256'],
+                worker_spec_sha256=frozen['worker_spec_sha256'],
+                config_sha256=config_sha256, evaluation_config=evaluation_config,
+                checkpoint=pinned, **identity)
             episodes.append(row)
             # A long Habitat run may hit its scheduler limit before all held-out
             # episodes finish. Keep completed episode outcomes reviewable.
-            with (output / 'episodes.jsonl').open('a') as stream:
-                stream.write(json.dumps(row, ensure_ascii=False) + '\n')
+            for filename in ('episode_metrics_v2.jsonl', 'episodes.jsonl'):
+                with (output / filename).open('a') as stream:
+                    stream.write(json.dumps(row, ensure_ascii=False) + '\n')
             print(json.dumps(row, ensure_ascii=False), flush=True)
-        checkpoint_id = (run / 'ckpt/latest').read_text().strip()
+        if pinned is not None:
+            verify_checkpoint(pinned)
         report = dict(schema='c3_frozen_closedloop_report', method=args.method,
                       action_selection=(args.action_selection if agent is not None
                                         else 'priority'),
                       policy_platform=(args.policy_platform if agent is not None
                                        else None),
                       policy_impl_sha256=agent_source_sha256,
-                      checkpoint_id=checkpoint_id,
-                      checkpoint_agent_sha256=file_sha256(
-                          run / 'ckpt' / checkpoint_id / 'agent.pkl'),
+                      checkpoint_id=pinned['id'] if pinned else None,
+                      checkpoint_agent_sha256=pinned['agent_sha256'] if pinned else None,
+                      checkpoint=pinned, discount_gamma=DISCOUNT_GAMMA,
+                      config_sha256=config_sha256, evaluation_config=evaluation_config, **identity,
                       frozen_sha256=frozen['frozen_sha256'],
                       independence=frozen.get('independence'),
                       episode_count=len(episodes),
@@ -293,6 +315,8 @@ def evaluate(args):
                       mean_minimum_floor_coverage_fraction=float(np.mean([
                           v['minimum_floor_coverage_fraction'] for v in episodes])),
                       mean_return=float(np.mean([v['return_'] for v in episodes])),
+                      mean_discounted_return=float(np.mean([v['discounted_return'] for v in episodes])),
+                      mean_undiscounted_return=float(np.mean([v['undiscounted_return'] for v in episodes])),
                       failure_reasons=dict(Counter(v['failure_reason']
                                                    for v in episodes if v['failure_reason'])),
                       episodes=episodes)
@@ -306,6 +330,7 @@ def evaluate(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, required=True)
+    parser.add_argument('--checkpoint-id', help='completed save id; defaults to latest selected once')
     parser.add_argument('--dataset', type=Path, required=True)
     parser.add_argument('--worker-spec', type=Path, required=True)
     parser.add_argument('--worker-python', type=Path, required=True)

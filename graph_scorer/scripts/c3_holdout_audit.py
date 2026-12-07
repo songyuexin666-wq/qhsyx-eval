@@ -726,6 +726,7 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
         agent = run / 'ckpt' / checkpoint / 'agent.pkl'
         evidence[str(latest)] = _file_hash(latest)
         evidence[str(agent)] = _file_hash(agent)
+        evidence[str(run / 'config.yaml')] = _file_hash(run / 'config.yaml')
         replay = run / 'replay'
         if not replay.is_dir():
             raise ValueError('source run replay evidence missing')
