@@ -19,3 +19,6 @@
 
 - 用户澄清旧5k/教师来源模型在新版不复用。审计缩至新版scratch与新教师实际输入；旧HPC缺失不阻塞prospective协议。保留后续显式继承的来源核查。
 - C5实现继续补实际ReplicaCAD/elevator场景实例身份，防止只支持GLB而阻断混合训练池。
+
+- 22候选MP3D的只读NavMesh端点预筛：21存在同层、主体半径0.36m且位于最大连通岛的杯子/容器候选对，D7G3Y4RVNrH未找到。结果results/mp3d_pair_precheck.json；不替代GLB/实际技能/整路径QA。
+- 实测短成功回合没有h20窗口，Task2加入有效窗口计数及无样本null；openloop须与闭环使用一致actor类型。最终测试沿用能力拆分pytest，避免unittest漏收集。
