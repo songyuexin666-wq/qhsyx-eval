@@ -382,31 +382,128 @@ def _effective_pool(spec):
 
 
 def _task_identity(row):
+    """Normalize using frozen TaskIR schema and production value-object defaults.
+
+    References are represented as typed graph edges, so renaming any subtask
+    cannot make its support or precedence relationships appear novel.
+    """
+    import re
+    from pathlib import Path
+    from graph_scorer.c3.task_ir.types import MissionSubtask, SemanticGoal
+
     task = row.get('taskir')
-    if not isinstance(task, dict) or not isinstance(task.get('subtasks'), list):
-        raise ValueError('structural TaskIR evidence required')
-    subtasks = task['subtasks']
-    names = [item.get('id') for item in subtasks if isinstance(item, dict)]
-    if not names or len(names) != len(subtasks) or None in names or len(set(names)) != len(names):
-        raise ValueError('invalid TaskIR subtask identities')
-    edges = task.get('precedence', [])
-    if not isinstance(edges, list):
-        raise ValueError('invalid TaskIR precedence')
+    schema = _json(Path(__file__).resolve().parents[1] / 'config/c3/taskir_v3.schema.json')
+
+    def validate(value, spec):
+        kinds = spec.get('type')
+        if kinds is not None:
+            kinds = kinds if isinstance(kinds, list) else [kinds]
+            checks = {'object': lambda x: isinstance(x, dict),
+                      'array': lambda x: isinstance(x, list),
+                      'string': lambda x: isinstance(x, str),
+                      'integer': lambda x: isinstance(x, int) and not isinstance(x, bool),
+                      'boolean': lambda x: isinstance(x, bool),
+                      'null': lambda x: x is None}
+            if any(kind not in checks for kind in kinds):
+                raise ValueError('unsupported TaskIR schema type')
+            if not any(checks[kind](value) for kind in kinds):
+                raise ValueError('invalid TaskIR schema type')
+        if 'const' in spec and value != spec['const']:
+            raise ValueError('invalid TaskIR schema constant')
+        if 'enum' in spec and value not in spec['enum']:
+            raise ValueError('invalid TaskIR schema value')
+        if isinstance(value, dict):
+            props = spec.get('properties', {})
+            if any(key not in value for key in spec.get('required', [])):
+                raise ValueError('missing TaskIR field')
+            if spec.get('additionalProperties') is False and any(key not in props for key in value):
+                raise ValueError('unknown TaskIR field')
+            for key, item in value.items():
+                if key in props:
+                    validate(item, props[key])
+        elif isinstance(value, list):
+            if len(value) < spec.get('minItems', 0) or len(value) > spec.get('maxItems', float('inf')):
+                raise ValueError('invalid TaskIR list length')
+            if 'items' in spec:
+                for item in value:
+                    validate(item, spec['items'])
+        elif isinstance(value, str):
+            if len(value) < spec.get('minLength', 0) or len(value) > spec.get('maxLength', float('inf')):
+                raise ValueError('invalid TaskIR string length')
+            if 'pattern' in spec and not re.search(spec['pattern'], value):
+                raise ValueError('invalid TaskIR string')
+        elif isinstance(value, int) and not isinstance(value, bool):
+            if value < spec.get('minimum', value) or value > spec.get('maximum', value):
+                raise ValueError('invalid TaskIR number')
+    validate(task, schema)
+    if task.get('risk_attitude', 'mean') != 'mean':
+        raise ValueError('unsupported TaskIR risk attitude')
+    raw = task['subtasks']
+    names = [item['id'] for item in raw]
+    if len(set(names)) != len(names):
+        raise ValueError('duplicate TaskIR subtask')
+    by_id = {item['id']: item for item in raw}
+    normalized = {}
+    for item in raw:
+        name, kind = item['id'], item['type']
+        support = item.get('support')
+        if support is not None and (kind != 'comm_relay' or support not in by_id
+                                    or by_id[support].get('support') is not None):
+            raise ValueError('invalid TaskIR support reference')
+        coverage = item.get('coverage_target_pct')
+        if (kind == 'coverage') != (coverage is not None):
+            raise ValueError('invalid TaskIR coverage target')
+        goal = item.get('semantic_goal')
+        if goal is not None:
+            allowed = {'object_instance': {'locate','identify','verify','count','inspect',
+                                          'press','pick','place','open','close'},
+                       'structure_class': {'locate','verify','inspect','press','open','close'},
+                       'room_class': {'enter','locate'}}
+            target, op = goal['target_kind'], goal['operation']
+            if (op not in allowed[target]
+                    or (target == 'object_instance' and kind not in {'semantic_search','manipulate'})
+                    or (target == 'room_class' and kind not in {'enter_rooms','semantic_search'})
+                    or (target == 'structure_class' and kind not in {
+                        'manipulate','semantic_search','stair_traversal','portal_traversal','coverage'})
+                    or (op in {'press','pick','place','open','close'} and kind != 'manipulate')):
+                raise ValueError('invalid TaskIR semantic goal')
+            if (target == 'object_instance' and goal['quantifier'] == 'all'
+                    and op in {'count','verify','inspect'} and not item.get('discovery_closure_ref')):
+                raise ValueError('TaskIR discovery closure missing')
+            goal = SemanticGoal(**goal)
+        normalized[name] = MissionSubtask(
+            task_id=name, task_type=kind, priority=item.get('priority', 2),
+            floor=item.get('floor'), hint=item.get('hint'), target=item.get('target'),
+            coalition_required=item.get('coalition_required', False),
+            coverage_target_pct=coverage, discovery_closure_ref=item.get('discovery_closure_ref'),
+            semantic_goal=goal, supporter_of=support).canonical()
     parents, children = {name: [] for name in names}, {name: [] for name in names}
-    for edge in edges:
-        if not isinstance(edge, (list, tuple)) or len(edge) != 2 or any(x not in parents for x in edge):
-            raise ValueError('invalid TaskIR dependency')
-        children[edge[0]].append(edge[1])
-        parents[edge[1]].append(edge[0])
+    for before, after in task.get('precedence', []):
+        if (before not in by_id or after not in by_id or before == after
+                or by_id[before].get('support') is not None
+                or by_id[after].get('support') is not None):
+            raise ValueError('invalid TaskIR precedence reference')
+        children[before].append(('precedence', after))
+        parents[after].append(('precedence', before))
+    for name, item in by_id.items():
+        target = item.get('support')
+        if target is not None:
+            children[name].append(('support', target))
+            parents[target].append(('support', name))
+
     def digest(value):
         return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
                                          ensure_ascii=False).encode()).hexdigest()
-    labels = {item['id']: digest({k:v for k,v in item.items() if k != 'id'})
-              for item in subtasks}
+    labels = {name: digest({k:v for k,v in item.items() if k not in ('task_id', 'supporter_of')})
+              for name, item in normalized.items()}
     for _ in names:
-        labels = {name: digest([labels[name], sorted(labels[x] for x in parents[name]),
-                                sorted(labels[x] for x in children[name])]) for name in names}
-    common = {k:v for k,v in task.items() if k not in ('subtasks', 'precedence')}
+        labels = {name: digest([labels[name],
+                                sorted((edge, labels[x]) for edge, x in parents[name]),
+                                sorted((edge, labels[x]) for edge, x in children[name])])
+                  for name in names}
+    common = {'schema_version': task['schema_version'],
+              'preference_profile': task.get('preference', {'profile':'balanced'})['profile'],
+              'risk_attitude': task.get('risk_attitude', 'mean')}
     return digest([common, sorted(labels.values())])
 
 
@@ -470,17 +567,77 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
         episode = (dataset / row['file']).resolve()
         evidence[str(episode)] = _file_hash(episode)
     seen_runs, seen_datasets = set(), set()
+    active_runs, active_datasets = set(), set()
+    run_datasets = {}
+    dataset_episodes = {}
     ancestor_replays = set()
     all_train_rows = list(train_pool)
 
     def add_dataset(raw):
         path = Path(raw).resolve()
+        if path in active_datasets:
+            raise ValueError('cyclic teacher dataset lineage')
         if path in seen_datasets:
             return
-        seen_datasets.add(path)
+        active_datasets.add(path)
         meta_path = path / 'manifest.json'
         metadata = _json(meta_path)
         evidence[str(meta_path)] = _file_hash(meta_path)
+        generator = metadata.get('generator')
+        if generator is None and metadata.get('source_run'):
+            generator = {'schema': 'c3_teacher_generator_v1',
+                         'kind': 'model', 'source_run': metadata['source_run']}
+        if (not isinstance(generator, dict)
+                or generator.get('schema') != 'c3_teacher_generator_v1'):
+            raise ValueError('teacher generator provenance missing')
+        if set(generator) - {'schema', 'kind', 'source_run', 'source_checkpoint'}:
+            raise ValueError('unknown teacher generator provenance fields')
+        if generator.get('kind') == 'model_free':
+            if (generator.get('source_run') is not None
+                    or generator.get('source_checkpoint') is not None
+                    or metadata.get('source_run') is not None
+                    or metadata.get('source_checkpoint_agent_sha256') is not None
+                    or metadata.get('source_checkpoint_config_sha256') is not None):
+                raise ValueError('model-free teacher has conflicting model provenance')
+        elif generator.get('kind') == 'model':
+            raw_run = generator.get('source_run')
+            if (metadata.get('source_run') is not None
+                    and Path(metadata['source_run']).resolve() != Path(raw_run or '').resolve()):
+                raise ValueError('conflicting teacher source runs')
+            if not raw_run:
+                raise ValueError('teacher generator source run missing')
+            generator_run = Path(raw_run).resolve()
+            latest = generator_run / 'ckpt' / 'latest'
+            try:
+                checkpoint = latest.read_text().strip()
+            except OSError as exc:
+                raise ValueError('teacher generator checkpoint missing') from exc
+            if not checkpoint or Path(checkpoint).name != checkpoint:
+                raise ValueError('teacher generator checkpoint identity unsafe')
+            if (generator.get('source_checkpoint') is not None
+                    and generator['source_checkpoint'] != checkpoint):
+                raise ValueError('teacher generator checkpoint identity mismatch')
+            agent = generator_run / 'ckpt' / checkpoint / 'agent.pkl'
+            config = generator_run / 'config.yaml'
+            if (_file_hash(agent) != metadata.get('source_checkpoint_agent_sha256')
+                    or _file_hash(config) != metadata.get('source_checkpoint_config_sha256')):
+                raise ValueError('teacher generator checkpoint hash mismatch')
+            evidence[str(latest)] = _file_hash(latest)
+            evidence[str(agent)] = _file_hash(agent)
+            evidence[str(config)] = _file_hash(config)
+            add_run(generator_run)
+        else:
+            raise ValueError('unknown teacher generator kind')
+        dataset_sources = metadata.get('source_datasets')
+        if not isinstance(dataset_sources, list):
+            raise ValueError('teacher input datasets provenance missing')
+        for item in dataset_sources:
+            if not isinstance(item, dict) or not item.get('path'):
+                raise ValueError('teacher input dataset path missing')
+            source_path = Path(item['path']).resolve()
+            if _file_hash(source_path / 'manifest.json') != item.get('manifest_sha256'):
+                raise ValueError('teacher input dataset hash mismatch')
+            add_dataset(source_path)
         spec_path = teacher_specs.get(str(path)) or metadata.get('worker_spec_path')
         if not spec_path:
             raise ValueError('teacher dataset worker spec evidence missing')
@@ -496,7 +653,10 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
         episodes = metadata.get('episodes')
         if not isinstance(episodes, list) or not episodes:
             raise ValueError('teacher dataset has no episodes')
+        dataset_episodes[path] = []
         for episode in episodes:
+            if not isinstance(episode, dict):
+                raise ValueError('invalid teacher episode entry')
             if scope == 'task_disjoint':
                 try:
                     scene = str(episode['scene_id'])
@@ -514,6 +674,7 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             if path not in file.parents or _file_hash(file) != episode.get('sha256'):
                 raise ValueError('teacher episode path or hash invalid')
             evidence[str(file)] = _file_hash(file)
+            dataset_episodes[path].append(file)
             with np.load(file, allow_pickle=False) as source:
                 source_arrays = {key.removeprefix('obs__'): source[key]
                                  for key in source.files}
@@ -543,12 +704,16 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
                                     break
                             if matches:
                                 raise ValueError('holdout episode occurs in teacher dataset')
+        active_datasets.remove(path)
+        seen_datasets.add(path)
 
     def add_run(raw):
         run = Path(raw).resolve()
+        if run in active_runs:
+            raise ValueError('cyclic source run lineage')
         if run in seen_runs:
-            raise ValueError('duplicate or cyclic source run')
-        seen_runs.add(run)
+            return run_datasets[run]
+        active_runs.add(run)
         if (run / 'resume_origin.json').exists():
             raise ValueError('resume checkpoint ancestry is not fully resolved')
         latest = run / 'ckpt' / 'latest'
@@ -580,10 +745,10 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
         lineage = fork if fork.is_file() else run / 'lineage.json'
         origin = _json(lineage)
         evidence[str(lineage)] = _file_hash(lineage)
+        inherited = set()
         if lineage == fork:
             source = origin.get('source_run')
-            sources = origin.get('source_datasets')
-            if not source or not isinstance(sources, list):
+            if not source:
                 raise ValueError('fork source lineage is incomplete')
             checkpoint = origin.get('source_checkpoint')
             if not isinstance(checkpoint, str) or not checkpoint or Path(checkpoint).name != checkpoint:
@@ -598,20 +763,31 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             agent = source_path / 'ckpt' / checkpoint / 'agent.pkl'
             evidence[str(latest)] = _file_hash(latest)
             evidence[str(agent)] = _file_hash(agent)
-            add_run(source)
-            for item in sources:
-                if not isinstance(item, dict) or not item.get('path'):
-                    raise ValueError('fork dataset source missing')
-                source_manifest = Path(item['path']).resolve() / 'manifest.json'
-                if _file_hash(source_manifest) != item.get('manifest_sha256'):
-                    raise ValueError('fork teacher manifest hash mismatch')
-                add_dataset(item['path'])
-        else:
-            if (origin.get('schema') != 'c3_training_lineage_v1'
-                    or origin.get('initialization') != 'scratch'
-                    or origin.get('source_run', 'missing') is not None
-                    or origin.get('source_datasets') != []):
-                raise ValueError('source run lineage is unknown')
+            inherited.update(add_run(source))
+        elif (origin.get('schema') != 'c3_training_lineage_v1'
+              or origin.get('initialization') != 'scratch'
+              or origin.get('source_run', 'missing') is not None):
+            raise ValueError('source run lineage is unknown')
+        sources = origin.get('source_datasets')
+        if not isinstance(sources, list):
+            raise ValueError('run teacher dataset provenance missing')
+        own_sources = set()
+        for item in sources:
+            if not isinstance(item, dict) or not item.get('path'):
+                raise ValueError('run dataset source missing')
+            source_path = Path(item['path']).resolve()
+            if source_path in own_sources:
+                raise ValueError('duplicate run teacher dataset')
+            source_manifest = source_path / 'manifest.json'
+            if _file_hash(source_manifest) != item.get('manifest_sha256'):
+                raise ValueError('run teacher manifest hash mismatch')
+            own_sources.add(source_path)
+            add_dataset(source_path)
+        inherited.update(own_sources)
+        run_datasets[run] = frozenset(inherited)
+        active_runs.remove(run)
+        seen_runs.add(run)
+        return run_datasets[run]
     if not source_runs:
         raise ValueError('explicit source run lineage required')
     for source in source_runs:
@@ -632,6 +808,8 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
                 if a[0] == b[0] or a[1] == b[1] or a[2] == b[2]:
                     raise ValueError('holdout scene overlaps training or ancestor')
     else:
+        task_schema = Path(__file__).resolve().parents[1] / 'config/c3/taskir_v3.schema.json'
+        evidence[str(task_schema)] = _file_hash(task_schema)
         for run in seen_runs:
             reset_file = run / 'reset_identities.json'
             reset_doc = _json(reset_file)
@@ -673,6 +851,66 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             raise ValueError('holdout task structure overlaps training or ancestor')
     if not training_replay:
         raise ValueError('training replay evidence required')
+    def validate_teacher_rows(archive, owners):
+        mask = np.asarray(archive['teacher_mask'])
+        if mask.ndim != 1 or mask.dtype != np.dtype(bool):
+            raise ValueError('invalid teacher replay mask')
+        remaining = set(np.flatnonzero(mask).tolist())
+        allowed_datasets = set().union(*(run_datasets[run] for run in owners))
+
+        def row_hash(arrays, fields, index):
+            digest = hashlib.sha256(b'c3_teacher_row_v1\0')
+            for name in fields:
+                value = np.asarray(arrays[name][index])
+                header = json.dumps([name, value.dtype.str, list(value.shape)],
+                                    separators=(',', ':')).encode()
+                digest.update(len(header).to_bytes(8, 'big'))
+                digest.update(header)
+                digest.update(value.tobytes())
+            return digest.digest()
+
+        for source_path in sorted(allowed_datasets):
+            for episode in dataset_episodes[source_path]:
+                with np.load(episode, allow_pickle=False) as source:
+                    arrays = {}
+                    for key in source.files:
+                        if key.startswith('obs__'):
+                            name = key[5:]
+                        elif key.startswith('extra__'):
+                            name = key[7:]
+                        elif key == 'plan':
+                            name = key
+                        else:
+                            continue
+                        if name in _STORAGE_FIELDS:
+                            continue
+                        if name in arrays:
+                            raise ValueError('duplicate teacher logical field')
+                        arrays[name] = source[key]
+                    fields = sorted(arrays)
+                    if (not {'plan', 'is_first', 'is_last'} <= arrays.keys()
+                            or not ({'candidates', 'candidatevalid'} <= arrays.keys()
+                                    or {'candidate_semantics', 'candidate_valid'} <= arrays.keys())):
+                        raise ValueError('teacher physical action evidence missing')
+                    replay_fields = set(archive.files) - _STORAGE_FIELDS
+                    if set(fields) != replay_fields:
+                        raise ValueError('teacher replay fields cannot be verified')
+                    count = len(arrays['plan'])
+                    if any(value.ndim == 0 or len(value) != count for value in arrays.values()):
+                        raise ValueError('teacher episode field lengths differ')
+                    rows = {row_hash(arrays, fields, i) for i in range(count)}
+                    replay_arrays = {name: archive[name] for name in fields}
+                    if any(value.ndim == 0 or len(value) != len(mask)
+                           for value in replay_arrays.values()):
+                        raise ValueError('teacher replay field lengths differ')
+                    for index in list(remaining):
+                        if row_hash(replay_arrays, fields, index) in rows:
+                            remaining.remove(index)
+                    if not remaining:
+                        return
+        if remaining:
+            raise ValueError('unexplained teacher replay rows')
+
     replay_files_checked = 0
     checked_replay_roots = {Path(path).resolve() for path in training_replay} | ancestor_replays
     for raw in sorted(checked_replay_roots):
@@ -689,9 +927,12 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
                 try:
                     with np.load(file, allow_pickle=False) as archive:
                         if ('teacher_mask' in archive.files
-                                and np.asarray(archive['teacher_mask']).astype(bool).any()
-                                and not seen_datasets):
-                            raise ValueError('teacher replay rows lack dataset provenance')
+                                and np.asarray(archive['teacher_mask']).astype(bool).any()):
+                            owners = [run for run in seen_runs
+                                      if replay == run/'replay' or run/'replay' in replay.parents]
+                            if not owners or any(not run_datasets[run] for run in owners):
+                                raise ValueError('teacher replay rows lack dataset provenance')
+                            validate_teacher_rows(archive, owners)
                 except (OSError, zipfile.BadZipFile) as exc:
                     raise ValueError('invalid replay file') from exc
             evidence[str(file)] = _file_hash(file)

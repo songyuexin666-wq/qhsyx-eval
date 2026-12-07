@@ -3,6 +3,7 @@ import json
 import hashlib
 import struct
 import shutil
+import subprocess
 import unittest
 from unittest import mock
 from types import SimpleNamespace
@@ -78,6 +79,198 @@ class HoldoutAuditV2Tests(unittest.TestCase):
                                 source_runs=[run], teacher_datasets=[], scope=scope)
             return root, dataset, replay, run, ts, hs, finalize_fixture
 
+
+    def _teacher(self, root, spec, *, generator, name='teacher'):
+        teacher = root/name
+        teacher.mkdir()
+        episode = teacher/'episode.npz'
+        np.savez(episode, obs__is_first=np.array([1, 0], bool),
+                 obs__is_last=np.array([0, 1], bool), obs__x=np.array([9, 10], np.int32),
+                 plan=np.array([0, 0], np.int32),
+                 obs__candidates=np.array([[9], [10]], np.int32),
+                 obs__candidatevalid=np.ones((2, 1), np.bool_))
+        generator = {'schema':'c3_teacher_generator_v1', **generator}
+        metadata = {'worker_spec_path':str(spec),
+                    'worker_spec_sha256':hashlib.sha256(spec.read_bytes()).hexdigest(),
+                    'generator':generator, 'source_datasets':[],
+                    'episodes':[{'file':episode.name, 'sha256':hashlib.sha256(episode.read_bytes()).hexdigest()}]}
+        if generator['kind'] == 'model':
+            run = Path(generator['source_run'])
+            metadata['source_checkpoint_agent_sha256'] = hashlib.sha256(
+                (run/'ckpt'/'step1'/'agent.pkl').read_bytes()).hexdigest()
+            metadata['source_checkpoint_config_sha256'] = hashlib.sha256(
+                (run/'config.yaml').read_bytes()).hexdigest()
+        (teacher/'manifest.json').write_text(json.dumps(metadata))
+        return teacher
+
+    def test_teacher_generator_ancestry_is_audited(self):
+        from prepare_c3_independent_holdout import finalize
+        root, dataset, replay, run, ts, hs, _ = self.fixture()
+        generator = root/'generator'
+        shutil.copytree(run, generator)
+        (generator/'integration.json').write_text(json.dumps({
+            'worker_spec':json.loads(hs.read_text()), 'seed':1}))
+        (generator/'config.yaml').write_text('agent: test')
+        teacher = self._teacher(root, ts, generator={'kind':'model', 'source_run':str(generator)})
+        # Even an explicitly supplied teacher must pull its model's training lineage.
+        with self.assertRaisesRegex(ValueError, 'scene overlaps'):
+            finalize(dataset, ts, 1, [replay], holdout_spec=hs, source_runs=[run],
+                     teacher_datasets=[teacher])
+
+    def test_scratch_declares_teacher_and_audit_discovers_it(self):
+        from c3_holdout_audit import validate_independence
+        root, dataset, replay, run, ts, hs, finalize = self.fixture()
+        teacher = self._teacher(root, ts, generator={'kind':'model_free'})
+        lineage = {'schema':'c3_training_lineage_v1', 'initialization':'scratch',
+                   'source_run':None, 'source_datasets':[{'path':str(teacher),
+                   'manifest_sha256':hashlib.sha256((teacher/'manifest.json').read_bytes()).hexdigest()}]}
+        (run/'lineage.json').write_text(json.dumps(lineage))
+        with np.load(teacher/'episode.npz', allow_pickle=False) as archive:
+            arrays = {key.removeprefix('obs__'):archive[key] for key in archive.files}
+        arrays['teacher_mask'] = np.array([True, False])
+        np.savez(replay/'t-a-0-2.npz', **arrays)
+        finalize()
+        record = validate_independence(json.loads((dataset/'manifest.json').read_text()))
+        self.assertEqual(record['coverage']['teacher_datasets'], 1)
+
+    def test_taskir_support_rename_and_defaults_preserve_identity(self):
+        from c3_holdout_audit import _task_identity
+        a = {'schema_version':'taskir_v3', 'subtasks':[
+            {'id':'coverage_old', 'type':'coverage', 'coverage_target_pct':95},
+            {'id':'relay_old', 'type':'comm_relay', 'support':'coverage_old'}]}
+        b = {'schema_version':'taskir_v3', 'preference':{'profile':'balanced'},
+             'risk_attitude':'mean', 'precedence':[], 'subtasks':[
+            {'id':'coverage_new', 'type':'coverage', 'coverage_target_pct':95, 'priority':2},
+            {'id':'relay_new', 'type':'comm_relay', 'support':'coverage_new', 'priority':2}]}
+        result = subprocess.run(['/home/aslam/c3/bin/c3-habitat-python', '-c',
+            'import json,sys; from graph_scorer.c3.task_ir.schema import parse_taskir_auto; '
+            '[parse_taskir_auto(x) for x in json.load(sys.stdin)]'],
+            input=json.dumps([a, b]), text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(_task_identity({'taskir':a}), _task_identity({'taskir':b}))
+
+
+
+    def test_teacher_generator_checkpoint_tamper_fails_reverification(self):
+        from c3_holdout_audit import validate_independence
+        root, dataset, replay, run, ts, hs, finalize = self.fixture()
+        generator = root/'generator'
+        shutil.copytree(run, generator)
+        (generator/'config.yaml').write_text('agent: test')
+        teacher = self._teacher(root, ts, generator={'kind':'model', 'source_run':str(generator)})
+        lineage = json.loads((run/'lineage.json').read_text())
+        lineage['source_datasets'] = [{'path':str(teacher),
+            'manifest_sha256':hashlib.sha256((teacher/'manifest.json').read_bytes()).hexdigest()}]
+        (run/'lineage.json').write_text(json.dumps(lineage))
+        finalize()
+        (generator/'ckpt'/'step1'/'agent.pkl').write_bytes(b'modified')
+        with self.assertRaisesRegex(ValueError, 'teacher generator checkpoint hash mismatch'):
+            validate_independence(json.loads((dataset/'manifest.json').read_text()))
+
+    def test_shared_teacher_generator_is_a_dag_not_a_cycle(self):
+        from c3_holdout_audit import validate_independence
+        root, dataset, replay, run, ts, hs, finalize = self.fixture()
+        generator = root/'generator'
+        shutil.copytree(run, generator)
+        (generator/'config.yaml').write_text('agent: test')
+        first = self._teacher(root, ts, generator={'kind':'model', 'source_run':str(generator)}, name='teacher1')
+        second = self._teacher(root, ts, generator={'kind':'model', 'source_run':str(generator)}, name='teacher2')
+        lineage = json.loads((run/'lineage.json').read_text())
+        lineage['source_datasets'] = [
+            {'path':str(path), 'manifest_sha256':hashlib.sha256((path/'manifest.json').read_bytes()).hexdigest()}
+            for path in (first, second)]
+        (run/'lineage.json').write_text(json.dumps(lineage))
+        finalize()
+        record = validate_independence(json.loads((dataset/'manifest.json').read_text()))
+        self.assertEqual(record['coverage']['source_runs'], 2)
+        self.assertEqual(record['coverage']['teacher_datasets'], 2)
+
+    def test_teacher_generator_lineage_cycle_rejected(self):
+        root, dataset, replay, run, ts, hs, finalize = self.fixture()
+        (run/'config.yaml').write_text('agent: test')
+        teacher = self._teacher(root, ts, generator={'kind':'model', 'source_run':str(run)})
+        lineage = json.loads((run/'lineage.json').read_text())
+        lineage['source_datasets'] = [{'path':str(teacher),
+            'manifest_sha256':hashlib.sha256((teacher/'manifest.json').read_bytes()).hexdigest()}]
+        (run/'lineage.json').write_text(json.dumps(lineage))
+        with self.assertRaisesRegex(ValueError, 'cyclic source run'):
+            finalize()
+
+
+    def test_declared_but_unrelated_teacher_cannot_explain_masked_rows(self):
+        root, dataset, replay, run, ts, hs, finalize = self.fixture()
+        teacher = self._teacher(root, ts, generator={'kind':'model_free'})
+        lineage = json.loads((run/'lineage.json').read_text())
+        lineage['source_datasets'] = [{'path':str(teacher),
+            'manifest_sha256':hashlib.sha256((teacher/'manifest.json').read_bytes()).hexdigest()}]
+        (run/'lineage.json').write_text(json.dumps(lineage))
+        with np.load(replay/'t-a-0-2.npz', allow_pickle=False) as archive:
+            arrays = {key:archive[key] for key in archive.files}
+        arrays['teacher_mask'] = np.array([True, False])
+        np.savez(replay/'t-a-0-2.npz', **arrays)
+        with self.assertRaisesRegex(ValueError, 'unexplained teacher replay rows'):
+            finalize()
+
+    def test_extra_teacher_argument_cannot_cover_undeclared_replay_rows(self):
+        from prepare_c3_independent_holdout import finalize
+        root, dataset, replay, run, ts, hs, _ = self.fixture()
+        teacher = self._teacher(root, ts, generator={'kind':'model_free'})
+        with np.load(replay/'t-a-0-2.npz', allow_pickle=False) as archive:
+            arrays = {key:archive[key] for key in archive.files}
+        arrays['teacher_mask'] = np.array([True, False])
+        np.savez(replay/'t-a-0-2.npz', **arrays)
+        with self.assertRaisesRegex(ValueError, 'teacher replay rows lack'):
+            finalize(dataset, ts, 1, [replay], holdout_spec=hs,
+                     source_runs=[run], teacher_datasets=[teacher])
+
+
+    def test_renamed_support_task_is_rejected_by_b_finalize(self):
+        root, dataset, replay, run, ts, hs, finalize = self.fixture()
+        training, holdout = json.loads(ts.read_text()), json.loads(hs.read_text())
+        training['worker_scenes'][0]['taskir'] = {'schema_version':'taskir_v3',
+            'subtasks':[{'id':'a', 'type':'coverage', 'coverage_target_pct':95},
+                        {'id':'b', 'type':'comm_relay', 'support':'a'}]}
+        holdout['worker_scenes'][0]['taskir'] = {'schema_version':'taskir_v3',
+            'subtasks':[{'id':'x', 'type':'coverage', 'coverage_target_pct':95, 'priority':2},
+                        {'id':'y', 'type':'comm_relay', 'support':'x', 'priority':2}]}
+        ts.write_text(json.dumps(training))
+        hs.write_text(json.dumps(holdout))
+        (run/'integration.json').write_text(json.dumps({'worker_spec':training, 'seed':1}))
+        (run/'reset_identities.json').write_text(json.dumps({
+            'schema':'c3_reset_identities_v1',
+            'resets':[{'scene_id':'train', 'episode_seed':4, 'spawn_center_xyz':[1,0,0]}]}))
+        manifest = json.loads((dataset/'manifest.json').read_text())
+        manifest.pop('frozen_sha256')
+        manifest['worker_spec_sha256'] = hashlib.sha256(hs.read_bytes()).hexdigest()
+        manifest['frozen_sha256'] = hashlib.sha256(json.dumps(manifest, sort_keys=True,
+            separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+        (dataset/'manifest.json').write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, 'task structure overlaps'):
+            finalize('task_disjoint')
+
+    def test_distinct_task_semantics_remain_distinct(self):
+        from c3_holdout_audit import _task_identity
+        a = {'schema_version':'taskir_v3', 'subtasks':[
+            {'id':'c', 'type':'coverage', 'coverage_target_pct':95},
+            {'id':'r', 'type':'comm_relay', 'support':'c'}]}
+        b = {'schema_version':'taskir_v3', 'subtasks':[
+            {'id':'c', 'type':'coverage', 'coverage_target_pct':80},
+            {'id':'r', 'type':'comm_relay', 'support':'c'}]}
+        self.assertNotEqual(_task_identity({'taskir':a}), _task_identity({'taskir':b}))
+
+    def test_teacher_generator_kind_and_hash_are_mandatory(self):
+        root, dataset, replay, run, ts, hs, finalize = self.fixture()
+        teacher = self._teacher(root, ts, generator={'kind':'model_free'})
+        metadata = json.loads((teacher/'manifest.json').read_text())
+        metadata.pop('generator')
+        (teacher/'manifest.json').write_text(json.dumps(metadata))
+        lineage = json.loads((run/'lineage.json').read_text())
+        lineage['source_datasets'] = [{'path':str(teacher),
+            'manifest_sha256':hashlib.sha256((teacher/'manifest.json').read_bytes()).hexdigest()}]
+        (run/'lineage.json').write_text(json.dumps(lineage))
+        with self.assertRaisesRegex(ValueError, 'teacher generator provenance missing'):
+            finalize()
+
     def test_valid_independent_fixture(self):
         from c3_holdout_audit import validate_independence
         root, dataset, replay, run, ts, hs, finalize = self.fixture()
@@ -130,9 +323,9 @@ class HoldoutAuditV2Tests(unittest.TestCase):
         root, dataset, replay, run, ts, hs, finalize = self.fixture()
         training, holdout = json.loads(ts.read_text()), json.loads(hs.read_text())
         training['worker_scenes'][0]['taskir'] = {
-            'subtasks':[{'id':'a', 'type':'open'}], 'precedence':[]}
+            'schema_version':'taskir_v3', 'subtasks':[{'id':'a', 'type':'explore_flat'}], 'precedence':[]}
         holdout['worker_scenes'][0]['taskir'] = {
-            'subtasks':[{'id':'b', 'type':'inspect'}], 'precedence':[]}
+            'schema_version':'taskir_v3', 'subtasks':[{'id':'b', 'type':'explore_rough'}], 'precedence':[]}
         ts.write_text(json.dumps(training))
         hs.write_text(json.dumps(holdout))
         (run/'integration.json').write_text(json.dumps({'worker_spec':training, 'seed':1}))
@@ -269,7 +462,8 @@ class HoldoutAuditV2Tests(unittest.TestCase):
                  obs__x=np.array([9], np.int32), plan=np.array([0], np.int32),
                  obs__candidates=np.array([[9]], np.int32),
                  obs__candidatevalid=np.ones((1, 1), np.bool_))
-        teacher_manifest = {'worker_spec_path':str(hs),
+        teacher_manifest = {'generator':{'schema':'c3_teacher_generator_v1', 'kind':'model_free'}, 'source_datasets':[],
+                            'worker_spec_path':str(hs),
             'worker_spec_sha256':hashlib.sha256(hs.read_bytes()).hexdigest(),
             'episodes':[{'file':episode.name,'sha256':hashlib.sha256(episode.read_bytes()).hexdigest()}]}
         (teacher/'manifest.json').write_text(json.dumps(teacher_manifest))
@@ -314,10 +508,12 @@ class HoldoutAuditV2Tests(unittest.TestCase):
 
     def test_renaming_task_does_not_change_identity(self):
         from c3_holdout_audit import _task_identity
-        first = {'taskir':{'subtasks':[{'id':'a', 'type':'open'},
-                   {'id':'b', 'type':'inspect'}], 'precedence':[['a','b']]}}
-        second = {'taskir':{'subtasks':[{'id':'x', 'type':'open'},
-                    {'id':'y', 'type':'inspect'}], 'precedence':[['x','y']]}}
+        first = {'taskir':{'schema_version':'taskir_v3',
+                   'subtasks':[{'id':'a', 'type':'explore_flat'},
+                   {'id':'b', 'type':'explore_rough'}], 'precedence':[['a','b']]}}
+        second = {'taskir':{'schema_version':'taskir_v3',
+                    'subtasks':[{'id':'x', 'type':'explore_flat'},
+                    {'id':'y', 'type':'explore_rough'}], 'precedence':[['x','y']]}}
         self.assertEqual(_task_identity(first), _task_identity(second))
 
 
