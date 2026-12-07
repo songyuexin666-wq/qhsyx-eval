@@ -37,22 +37,34 @@ def choose_observed_plan(observation, step, burnin, seed):
     This reads only the same candidate tensor and mask delivered to the policy.
     It cannot access simulator target poses, facility state, or future outcomes.
     """
-    valid = np.flatnonzero(np.asarray(observation['candidatevalid']) > .5)
+    semantic = 'candidate_valid' in observation
+    mask_key = 'candidate_valid' if semantic else 'candidatevalid'
+    valid = np.flatnonzero(np.asarray(observation[mask_key]) > .5)
     if not len(valid):
         raise ValueError('frozen behavior received no valid joint plan')
-    plans = len(observation['candidatevalid'])
-    tensor = np.asarray(observation['candidates'], np.float32).reshape(plans, 3, -1)
-    skill = tensor[:, :, 4:12].argmax(-1)
-    present = tensor[:, :, 4:12].sum(-1) > .5
+    plans = len(observation[mask_key])
+    if semantic:
+        from graph_scorer.c3.planning.candidate_semantics import SKILLS, SEMANTIC_FIELDS
+        tensor = np.asarray(observation['candidate_semantics'], np.float32)
+        skills = tensor[..., :len(SKILLS)]
+        skill, present = skills.argmax(-1), skills.sum(-1) > .5
+        hold_index = SKILLS.index('HOLD')
+        interaction = np.isin(skill, [SKILLS.index(s) for s in ('OPEN', 'CLOSE', 'PRESS', 'PICK', 'PLACE')]) & present
+        task_bound = (tensor[..., SEMANTIC_FIELDS.index('task_bound')] > .5) & present
+    else:
+        tensor = np.asarray(observation['candidates'], np.float32).reshape(plans, 3, -1)
+        skill = tensor[:, :, 4:12].argmax(-1)
+        present = tensor[:, :, 4:12].sum(-1) > .5
+        hold_index = 0
+        interaction = np.isin(skill, (2, 3, 4, 5, 6)) & present
+        task_bound = (tensor[:, :, 3] > .5) & present
     if step < burnin - 1:
-        hold = valid[np.all((skill == 0) | ~present, axis=1)[valid]]
+        hold = valid[np.all((skill == hold_index) | ~present, axis=1)[valid]]
         if len(hold):
             return int(hold[0])
     # OPEN/CLOSE/PRESS/PICK/PLACE receive the largest score. This makes rare
     # observed effects evaluable without using a privileged scripted action.
-    interaction = np.isin(skill, (2, 3, 4, 5, 6)) & present
-    task_bound = (tensor[:, :, 3] > .5) & present
-    nonhold = (skill != 0) & present
+    nonhold = (skill != hold_index) & present
     score = (100 * interaction.sum(-1) + 30 * task_bound.sum(-1)
              + 3 * nonhold.sum(-1))
     best = valid[score[valid] == score[valid].max()]

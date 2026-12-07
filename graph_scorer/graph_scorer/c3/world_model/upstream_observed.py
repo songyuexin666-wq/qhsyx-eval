@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from ..planning.contracts import RequestArm
+from ..planning.feasibility_evidence import EVIDENCE_SCHEMA
 from .observations import ObservedEpisodeWriter
 from .raw_graph import RawGraphFeatures
 
@@ -47,11 +48,46 @@ policy action. No future true menu is provided during imagination.
         self.writer = ObservedEpisodeWriter(self.output / uuid.uuid4().hex,
                                             self.boundary.metadata['episode_id'])
         self.writer.start(self.boundary)
+        self.candidate_manifest = None
         self.done = False
         return self._observation(0., True, False, False, False)
 
     def _observation(self, reward, first, last, terminal, invalid):
         obs = self.encoder(self.boundary, self.decision)
+        batch = self.encoder.last_semantic_batch
+        manifest = (batch.manifest if batch else
+                    dict(abi_version=self.encoder.candidate_abi))
+        if self.candidate_manifest is None:
+            (self.writer.directory / 'candidate_abi.json').write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            self.candidate_manifest = manifest
+        elif manifest != self.candidate_manifest:
+            raise ValueError('candidate ABI/schema changed within an episode')
+        if batch is not None:
+            # Audit references and labels are never inserted into policy obs.
+            with (self.writer.directory / 'candidate_audit.jsonl').open(
+                    'a', encoding='utf-8') as stream:
+                stream.write(json.dumps(dict(
+                    observation_sha256=self.boundary.identity,
+                    information_cutoff=self.boundary.metadata['information_cutoff'],
+                    schema_sha256=batch.manifest['schema_sha256'],
+                    feasibility_label=batch.labels['feasibility_label'].tolist(),
+                    label_source=batch.labels['label_source'],
+                    precondition_label=batch.labels['precondition_label'].tolist(),
+                    precondition_scope=batch.labels['precondition_scope'],
+                    feasibility_scope=batch.labels['feasibility_scope'],
+                    **batch.audit), ensure_ascii=False) + '\n')
+        rows = getattr(self.decision, 'admission_evidence', ())
+        if rows:
+            with (self.writer.directory / 'candidate_evidence.jsonl').open(
+                    'a', encoding='utf-8') as stream:
+                for row in rows:
+                    stream.write(json.dumps(dict(
+                        schema_version=EVIDENCE_SCHEMA,
+                        episode_id=self.boundary.metadata['episode_id'],
+                        observation_sha256=self.boundary.identity,
+                        information_cutoff=self.boundary.metadata['information_cutoff'],
+                        **row), ensure_ascii=False) + '\n')
         obs.update(reward=np.asarray(reward, np.float32),
                    is_first=np.asarray(first, bool), is_last=np.asarray(last, bool),
                    is_terminal=np.asarray(terminal, bool),
@@ -78,6 +114,15 @@ policy action. No future true menu is provided during imagination.
             plan = self.decision.plan_menu[slot]
         before = self.boundary
         after, decision, reward, terminal, truncated = self.provider.execute(plan)
+        evidence = getattr(self.provider, 'last_execution_evidence', None)
+        if evidence is not None:
+            if (evidence['observation_sha256'] != before.identity
+                    or evidence['plan_id'] != plan.plan_id
+                    or evidence['episode_id'] != before.metadata['episode_id']):
+                raise ValueError('execution evidence does not match dispatched action')
+            with (self.writer.directory / 'candidate_evidence.jsonl').open(
+                    'a', encoding='utf-8') as stream:
+                stream.write(json.dumps(evidence, ensure_ascii=False) + '\n')
         reward = float(reward)
         self.writer.append(before=before, after=after, plan_id=plan.plan_id,
                            reward=reward, terminated=terminal, truncated=truncated)
@@ -87,6 +132,7 @@ policy action. No future true menu is provided during imagination.
             stream.write(json.dumps(dict(segment=self.writer.count - 1,
                 observation_sha256=before.identity, requested_slot=slot,
                 executed_plan_id=plan.plan_id, invalid_proposal=invalid,
+                candidate_abi=self.encoder.candidate_abi,
                 physical_reward=reward, agent_reward=agent_reward)) + '\n')
         self.boundary, self.decision = after, decision
         self.done = bool(terminal or truncated)

@@ -18,7 +18,10 @@ def worker_metadata(env, spec):
     assignment = dict(spec.get('scene_assignment') or {})
     assignment.update(dict(
         getattr(provider, 'current_scene_assignment', None) or {}))
+    semantic_batch = getattr(getattr(env, 'encoder', None), 'last_semantic_batch', None)
     return dict(
+        candidate_schema=(semantic_batch.manifest if semantic_batch is not None else None),
+        candidate_abi=getattr(getattr(env, 'encoder', None), 'candidate_abi', None),
         index=spec.get('worker_index', 0), pid=os.getpid(),
         seed=spec['kwargs'].get('seed', 20260909),
         episode_seed=getattr(provider, 'episode_seed', None),

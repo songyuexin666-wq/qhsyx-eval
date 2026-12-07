@@ -651,15 +651,23 @@ def resolve_train_ratio(train_ratio, train_every, batch_size, batch_length):
 def observed_prefill_actions(observation, seed, step):
     """Choose diverse legal plans while ensuring rare observed skills enter replay."""
     import numpy as np
-    valid = np.asarray(observation['candidatevalid']) > .5
+    semantic = 'candidate_valid' in observation
+    valid = np.asarray(observation['candidate_valid'] if semantic else observation['candidatevalid']) > .5
     batch, plans = valid.shape
-    candidates = np.asarray(observation['candidates'], np.float32).reshape(
-        batch, plans, 3, -1)
-    skills = candidates[..., 4:12]
-    skill_id = skills.argmax(-1)
-    present = skills.sum(-1) > .5
-    interaction = np.isin(skill_id, (2, 3, 4, 5, 6)) & present
-    nonhold = (skill_id != 0) & present
+    if semantic:
+        from graph_scorer.c3.planning.candidate_semantics import SKILLS
+        skills = np.asarray(observation['candidate_semantics'])[..., :len(SKILLS)]
+        skill_id = skills.argmax(-1)
+        present = skills.sum(-1) > .5
+        interaction = np.isin(skill_id, [SKILLS.index(s) for s in ('OPEN', 'CLOSE', 'PRESS', 'PICK', 'PLACE')]) & present
+        nonhold = (skill_id != SKILLS.index('HOLD')) & present
+    else:
+        candidates = np.asarray(observation['candidates'], np.float32).reshape(batch, plans, 3, -1)
+        skills = candidates[..., 4:12]
+        skill_id = skills.argmax(-1)
+        present = skills.sum(-1) > .5
+        interaction = np.isin(skill_id, (2, 3, 4, 5, 6)) & present
+        nonhold = (skill_id != 0) & present
     score = 100 * interaction.sum(-1) + 3 * nonhold.sum(-1)
     selected = []
     for worker in range(batch):
@@ -838,13 +846,20 @@ class DecisionDataGuard:
         if bool(row['is_first']) or bool(row['is_last']):
             self.streaks[worker] = 0
             return
-        valid = np.asarray(row['candidatevalid']) > .5
+        semantic = 'candidate_valid' in row
+        valid = np.asarray(row['candidate_valid'] if semantic else row['candidatevalid']) > .5
         if not valid.any():
             raise RuntimeError(f'worker {worker}: no legal joint plan')
-        candidates = np.asarray(row['candidates']).reshape(len(valid),3,-1)
-        skills = candidates[valid,:,4:12]
+        if semantic:
+            from graph_scorer.c3.planning.candidate_semantics import SKILLS
+            skills = np.asarray(row['candidate_semantics'])[valid, :, :len(SKILLS)]
+            hold_index = SKILLS.index('HOLD')
+        else:
+            candidates = np.asarray(row['candidates']).reshape(len(valid),3,-1)
+            skills = candidates[valid,:,4:12]
+            hold_index = 0
         active = skills.sum(-1) > .5
-        only_hold = bool(np.all((skills.argmax(-1)==0) | ~active))
+        only_hold = bool(np.all((skills.argmax(-1)==hold_index) | ~active))
         self.streaks[worker] = self.streaks.get(worker,0)+1 if only_hold else 0
         self.maximum = max(self.maximum,self.streaks[worker])
         if self.streaks[worker] >= self.limit:
@@ -976,7 +991,7 @@ def train(args):
     import numpy as np
     import portal
     from ruamel.yaml import YAML
-    from c3_dreamerv3_graph_agent import GraphAgent as Agent
+    from c3_dreamerv3_graph_agent import create_graph_agent as Agent
     from c3_dreamerv3_parallel import ParallelHabitatDriver
     from graph_scorer.c3.world_model.agentic_skills import (
         GLOBAL_SKILL_ORDER, ROBOT_PROFILES)
@@ -985,6 +1000,17 @@ def train(args):
     logdir = Path(args.logdir).resolve()
     logdir.mkdir(parents=True, exist_ok=True)
     spec = json.loads(Path(args.worker_spec).read_text())
+    semantic_set = getattr(args, 'actor_type', 'legacy_actor') == 'semantic_set'
+    if args.slot_id_ablation and (not semantic_set or args.action_input != 'semantic_action_v2'):
+        raise ValueError('slot_id_ablation requires semantic_set + semantic_action_v2')
+    if semantic_set:
+        if args.semantic_action_units < 1:
+            raise ValueError('semantic_action_units must be positive')
+        if args.teacher_bc_scale > 0:
+            raise ValueError('semantic_set CLI requires a versioned semantic teacher Replay importer; legacy teacher Replay is unsupported')
+        if not math.isfinite(args.candidate_td_scale) or args.candidate_td_scale < 0:
+            raise ValueError('candidate_td_scale must be finite and nonnegative')
+        spec['kwargs'] = dict(spec.get('kwargs', {}), candidate_abi='semantic_v2')
     if spec.get('qualification') not in ('habitat_observed_exploration', 'contract_test_only'):
         raise ValueError('worker spec must explicitly identify its qualification')
     if spec['qualification'] == 'contract_test_only' and not args.allow_contract_test:
@@ -1005,6 +1031,13 @@ def train(args):
     nested_config = dict(config)
     nested_config['jax'] = dict(config.jax)
     nested_config['jax']['profiler'] = False
+    if semantic_set:
+        nested_config['agent'] = dict(config.agent, actor_type='semantic_set',
+                                      teacher_bc_scale=args.teacher_bc_scale,
+                                      candidate_td_scale=args.candidate_td_scale,
+                                      action_input=args.action_input,
+                                      slot_id_ablation=args.slot_id_ablation,
+                                      semantic_action_units=args.semantic_action_units)
     if teacher_bc_enabled:
         nested_config['agent'] = dict(config.agent)
         nested_config['agent']['teacher_bc_scale'] = args.teacher_bc_scale
@@ -1115,6 +1148,16 @@ def train(args):
     manifest['prefill_behavior'] = (
         '75_percent_observed_skill_priority_then_uniform_valid_plan')
     manifest_path = logdir / 'integration.json'
+    if semantic_set:
+        manifest.update(encoder='state_only_graph_and_separate_candidate_set',
+                        actor_type='semantic_set', candidate_abi='semantic_v2',
+                        action=('semantic_joint_action_learned_encoder' if args.action_input == 'semantic_action_v2'
+                                else 'legacy_slot_identity_plus_projected_semantic_v2_descriptor'),
+                        action_input=args.action_input, slot_id_ablation=args.slot_id_ablation,
+                        dynamics_contains_slot_id=(args.action_input == 'legacy_identity_semantic' or args.slot_id_ablation),
+                        imagination_candidate_source='frozen_current_delivered_pool',
+                        candidate_uncertainty='uncalibrated_one_step_TD_residual_scale')
+        manifest['candidate_td_scale'] = args.candidate_td_scale
     write_or_verify_manifest(manifest_path, manifest)
     if (logdir / 'config.yaml').exists():
         saved_config = elements.Config.load(str(logdir / 'config.yaml'))
@@ -1160,6 +1203,19 @@ def train(args):
             if not same_spaces(worker.obs_space, env.obs_space) or not same_spaces(worker.act_space, env.act_space):
                 raise ValueError('parallel workers must share observation/action spaces')
         obs_space = {k: v for k, v in env.obs_space.items() if not k.startswith('log/')}
+        if semantic_set:
+            from graph_scorer.c3.planning.candidate_semantics import schema_manifest
+            expected_schema = schema_manifest(3, obs_space['candidate_valid'].shape[0])
+            if any(worker.worker_info.get('candidate_schema') != expected_schema for worker in workers):
+                raise ValueError('semantic worker schema differs from learner schema')
+            schema_path = logdir / 'candidate_schema.json'
+            if schema_path.exists():
+                if json.loads(schema_path.read_text()) != expected_schema:
+                    raise ValueError('semantic Replay/checkpoint schema mismatch; use a new output directory')
+            else:
+                if any(path.is_file() for name in ('replay', 'ckpt') for path in (logdir / name).rglob('*')):
+                    raise ValueError('existing Replay/checkpoint lacks semantic schema provenance')
+                schema_path.write_text(json.dumps(expected_schema, indent=2) + '\n')
         validate_frozen_observation_spaces(frozen_holdout,obs_space)
         act_space = {k: v for k, v in env.act_space.items() if k != 'reset'}
         agent = Agent(obs_space, act_space, elements.Config(**config.agent,
@@ -1167,6 +1223,16 @@ def train(args):
             batch_size=config.batch_size, batch_length=config.batch_length,
             replay_context=config.replay_context, report_length=config.report_length,
             replica=0, replicas=1))
+        if semantic_set:
+            action_contract = dict(action_input=args.action_input,
+                slot_id_ablation=args.slot_id_ablation,
+                semantic_action_units=args.semantic_action_units,
+                descriptor_width=agent.model.context_width,
+                candidate_schema_sha256=expected_schema['schema_sha256'])
+            contract_path = logdir / 'action_input_schema.json'
+            if contract_path.exists() and json.loads(contract_path.read_text()) != action_contract:
+                raise ValueError('checkpoint action-input contract mismatch')
+            contract_path.write_text(json.dumps(action_contract, indent=2) + '\n')
         replay = make_replay(config, 'replay')
         step, updates = elements.Counter(), elements.Counter()
         cp = elements.Checkpoint(elements.Path(str(logdir / 'ckpt')))
@@ -1271,15 +1337,21 @@ def train(args):
         driver.on_step(update)
         driver.reset(agent.init_policy)
         def policy(carry, obs):
+            if semantic_set and not np.all(np.asarray(obs['candidate_valid']).any(-1)):
+                raise RuntimeError('semantic_set received an empty candidate set')
             carry, actions, outputs = agent.policy(carry, obs, mode='train')
             if int(step) < args.prefill_steps:
                 # Bootstrap with observed valid joint plans so padding cannot
                 # consume the initial replay. This is behavior exploration,
                 # not an oracle mask injected into imagined future states.
                 actions = {'plan': observed_prefill_actions(obs, args.seed, int(step))}
-                contexts = np.asarray(obs['candidatecontext'], np.float32).reshape(
-                    len(actions['plan']), -1,
-                    carry[-1]['_semantic'][0].shape[-1])
+                if semantic_set:
+                    from c3_semantic_set import fixed_action_context_numpy, semantic_descriptor_numpy
+                    contexts = (semantic_descriptor_numpy(obs) if args.action_input == 'semantic_action_v2'
+                                else fixed_action_context_numpy(obs))
+                else:
+                    contexts = np.asarray(obs['candidatecontext'], np.float32).reshape(
+                        len(actions['plan']), -1, carry[-1]['_semantic'][0].shape[-1])
                 semantic = contexts[np.arange(len(actions['plan'])), actions['plan']]
                 # Keep the RSSM carry equal to the plan Habitat receives and
                 # attach that plan's observed physical meaning for next state.
@@ -1389,6 +1461,14 @@ def main():
         help='pinned DreamerV3 source (default: repository third_party/dreamerv3)')
     p.add_argument('--worker-python', required=True)
     p.add_argument('--worker-spec', required=True)
+    p.add_argument('--actor-type', choices=('legacy_actor', 'semantic_set'), default='legacy_actor')
+    p.add_argument('--action-input', choices=('legacy_identity_semantic', 'semantic_action_v2'),
+                   default='semantic_action_v2', help='semantic_set dynamics input for NEW runs')
+    p.add_argument('--slot-id-ablation', action='store_true',
+                   help='explicitly add menu identity to semantic_action_v2 as a control')
+    p.add_argument('--semantic-action-units', type=int, default=128)
+    p.add_argument('--candidate-td-scale', type=float, default=.1,
+                   help='semantic_set candidate value/TD-scale auxiliary loss; 0 for ablation')
     p.add_argument('--logdir', required=True)
     p.add_argument('--platform', choices=['cpu', 'cuda'], default='cuda')
     p.add_argument('--nondeterministic-gpu', action='store_true',

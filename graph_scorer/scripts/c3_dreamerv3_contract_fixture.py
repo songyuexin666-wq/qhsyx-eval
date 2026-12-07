@@ -12,8 +12,10 @@ from graph_scorer.c3.world_model.upstream_observed import ObservedPlanEnv
 
 
 class FixtureProvider:
-    def __init__(self, length=12, seed=20260909):
-        self.length, self.episode = length, 0
+    def __init__(self, length=12, seed=20260909, episode_index_offset=0):
+        if int(episode_index_offset) != episode_index_offset or episode_index_offset < 0:
+            raise ValueError('episode_index_offset must be a nonnegative integer')
+        self.length, self.episode = length, int(episode_index_offset)
         self.seed = seed
         self.robots = ('g1', 'go2', 'wheeled')
 
@@ -58,7 +60,9 @@ class FixtureProvider:
         pass
 
 
-def make_env(output, max_plans=64, max_nodes=32, max_topology=96, seed=20260909):
+def make_env(output, max_plans=64, max_nodes=32, max_topology=96, seed=20260909,
+             candidate_abi='legacy_v1', episode_index_offset=0):
     torch.set_num_threads(int(os.environ.get('OMP_NUM_THREADS','1')))
-    return ObservedPlanEnv(FixtureProvider(seed=seed), output=output,
-                          max_plans=max_plans,max_nodes=max_nodes,max_topology=max_topology)
+    return ObservedPlanEnv(FixtureProvider(seed=seed, episode_index_offset=episode_index_offset), output=output,
+                          max_plans=max_plans,max_nodes=max_nodes,max_topology=max_topology,
+                          candidate_abi=candidate_abi)

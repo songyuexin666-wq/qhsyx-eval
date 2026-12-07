@@ -12,6 +12,7 @@ import math
 from typing import Mapping, Sequence
 
 from .agentic_skills import AgentSkill, ROBOT_PROFILES, skill_for_request_arm
+from ..planning.feasibility_evidence import check
 
 
 TARGET_KINDS = frozenset({'object', 'receptacle', 'door', 'button'})
@@ -210,37 +211,76 @@ class HighLevelSkillExecutor:
                 in range(len(facility['floor_levels_m'])))
 
     def admissible(self, embodiment, arm, target_id, *, robot_xyz=None):
+        return all(row['passed'] for row in self.admissibility_checks(
+            embodiment, arm, target_id, robot_xyz=robot_xyz))
+
+
+    def admissibility_checks(self, embodiment, arm, target_id, *, robot_xyz=None):
+        """The actual admission rules, with evidence; stop at first rejection.
+
+        Execution-only facts stay in audit records, never policy observations.
+        A missing/unobserved target rejects admission, not physical existence.
+        """
         skill = skill_for_request_arm(arm)
-        if skill not in ROBOT_PROFILES[str(embodiment)]['supports']:
-            return False
+        rows = [check('embodiment_support',
+                      skill in ROBOT_PROFILES[str(embodiment)]['supports'],
+                      robot_id=str(embodiment), skill=skill.value)]
+        if not rows[-1]['passed']:
+            return rows
         if skill is AgentSkill.HOLD:
-            return True
+            return rows
         target = self.targets.get(str(target_id))
         if skill is AgentSkill.GOTO:
             # A task may explicitly require one beneficiary to reach the
             # target (for example, the wheeled robot crossing a door opened by
             # G1). Do not offer another robot a non-completing static GOTO.
             required = '' if target is None else target['completion_robot_id']
-            return not required or str(embodiment) == required
+            return rows + [check('completion_robot', not required or str(embodiment) == required,
+                                 required_robot_id=required, robot_id=str(embodiment))]
         if skill is AgentSkill.CLIMB_STAIRS:
-            return True
+            return rows
+        rows.append(check('target_observed', target is not None and target['observed'],
+                          target_id=str(target_id), exists=target is not None,
+                          observed=bool(target and target['observed'])))
         if target is None or not target['observed']:
-            return False
-        if robot_xyz is not None and not self._within_reach(embodiment, robot_xyz, target):
-            return False
+            return rows
+        if robot_xyz is not None:
+            rows.append(check('endpoint_reach', self._within_reach(embodiment, robot_xyz, target),
+                              robot_xyz=list(map(float, robot_xyz)),
+                              target_xyz=list(target['position_xyz']),
+                              reach_m=float(ROBOT_PROFILES[str(embodiment)]['continuous_capability'][4]),
+                              max_height_difference_m=1.5))
+            if not rows[-1]['passed']:
+                return rows
         if skill is AgentSkill.PICK:
-            return (target['kind'] == 'object' and target['held_by'] is None
-                    and str(embodiment) not in self.held_by)
+            rows.append(check('pick_inventory', target['kind'] == 'object' and
+                              target['held_by'] is None and str(embodiment) not in self.held_by,
+                              target_kind=target['kind'], held_by=target['held_by'],
+                              carried_object=self.held_by.get(str(embodiment))))
         if skill is AgentSkill.PLACE:
-            return target['kind'] == 'receptacle' and str(embodiment) in self.held_by
+            rows.append(check('place_inventory', target['kind'] == 'receptacle' and
+                              str(embodiment) in self.held_by, target_kind=target['kind'],
+                              carried_object=self.held_by.get(str(embodiment))))
         if skill is AgentSkill.OPEN:
-            return target['kind'] == 'door' and not target['opened']
+            rows.append(check('open_precondition', target['kind'] == 'door' and not target['opened'],
+                              target_kind=target['kind'], opened=target['opened']))
         if skill is AgentSkill.CLOSE:
-            return target['kind'] == 'door' and target['opened']
+            rows.append(check('close_precondition', target['kind'] == 'door' and target['opened'],
+                              target_kind=target['kind'], opened=target['opened']))
         if skill is AgentSkill.PRESS_BUTTON:
-            return (target['kind'] == 'button'
-                    and self._facility_press_admissible(embodiment, target))
-        return False
+            rows.append(check('facility_press', target['kind'] == 'button' and
+                              self._facility_press_admissible(embodiment, target),
+                              target_kind=target['kind'],
+                              facility=self.facilities.get(target['facility_id'], {}),
+                              served_floor=target['served_floor'],
+                              floor_step=target['select_floor_step'],
+                              robot_floor=self.robot_floors.get(str(embodiment), target['served_floor']),
+                              facility_action=target['facility_action']))
+        if skill not in (AgentSkill.PICK, AgentSkill.PLACE, AgentSkill.OPEN,
+                         AgentSkill.CLOSE, AgentSkill.PRESS_BUTTON):
+            rows.append(check('implemented_skill', False, skill=skill.value))
+        return rows
+
 
     def _press_elevator(self, robot_id, target):
         facility = self.facilities[target['facility_id']]

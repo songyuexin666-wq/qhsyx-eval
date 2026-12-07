@@ -22,6 +22,8 @@ from graph_scorer.c3.planning.bridge import PerceptionCapability
 from graph_scorer.c3.planning.contracts import (
     INTERACTION_REQUEST_ARMS, PlanControl, RequestArm)
 from graph_scorer.c3.planning.action_space import explicit_plan_menu_digest
+from graph_scorer.c3.planning.feasibility_evidence import (
+    admission_record, check, execution_record, EVIDENCE_SCHEMA)
 from graph_scorer.c3.world_model.decision import ObservedDecisionBuilder
 from graph_scorer.c3.planning.canonical import sha256_hex
 from graph_scorer.c3.planning.delivered_route_facts import (
@@ -804,9 +806,12 @@ class HabitatObservedProvider:
         decision_routes = {
             (row.robot_id,row.binding_id):row.route
             for row in self.decision.planning_snapshot.robot_binding_routes}
+        active_checks = []
         def admissible(control):
-            if not self.skills.admissible(
-                    control.robot_id,control.arm,control.target_id):
+            checks = self.skills.admissibility_checks(
+                control.robot_id, control.arm, control.target_id)
+            active_checks.extend(dict(row, robot_id=control.robot_id) for row in checks)
+            if not all(row['passed'] for row in checks):
                 return False
             if control.arm is not RequestArm.PRESS or not control.target_id:
                 return True
@@ -820,11 +825,23 @@ class HabitatObservedProvider:
                 area = sum(1 for floor,_,_ in visible if floor == current_floor)*self.resolution**2
                 denominator = self.coverage_floor_denominators_m2[current_floor]
                 coverage_ready = 100.*area/denominator >= threshold
+            active_checks.append(check('departure_coverage', coverage_ready,
+                robot_id=control.robot_id, target_id=control.target_id,
+                threshold_pct=threshold,
+                measured_pct=(100.*area/denominator
+                              if target.get('facility_action') == 'SELECT' and threshold > 0
+                              else None)))
             if target.get('facility_action') != 'SELECT' or not coverage_ready:
                 return coverage_ready
             facility = self.skills.facilities[target['facility_id']]
             # SELECT is one team-level macro: every required passenger must
             # have an observed, clearance-valid route to the boarding anchor.
+            passenger_routes = {
+                robot: bool(decision_routes.get((robot,control.binding_id),None)
+                            and decision_routes[(robot,control.binding_id)].world_waypoints_xy)
+                for robot in facility['required_occupants']}
+            active_checks.append(check('passenger_boarding_routes', all(passenger_routes.values()),
+                                       passenger_routes=passenger_routes))
             return all(
                 bool(decision_routes.get((robot,control.binding_id),None)
                      and decision_routes[(robot,control.binding_id)].world_waypoints_xy)
@@ -840,16 +857,32 @@ class HabitatObservedProvider:
                 if target.get('facility_action') != 'SELECT':
                     continue
                 facility = self.skills.facilities[target['facility_id']]
-                if any(robot != control.robot_id
+                passenger_hold = not any(robot != control.robot_id
                        and controls[robot].arm is not RequestArm.HOLD
-                       for robot in facility['required_occupants']):
+                       for robot in facility['required_occupants'])
+                active_checks.append(check('passenger_joint_controls', passenger_hold,
+                    requester=control.robot_id,
+                    controls={robot: controls[robot].arm.value
+                              for robot in facility['required_occupants']}))
+                if not passenger_hold:
                     return False
             return True
-        menu = tuple(plan for plan in self.decision.plan_menu if plan_admissible(plan))
+        menu, evidence = [], []
+        for plan in self.decision.plan_menu:
+            active_checks.clear()
+            admitted = plan_admissible(plan)
+            row = admission_record(plan, active_checks)
+            if row['admitted'] != admitted:
+                raise AssertionError('admission evidence disagrees with hard gate')
+            evidence.append(row)
+            if admitted:
+                menu.append(plan)
+        menu = tuple(menu)
         if not menu:
             raise ValueError('skill-state legality removed every joint plan')
         self.decision = replace(self.decision,plan_menu=menu,
-                                action_table_sha256=explicit_plan_menu_digest(menu))
+                                action_table_sha256=explicit_plan_menu_digest(menu),
+                                admission_evidence=tuple(evidence))
         self.boundary = build_observed_boundary(policy, self.decision,
             self.producer.delivered_rgbd(information_cutoff=cutoff), episode_id=self.episode_id,
             skill_state=self.skills.policy_state())
@@ -1501,13 +1534,22 @@ class HabitatObservedProvider:
                 continue
             skill_checkpoint = deepcopy(self.skills)
             binding = binding_by_id[control.binding_id]
+            execution_checks = []
             try:
-                if not self.task_order.ready(binding.source_task_id):
+                ready = self.task_order.ready(binding.source_task_id)
+                execution_checks.append(check('task_precedence', ready,
+                    task_id=binding.source_task_id))
+                if not ready:
                     raise ValueError('task_precedence_not_met')
+                execution_checks.append(check('navigation_execution',
+                    control.robot_id not in navigation_failures,
+                    failure_reason=navigation_failures.get(control.robot_id, '')))
                 if control.robot_id in navigation_failures:
                     raise ValueError(navigation_failures[control.robot_id])
-                if not self.skills.admissible(control.robot_id,control.arm,control.target_id,
-                                              robot_xyz=position):
+                endpoint_checks = self.skills.admissibility_checks(
+                    control.robot_id, control.arm, control.target_id, robot_xyz=position)
+                execution_checks.extend(endpoint_checks)
+                if not all(row['passed'] for row in endpoint_checks):
                     raise ValueError('navigation_endpoint_outside_skill_precondition')
                 receipt = self.skills.execute(
                     control.robot_id,control.robot_id,control.arm,control.target_id,position,
@@ -1525,6 +1567,7 @@ class HabitatObservedProvider:
                     skill=public_skill,target_id=control.target_id,effect='',
                     controller='atomic_high_level_skill',status='failed',
                     failure_reason=str(error))
+            receipt['precondition_checks'] = execution_checks
             skill_receipts[control.robot_id] = receipt
             if binding.semantic_query is not None and receipt.get('effect'):
                 completed_queries.add(binding.semantic_query.query_id)
@@ -1572,6 +1615,13 @@ class HabitatObservedProvider:
             self.output.mkdir(parents=True, exist_ok=True)
             with (self.output/'execution_receipts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(**receipt, receipt_sha256=receipt_sha))+'\n')
+        self.last_execution_evidence = dict(
+            schema_version=EVIDENCE_SCHEMA, episode_id=self.episode_id,
+            observation_sha256=before.identity,
+            information_cutoff=before.metadata['information_cutoff'],
+            execution_end_time=cutoff,
+            **execution_record(plan, tuple(c.robot_id for c in plan.controls),
+                               skill_receipts, collisions))
         after, decision = self.observe()
         done_after = {query_id for query_id,status in
                       self.runtime.cycle.reducer.state.query_status.items()
@@ -1705,10 +1755,11 @@ class HabitatObservedProvider:
 
 
 def make_env(*, output, scene, navmesh, max_plans=64, max_nodes=32,
-             max_frontiers=256, max_edges=4096, max_topology=192, **kwargs):
+             max_frontiers=256, max_edges=4096, max_topology=192,
+             candidate_abi='legacy_v1', **kwargs):
     torch.set_num_threads(int(os.environ.get('OMP_NUM_THREADS','1')))
     provider = HabitatObservedProvider(scene=scene,navmesh=navmesh,output=output,
         max_plan_actions=max_plans,**kwargs)
     return ObservedPlanEnv(provider, output=Path(output)/'episodes',
         max_plans=max_plans,max_nodes=max_nodes,max_frontiers=max_frontiers,
-        max_edges=max_edges,max_topology=max_topology)
+        max_edges=max_edges,max_topology=max_topology,candidate_abi=candidate_abi)
