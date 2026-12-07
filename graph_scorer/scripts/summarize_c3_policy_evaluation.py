@@ -50,16 +50,29 @@ def summarize(root: Path, expected_episodes: int) -> dict:
     episodes = [episode for report in reports for episode in report['episodes']]
     if v2:
         def checkpoint_identity(value):
-            return ({key: value[key] for key in ('id', 'agent_sha256', 'config_sha256')}
-                    if value else None)
+            if contract['method'] == 'priority':
+                if value is not None:
+                    raise ValueError('priority checkpoint evidence must be null')
+                return None
+            keys = ('id', 'agent_sha256', 'config_sha256')
+            if not isinstance(value, dict) or any(not value.get(key) for key in keys):
+                raise ValueError('actor checkpoint evidence is missing or incomplete')
+            return {key: value[key] for key in keys}
         expected_checkpoint = checkpoint_identity(reports[0].get('checkpoint'))
         for report in reports:
-            if checkpoint_identity(report.get('checkpoint')) != expected_checkpoint:
+            checkpoint = checkpoint_identity(report.get('checkpoint'))
+            if (report.get('checkpoint_id') != (checkpoint['id'] if checkpoint else None)
+                    or report.get('checkpoint_agent_sha256') != (
+                        checkpoint['agent_sha256'] if checkpoint else None)):
+                raise ValueError('report checkpoint evidence differs from top-level contract')
+            if checkpoint != expected_checkpoint:
                 raise ValueError('evaluation shards use different checkpoint evidence')
             for episode in report['episodes']:
                 if (episode.get('schema') != 'episode_metrics_v2'
                         or episode.get('discount_gamma') != contract['discount_gamma']
                         or episode.get('frozen_sha256') != contract['frozen_sha256']
+                        or any(episode.get(field) != report.get(field)
+                               for field in ('config_sha256', 'code_commit', 'code_sha256'))
                         or checkpoint_identity(episode.get('checkpoint')) != expected_checkpoint):
                     raise ValueError('episode v2 evidence differs from report contract')
     indices = [int(episode['index']) for episode in episodes]

@@ -134,15 +134,19 @@ def shard(tmp_path, index, **changes):
         action_selection='priority', policy_platform=None, policy_impl_sha256=None,
         checkpoint_id=None, checkpoint_agent_sha256=None, frozen_sha256='suite',
         discount_gamma=.997, checkpoint=None, config_sha256='config', code_commit='code',
+        code_sha256={'evaluate_c3_policy.py': 'source'},
         episodes=[dict(schema='episode_metrics_v2', index=index, task_complete=True,
             steps=3, coverage_fraction=1., minimum_floor_coverage_fraction=1.,
             return_=6., undiscounted_return=6., discounted_return=5.97,
             discount_gamma=.997, frozen_sha256='suite', checkpoint=None,
-            failure_reason='')])
+            config_sha256='config', code_commit='code',
+            code_sha256={'evaluate_c3_policy.py': 'source'}, failure_reason='')])
     report.update(changes)
     directory = tmp_path / f'episode_{index}'
     directory.mkdir()
-    (directory / 'report.json').write_text(json.dumps(report))
+    path = directory / 'report.json'
+    path.write_text(json.dumps(report))
+    return path
 
 
 @pytest.mark.parametrize('field,value', [('discount_gamma', .99),
@@ -161,6 +165,99 @@ def test_summary_handles_v2(tmp_path):
     result = summarize(tmp_path, 1)
     assert result['mean_discounted_return'] == 5.97
     assert result['mean_undiscounted_return'] == 6.
+
+
+def actor_shard(tmp_path, index):
+    path = shard(tmp_path, index)
+    report = json.loads(path.read_text())
+    checkpoint = dict(id='step1', agent_sha256='weights', config_sha256='model_config',
+                      path=f'/output/episode_{index}/checkpoint_snapshot/step1')
+    report.update(method='actor', action_selection='greedy', policy_platform='cpu',
+                  policy_impl_sha256='policy', checkpoint_id='step1',
+                  checkpoint_agent_sha256='weights', checkpoint=checkpoint)
+    report['episodes'][0]['checkpoint'] = checkpoint.copy()
+    path.write_text(json.dumps(report))
+    return path
+
+
+@pytest.mark.parametrize('field', ['checkpoint_id', 'checkpoint_agent_sha256'])
+def test_summary_rejects_single_shard_top_nested_checkpoint_conflict(tmp_path, field):
+    from summarize_c3_policy_evaluation import summarize
+    path = actor_shard(tmp_path, 0)
+    report = json.loads(path.read_text())
+    report[field] = 'different'
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='checkpoint'):
+        summarize(tmp_path, 1)
+
+
+@pytest.mark.parametrize('location', ['report', 'episode'])
+@pytest.mark.parametrize('checkpoint', [None, {},
+    dict(id=None, agent_sha256='weights', config_sha256='model_config'),
+    dict(id='step1', agent_sha256=None, config_sha256='model_config'),
+    dict(id='step1', agent_sha256='weights', config_sha256=None)])
+def test_summary_rejects_missing_actor_checkpoint(tmp_path, location, checkpoint):
+    from summarize_c3_policy_evaluation import summarize
+    path = actor_shard(tmp_path, 0)
+    report = json.loads(path.read_text())
+    target = report if location == 'report' else report['episodes'][0]
+    target['checkpoint'] = checkpoint
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='checkpoint'):
+        summarize(tmp_path, 1)
+
+
+@pytest.mark.parametrize('location,field,value', [
+    ('report', 'checkpoint_id', 'step1'),
+    ('report', 'checkpoint_agent_sha256', 'weights'),
+    ('report', 'checkpoint', {}),
+    ('report', 'checkpoint', dict(id='step1', agent_sha256='weights', config_sha256='model')),
+    ('episode', 'checkpoint', {}),
+    ('episode', 'checkpoint', dict(id='step1', agent_sha256='weights', config_sha256='model'))])
+def test_summary_rejects_nonnull_priority_checkpoint(tmp_path, location, field, value):
+    from summarize_c3_policy_evaluation import summarize
+    path = shard(tmp_path, 0)
+    report = json.loads(path.read_text())
+    target = report if location == 'report' else report['episodes'][0]
+    target[field] = value
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='checkpoint'):
+        summarize(tmp_path, 1)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('config_sha256', 'different'), ('code_commit', 'different'),
+    ('code_sha256', {'evaluate_c3_policy.py': 'different'})])
+def test_summary_rejects_episode_config_code_mismatch(tmp_path, field, value):
+    from summarize_c3_policy_evaluation import summarize
+    path = actor_shard(tmp_path, 0)
+    report = json.loads(path.read_text())
+    report['episodes'][0][field] = value
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='episode v2 evidence'):
+        summarize(tmp_path, 1)
+
+
+def test_summary_handles_actor_checkpoint_with_shard_owned_paths(tmp_path):
+    from summarize_c3_policy_evaluation import summarize
+    actor_shard(tmp_path, 0)
+    actor_shard(tmp_path, 1)
+    result = summarize(tmp_path, 2)
+    assert result['checkpoint_id'] == 'step1'
+    assert result['checkpoint_agent_sha256'] == 'weights'
+    assert result['episode_count'] == 2
+
+
+def test_summary_preserves_legacy_reports(tmp_path):
+    from summarize_c3_policy_evaluation import summarize
+    path = shard(tmp_path, 0)
+    report = json.loads(path.read_text())
+    del report['discount_gamma']
+    report['episodes'][0]['schema'] = 'legacy'
+    path.write_text(json.dumps(report))
+    result = summarize(tmp_path, 1)
+    assert result['mean_return'] == 6.
+    assert 'mean_discounted_return' not in result
 
 
 def test_legacy_make_agent_call_uses_configured_factory(tmp_path):
