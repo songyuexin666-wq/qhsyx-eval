@@ -205,3 +205,50 @@ def test_gnn_observation_retains_executed_history_and_topology(setup):
     active=encoded['graphmask']>0
     assert (encoded['graphtypes'][active]==7).sum()==3
     assert (encoded['graphtypes'][active]==8).sum()>0
+
+
+@pytest.mark.parametrize('history', [False, True])
+@pytest.mark.parametrize('topology', [False, True])
+def test_memory_switches_remove_summaries_without_changing_menu(setup, history, topology):
+    from test_traversed_topology import _append
+    from graph_scorer.c3.planning.hetero_graph import ROBOT_FEATURE_LAYOUT
+    _, base, make = setup
+    for robot in ('g1', 'go2', 'wheeled'):
+        _append(make.runtime.cycle.ledger_for(robot), tick=1)
+    boundary, _, decision = make(2., {r:1 for r in ('g1', 'go2', 'wheeled')})
+    frozen = deepcopy(boundary.metadata)
+    shared_history = deepcopy(decision.cycle_result['route_memory'])
+    from graph_scorer.c3.planning.canonical import canonical_bytes
+    physical_menu = [canonical_bytes(plan) for plan in decision.plan_menu]
+    menu = decision.action_table_sha256
+    original = base(boundary, decision)
+    encoder = RawGraphFeatures(include_history=history, include_topology=topology)
+    obs = encoder(boundary, decision)
+    assert {k:v.shape for k,v in obs.items()} == {k:v.shape for k,v in original.items()}
+    active = obs['graphmask'] > 0
+    assert bool((obs['graphtypes'][active] == 7).any()) is history
+    assert bool((obs['graphtypes'][active] == 8).any()) is topology
+    if not history:
+        nodes = obs['graphnodes'].reshape(len(active), -1)
+        for i, name in enumerate(ROBOT_FEATURE_LAYOUT):
+            if name.startswith('history_'):
+                assert not nodes[:3, i].any(), name
+        assert nodes[encoder.offsets['team'], 7] == 0
+    assert boundary.metadata == frozen
+    assert decision.action_table_sha256 == menu
+    assert decision.cycle_result['route_memory'] == shared_history
+    assert [canonical_bytes(plan) for plan in decision.plan_menu] == physical_menu
+    np.testing.assert_array_equal(obs['candidatevalid'], original['candidatevalid'])
+
+
+def test_memory_restore_keeps_encoder_controls(setup):
+    from test_traversed_topology import _append
+    _, _, make = setup
+    _append(make.runtime.cycle.ledger_for('g1'), tick=1)
+    state = make.runtime.cycle.snapshot_policy_state()
+    encoder = RawGraphFeatures(include_history=False, include_topology=True, adaptive_history_enabled=False)
+    make.runtime.cycle.restore_policy_state(state)
+    boundary, _, decision = make(2., {'g1':1})
+    obs = encoder(boundary, decision)
+    assert not (obs['graphtypes'][obs['graphmask'] > 0] == 7).any()
+    assert (obs['graphtypes'][obs['graphmask'] > 0] == 8).any()

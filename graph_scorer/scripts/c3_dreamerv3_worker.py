@@ -25,6 +25,8 @@ def worker_metadata(env, spec):
         index=spec.get('worker_index', 0), pid=os.getpid(),
         seed=spec['kwargs'].get('seed', 20260909),
         episode_seed=getattr(provider, 'episode_seed', None),
+        spawn_center_xyz=getattr(provider, 'actual_spawn_center_xyz', None),
+        robot_spawns_xyz=getattr(provider, 'robot_spawns_xyz', None),
         output=spec['kwargs']['output'],
         scene=str(getattr(provider, 'scene', spec['kwargs'].get('scene'))),
         spawn_resolution_distance_m=getattr(

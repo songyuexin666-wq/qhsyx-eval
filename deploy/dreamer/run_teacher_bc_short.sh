@@ -41,9 +41,10 @@ for path, convert in fields:
     for key in path:
         value = value[key]
     print(convert(value))
+print(str(config.get('teacher_sampling_enabled', config.get('agent', {}).get('teacher_bc_scale', 0) > 0)).lower())
 PY
 )
-[[ ${#saved[@]} -eq 9 ]] || { echo "could not read saved training config" >&2; exit 2; }
+[[ ${#saved[@]} -eq 10 ]] || { echo "could not read saved training config" >&2; exit 2; }
 
 platform=${C3_PLATFORM:-${saved[0]}}
 batch_size=${C3_BATCH_SIZE:-${saved[1]}}
@@ -64,6 +65,14 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 export HABITAT_SIM_LOG=${HABITAT_SIM_LOG:-quiet}
 export MAGNUM_LOG=${MAGNUM_LOG:-quiet}
 
+teacher_flags=()
+if [[ ${C3_TEACHER_SAMPLING_ENABLED:-${saved[9]}} == true ]]; then
+  teacher_flags+=(--teacher-sampling-enabled)
+elif [[ ${C3_TEACHER_SAMPLING_ENABLED:-${saved[9]}} == false ]]; then
+  teacher_flags+=(--no-teacher-sampling-enabled)
+else
+  echo "C3_TEACHER_SAMPLING_ENABLED must be true or false" >&2; exit 2
+fi
 gpu_flags=()
 if [[ $platform == cuda && ${C3_NONDETERMINISTIC_GPU:-1} == 1 ]]; then
   gpu_flags+=(--nondeterministic-gpu)
@@ -86,6 +95,7 @@ exec "$learner_python" -u "$root/graph_scorer/scripts/train_c3_dreamerv3_officia
   --prefill-steps "${C3_PREFILL_STEPS:-1024}" \
   --train-ratio "$train_ratio" \
   --min-new-updates "${C3_MIN_NEW_UPDATES:-20}" \
+  "${teacher_flags[@]}" \
   --teacher-bc-scale "${C3_TEACHER_BC_SCALE:-0.1}" \
   --min-teacher-rows-per-update "${C3_MIN_TEACHER_ROWS_PER_UPDATE:-1}" \
   --teacher-sample-fraction "${C3_TEACHER_SAMPLE_FRACTION:-0.5}" \

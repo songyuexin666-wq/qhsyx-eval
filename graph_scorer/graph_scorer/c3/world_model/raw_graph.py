@@ -6,7 +6,8 @@ Indices are routing metadata; all features come from the captured boundary.
 import json
 import numpy as np
 from ..planning.canonical import canonical_bytes
-from ..planning.hetero_graph import PlanHeteroGraph, NODE_FEATURE_DIMS, EDGE_FEATURE_DIMS
+from ..planning.hetero_graph import PlanHeteroGraph, NODE_FEATURE_DIMS, EDGE_FEATURE_DIMS, build_plan_hetero_graph
+from ..world_state.adaptive_history import select_history_rows
 from ..planning.plan_tensor import tensorize_plan_actions
 from ..world_state.traversed_topology import bfs_subgraph
 from .agentic_skills import (
@@ -65,15 +66,33 @@ def _candidate_action_context(nodes, types, candidates, valid):
 
 class RawGraphFeatures:
     def __init__(self, *, max_plans=64, max_nodes=32, max_frontiers=None,
-                 max_edges=2048, max_topology=192, memory_ablation=False,
+                 max_edges=2048, max_topology=192, memory_ablation=None,
+                 include_history=None, include_topology=None,
+                 adaptive_history_enabled=False, history_budget_min=8, history_budget_max=32,
                  candidate_abi=LEGACY_ABI):
         if candidate_abi not in (LEGACY_ABI, SEMANTIC_ABI):
             raise ValueError(f'unsupported candidate ABI: {candidate_abi}')
         self.candidate_abi = candidate_abi
         self.last_semantic_batch = None
-        if not isinstance(memory_ablation, bool):
-            raise ValueError('memory_ablation must be a boolean')
-        self.memory_ablation = memory_ablation
+        # Legacy memory_ablation is the combined alias for both controls.
+        for name, value in (('memory_ablation', memory_ablation),
+                            ('include_history', include_history), ('include_topology', include_topology)):
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f'{name} must be a boolean')
+        if not isinstance(adaptive_history_enabled, bool):
+            raise ValueError('adaptive_history_enabled must be a boolean')
+        for value in (include_history, include_topology):
+            if memory_ablation is not None and value is not None and value == memory_ablation:
+                raise ValueError('memory_ablation contradicts explicit memory controls')
+        default = not bool(memory_ablation)
+        self.include_history = default if include_history is None else include_history
+        self.include_topology = default if include_topology is None else include_topology
+        self.adaptive_history_enabled = adaptive_history_enabled
+        self.history_budget_min = int(history_budget_min)
+        self.history_budget_max = int(history_budget_max)
+        if not 1 <= self.history_budget_min <= self.history_budget_max <= 32:
+            raise ValueError('model history budgets must satisfy 1 <= min <= max <= 32')
+        self.memory_ablation = not self.include_history and not self.include_topology
         self.max_plans, self.max_edges, self.max_topology = max_plans, max_edges, max_topology
         self.capacities = {k: max_nodes for k in NODE_TYPES}
         self.capacities['frontier'] = int(max_frontiers or max_nodes)
@@ -93,6 +112,24 @@ class RawGraphFeatures:
         if [json.loads(canonical_bytes(p)) for p in decision.plan_menu] != boundary.metadata['plan_menu']:
             raise ValueError('candidate menu differs from captured observation')
         graph = PlanHeteroGraph.from_payload(boundary.metadata['hetero_graph'])
+        if not self.include_history or self.adaptive_history_enabled:
+            # Rebuild only the model graph. The shared planning snapshot, menu,
+            # ledgers and boundary stay intact. This also removes summaries in
+            # robot/team/frontier/portal nodes, not just explicit history nodes.
+            result = dict(decision.cycle_result)
+            memory = dict(result.get('route_memory', {}))
+            if self.include_history:
+                recent = result.get('model_history_rows', memory.get('robot_recent_keyframes', {}))
+                memory['robot_recent_keyframes'] = {
+                    robot: select_history_rows(rows, maximum=self.history_budget_max,
+                        minimum=self.history_budget_min, adaptive=True)
+                    for robot, rows in recent.items()}
+            else:
+                for key in ('robot_recent_keyframes', 'frontier_attempt_memory', 'topology_edge_memory'):
+                    memory[key] = {}
+            result['route_memory'] = memory
+            graph = build_plan_hetero_graph(decision.planning_snapshot, result,
+                                           mission=result.get('mission'))
         if tuple(graph.node_sets['robot'].ids) != tuple(boundary.metadata['robot_ids']):
             raise ValueError('robot identity mismatch')
         nodes = np.zeros((self.count, RAW_NODE_WIDTH), np.float32)
@@ -109,7 +146,7 @@ class RawGraphFeatures:
             start = self.offsets[kind]
             # Memory ablation keeps the history slots but marks them absent,
             # exactly like a graph whose history node set is empty.
-            if not (self.memory_ablation and kind == 'history'):
+            if not (not self.include_history and kind == 'history'):
                 nodes[start:start+n, :width] = block
                 mask[start:start+n] = 1
             types[start:start+self.capacities[kind]] = NODE_TYPES.index(kind)
@@ -181,13 +218,13 @@ class RawGraphFeatures:
             if block is None:
                 continue
             # Memory ablation drops every relation that touches history nodes.
-            if self.memory_ablation and 'history' in (key[0], key[2]):
+            if not self.include_history and 'history' in (key[0], key[2]):
                 continue
             for (source,target), attrs in zip(block.edge_index.T.tolist(), block.edge_attr.tolist()):
                 edge(self.offsets[key[0]]+source, self.offsets[key[2]]+target, RELATIONS.index(key), attrs)
         # Memory ablation packs no traversed topology, matching the encoding
         # of an observation whose delivered topology is still empty.
-        topology = ({} if self.memory_ablation
+        topology = ({} if not self.include_topology
                     else (graph.traversed_topology or {}))
         for robot, rid in enumerate(boundary.metadata['robot_ids']):
             sub = bfs_subgraph(topology, rid, max_nodes=self.max_topology//3)

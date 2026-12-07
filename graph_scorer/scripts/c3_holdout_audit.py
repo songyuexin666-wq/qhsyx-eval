@@ -7,14 +7,18 @@ import zipfile
 import numpy as np
 
 _STORAGE_FIELDS = frozenset(('stepid', 'teacher_mask', 'consec'))
+# Pinned GraphEncoder/Decoder entry_space are empty; RSSM.entry_space declares
+# exactly these two learner-updated caches (Dreamer rssm.py:40).
+_MUTABLE_CACHE_FIELDS = frozenset(('dyn/deter', 'dyn/stoch'))
+REPLAY_FIELD_CONTRACT = 'c3_replay_evidence_fields_v2'
 
 
 def normalized_trajectory_fingerprint(arrays):
     """Hash logical trajectory arrays independently of NPZ container encoding."""
     normalized = {}
     for name, value in arrays.items():
-        name = name.removeprefix('obs__')
-        if name in _STORAGE_FIELDS:
+        name = name.removeprefix('obs__').removeprefix('extra__')
+        if name in _STORAGE_FIELDS or name in _MUTABLE_CACHE_FIELDS:
             continue
         if name in normalized:
             raise ValueError(f'duplicate logical field: {name}')
@@ -34,7 +38,7 @@ def normalized_trajectory_fingerprint(arrays):
     if (not len(first) or len(first) != len(normalized['plan']) or len(last) != len(first)
             or not first[0] or first[1:].any() or last[:-1].any()):
         raise ValueError('trajectory must have one complete episode boundary')
-    digest = hashlib.sha256(b'c3_trajectory_v2\0')
+    digest = hashlib.sha256(b'c3_trajectory_v3\0')
     for name, value in sorted(normalized.items()):
         header = json.dumps([name, value.dtype.str, list(value.shape)],
                             separators=(',', ':'), ensure_ascii=False).encode()
@@ -44,10 +48,10 @@ def normalized_trajectory_fingerprint(arrays):
             value = value.copy()
             value[-1] = 0
         digest.update(np.ascontiguousarray(value).tobytes())
-    return 'c3_trajectory_v2:' + digest.hexdigest()
+    return 'c3_trajectory_v3:' + digest.hexdigest()
 
 
-def replay_contains_trajectory(root, arrays):
+def replay_contains_trajectory(root, arrays, *, terminal_successors=()):
     """Find a frozen logical trajectory along Replay successor chains.
 
     Only one chunk plus the frozen row digests are resident at any time.
@@ -72,8 +76,8 @@ def replay_contains_trajectory(root, arrays):
 
     expected = {}
     for name, value in arrays.items():
-        name = name.removeprefix('obs__')
-        if name in _STORAGE_FIELDS:
+        name = name.removeprefix('obs__').removeprefix('extra__')
+        if name in _STORAGE_FIELDS or name in _MUTABLE_CACHE_FIELDS:
             continue
         if name in expected:
             raise ValueError('duplicate logical field')
@@ -103,7 +107,7 @@ def replay_contains_trajectory(root, arrays):
             if successor in incoming:
                 raise ValueError('multiple replay chunk predecessors')
             incoming.add(successor)
-        elif successor.strip('0'):
+        elif successor.strip('0') and successor not in terminal_successors:
             raise ValueError('missing replay successor')
     visited = set()
     for first in sorted(set(chunks) - incoming):
@@ -544,15 +548,15 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
         raise ValueError('holdout scene not present in worker spec') from exc
     hold_ids = list(held_by_id.values())
     assignments = {str(row['scene_id']): row for row in held_pool}
-    for row in rows:
-        assignment = assignments[str(row['scene_id'])]
-        if row.get('worker_seed') is None or row.get('episode_seed') is None:
-            raise ValueError('holdout reset seed evidence missing')
-        if not isinstance(assignment.get('spawn_center_xyz'), (list, tuple)):
-            raise ValueError('holdout reset spawn evidence missing')
-    held_resets = {(held_by_id[str(row['scene_id'])][2], int(row['episode_seed']),
-                    tuple(assignments[str(row['scene_id'])]['spawn_center_xyz']))
-                   for row in rows}
+    from c3_training_provenance import actual_reset
+    held_resets = set()
+    if scope == 'task_disjoint':
+        for row in rows:
+            if row.get('worker_seed') is None:
+                raise ValueError('holdout reset seed evidence missing')
+            reset = actual_reset(row)
+            held_resets.add((held_by_id[reset['scene_id']][2], reset['episode_seed'],
+                             tuple(reset['spawn_center_xyz'])))
     evidence = {str(training_spec): _file_hash(training_spec),
                 str(holdout_spec): _file_hash(holdout_spec)}
 
@@ -646,6 +650,8 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             raise ValueError('teacher dataset worker spec mismatch')
         evidence[str(spec_path)] = _file_hash(spec_path)
         teacher_spec = _json(spec_path)
+        if 'scene_manifest' in teacher_spec:
+            raise ValueError('teacher worker assignments are not frozen; mutable scene loader unsupported')
         record_pool_manifest(teacher_spec)
         teacher_pool = _effective_pool(teacher_spec)
         all_train_rows.extend(teacher_pool)
@@ -660,9 +666,9 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             if scope == 'task_disjoint':
                 try:
                     scene = str(episode['scene_id'])
+                    physical = actual_reset(episode)
                     reset = (_scene_identity(teacher_assignments[scene])[2],
-                             int(episode['episode_seed']),
-                             tuple(teacher_assignments[scene]['spawn_center_xyz']))
+                             physical['episode_seed'], tuple(physical['spawn_center_xyz']))
                 except (KeyError, TypeError, ValueError) as exc:
                     raise ValueError('teacher reset identity missing') from exc
                 if reset in held_resets:
@@ -740,6 +746,12 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             raise ValueError('source run seed evidence missing')
         if int(info['seed']) == int(manifest.get('seed', -1)):
             raise ValueError('source run and holdout seeds overlap')
+        if 'scene_manifest' in info['worker_spec']:
+            raise ValueError('source run worker assignments are not frozen; mutable scene loader unsupported')
+        for filename in ('worker_spec.json', 'worker_spec_inputs.json', 'teacher_imports.json'):
+            path = run / filename
+            if path.exists():
+                evidence[str(path)] = _file_hash(path)
         record_pool_manifest(info['worker_spec'])
         all_train_rows.extend(_effective_pool(info['worker_spec']))
         fork = run / 'fork_origin.json'
@@ -816,10 +828,29 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             reset_doc = _json(reset_file)
             evidence[str(reset_file)] = _file_hash(reset_file)
             resets = reset_doc.get('resets')
-            if (reset_doc.get('schema') != 'c3_reset_identities_v1'
-                    or not isinstance(resets, list) or not resets):
-                raise ValueError('training reset identity coverage missing')
-            observed_resets = 0
+            if (reset_doc.get('schema') != 'c3_reset_identities_v2'
+                    or not isinstance(resets, list)):
+                raise ValueError('training reset complete history v2 required')
+            history = reset_doc.get('history', {})
+            history_path = Path(history.get('path', '')).resolve()
+            if (history_path != (run / 'reset_history.jsonl').resolve()
+                    or _file_hash(history_path) != history.get('sha256')):
+                raise ValueError('training reset history hash mismatch')
+            evidence[str(history_path)] = _file_hash(history_path)
+            try:
+                complete = [json.loads(line) for line in history_path.read_text().splitlines() if line.strip()]
+                by_step = {item['stepid']: item for item in complete}
+                if not complete or len(by_step) != len(complete):
+                    raise ValueError('training reset history missing or duplicate stepid')
+                for stepid in by_step:
+                    if len(stepid) != 40 or bytes.fromhex(stepid).hex() != stepid:
+                        raise ValueError('invalid training reset stepid')
+                current = {item['stepid']: item for item in resets}
+                if len(current) != len(resets) or any(by_step.get(key) != row for key, row in current.items()):
+                    raise ValueError('training reset current view missing from history')
+            except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                raise ValueError('invalid training reset history') from exc
+            observed = set()
             replay_chunks = sorted((run / 'replay').rglob('*.npz'))
             if not replay_chunks:
                 raise ValueError('training reset replay missing')
@@ -827,25 +858,31 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
                 try:
                     with np.load(chunk, allow_pickle=False) as archive:
                         first = np.asarray(archive['is_first'])
-                        if first.ndim != 1:
-                            raise ValueError('invalid replay reset flags')
-                        observed_resets += int(first.astype(bool).sum())
+                        ids = np.asarray(archive['stepid'])
+                        if first.ndim != 1 or ids.shape != (len(first), 20) or ids.dtype != np.uint8:
+                            raise ValueError('invalid replay reset flags/stepid')
+                        for index in np.flatnonzero(first):
+                            key = ids[index].tobytes().hex()
+                            if key in observed:
+                                raise ValueError('duplicate Replay reset stepid')
+                            observed.add(key)
                 except (OSError, KeyError, zipfile.BadZipFile) as exc:
                     raise ValueError('invalid replay reset evidence') from exc
-            if observed_resets != len(resets):
+            if observed != set(current):
                 raise ValueError('training reset identity coverage incomplete')
             run_spec = _json(run / 'integration.json')['worker_spec']
             run_scenes = {str(row['scene_id']): _scene_identity(row)[2]
                           for row in _effective_pool(run_spec)}
             try:
-                train_resets = {(run_scenes[str(item['scene_id'])], int(item['episode_seed']),
-                                 tuple(item['spawn_center_xyz'])) for item in resets}
+                train_resets = set()
+                for item in complete:
+                    reset = actual_reset(item)
+                    train_resets.add((run_scenes[reset['scene_id']], reset['episode_seed'],
+                                      tuple(reset['spawn_center_xyz'])))
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError('invalid training reset identity') from exc
-            if len(train_resets) != len(resets):
-                raise ValueError('duplicate training reset identities')
             if held_resets & train_resets:
-                raise ValueError('holdout reset identity overlaps training')
+                raise ValueError('holdout reset identity overlaps training history')
         hold_tasks = {task for row in held_pool for task in _task_variants(row)}
         train_tasks = {task for row in all_train_rows for task in _task_variants(row)}
         if hold_tasks & train_tasks:
@@ -860,7 +897,7 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
         allowed_datasets = set().union(*(run_datasets[run] for run in owners))
 
         def row_hash(arrays, fields, index):
-            digest = hashlib.sha256(b'c3_teacher_row_v1\0')
+            digest = hashlib.sha256(b'c3_teacher_row_v2\0')
             for name in fields:
                 value = np.asarray(arrays[name][index])
                 header = json.dumps([name, value.dtype.str, list(value.shape)],
@@ -883,7 +920,7 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
                             name = key
                         else:
                             continue
-                        if name in _STORAGE_FIELDS:
+                        if name in _STORAGE_FIELDS or name in _MUTABLE_CACHE_FIELDS:
                             continue
                         if name in arrays:
                             raise ValueError('duplicate teacher logical field')
@@ -893,7 +930,7 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
                             or not ({'candidates', 'candidatevalid'} <= arrays.keys()
                                     or {'candidate_semantics', 'candidate_valid'} <= arrays.keys())):
                         raise ValueError('teacher physical action evidence missing')
-                    replay_fields = set(archive.files) - _STORAGE_FIELDS
+                    replay_fields = set(archive.files) - _STORAGE_FIELDS - _MUTABLE_CACHE_FIELDS
                     if set(fields) != replay_fields:
                         raise ValueError('teacher replay fields cannot be verified')
                     count = len(arrays['plan'])
@@ -916,6 +953,13 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
     checked_replay_roots = {Path(path).resolve() for path in training_replay} | ancestor_replays
     for raw in sorted(checked_replay_roots):
         replay = Path(raw).resolve()
+        allowed_tails = set()
+        for owner in seen_runs:
+            inventory = owner / 'replay_inventory.json'
+            if replay == owner / 'replay' and inventory.exists():
+                from c3_training_provenance import verify_replay_inventory
+                allowed_tails.update(verify_replay_inventory(owner))
+                evidence[str(inventory)] = _file_hash(inventory)
         if replay == dataset or replay in dataset.parents or dataset in replay.parents:
             raise ValueError('holdout and replay must be separate')
         files = sorted(p for p in replay.rglob('*') if p.is_file()) if replay.is_dir() else [replay]
@@ -940,9 +984,10 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             replay_files_checked += 1
         for row in rows:
             with np.load(dataset / row['file'], allow_pickle=False) as frozen:
-                if replay_contains_trajectory(replay, frozen):
+                if replay_contains_trajectory(replay, frozen, terminal_successors=allowed_tails):
                     raise ValueError('holdout trajectory occurs in training replay')
     return dict(schema='c3_independence_audit_v2', status='verified', scope=scope,
+                replay_field_contract=REPLAY_FIELD_CONTRACT,
                 dataset=str(dataset), training_spec=str(training_spec),
                 holdout_spec=str(holdout_spec), training_seed=int(training_seed),
                 training_replay=[str(Path(p).resolve()) for p in training_replay],
@@ -970,7 +1015,8 @@ def validate_independence(manifest, *, required_scope='scene_disjoint'):
         if expected != actual:
             raise ValueError('frozen holdout manifest hash mismatch')
     record = manifest.get('independence')
-    if not isinstance(record, dict) or record.get('schema') != 'c3_independence_audit_v2':
+    if (not isinstance(record, dict) or record.get('schema') != 'c3_independence_audit_v2'
+            or record.get('replay_field_contract') != REPLAY_FIELD_CONTRACT):
         raise ValueError('v2 independence audit required')
     if not expected:
         raise ValueError('frozen holdout manifest hash missing')

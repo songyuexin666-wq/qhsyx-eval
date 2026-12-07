@@ -63,7 +63,7 @@ class HoldoutAuditV2Tests(unittest.TestCase):
                 obs__x=np.array([1, 2], np.int32), plan=np.array([0, 1], np.int32),
                 obs__candidates=np.array([[1], [2]], np.int32),
                 obs__candidatevalid=np.ones((2, 1), np.bool_))
-            np.savez(replay/'t-a-0-2.npz', is_first=np.array([1, 0], bool),
+            np.savez(replay/'t-a-0-2.npz', stepid=np.arange(40, dtype=np.uint8).reshape(2,20), is_first=np.array([1, 0], bool),
                 is_last=np.array([0, 1], bool), x=np.array([3, 4], np.int32),
                 plan=np.array([0, 1], np.int32),
                 candidates=np.array([[3], [4]], np.int32),
@@ -71,7 +71,8 @@ class HoldoutAuditV2Tests(unittest.TestCase):
             manifest = {'schema':'c3_frozen_observed_openloop', 'seed':2,
                 'max_horizon':20, 'worker_spec_sha256':hashlib.sha256(hs.read_bytes()).hexdigest(),
                 'episodes':[{'file':episode.name, 'sha256':hashlib.sha256(episode.read_bytes()).hexdigest(),
-                    'scene_id':'hold', 'worker_seed':2, 'episode_seed':3}]}
+                    'scene_id':'hold', 'worker_seed':2, 'episode_seed':3,
+                    'spawn_center_xyz':[0,0,0], 'robot_spawns_xyz':{'g1':[0,0,0]}}]}
             manifest['frozen_sha256'] = hashlib.sha256(json.dumps(manifest, sort_keys=True,
                 separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
             (dataset/'manifest.json').write_text(json.dumps(manifest))
@@ -80,6 +81,13 @@ class HoldoutAuditV2Tests(unittest.TestCase):
                                 source_runs=[run], teacher_datasets=[], scope=scope)
             return root, dataset, replay, run, ts, hs, finalize_fixture
 
+
+    def _reset_evidence(self, run, *, seed=4, center=(1,0,0)):
+        from c3_training_provenance import append_reset, publish_reset_identities
+        append_reset(run, dict(scene_id='train', episode_seed=seed,
+            spawn_center_xyz=list(center), robot_spawns_xyz={'g1':list(center)}),
+            np.arange(20, dtype=np.uint8))
+        return publish_reset_identities(run)
 
     def _teacher(self, root, spec, *, generator, name='teacher'):
         teacher = root/name
@@ -237,9 +245,7 @@ class HoldoutAuditV2Tests(unittest.TestCase):
         ts.write_text(json.dumps(training))
         hs.write_text(json.dumps(holdout))
         (run/'integration.json').write_text(json.dumps({'worker_spec':training, 'seed':1}))
-        (run/'reset_identities.json').write_text(json.dumps({
-            'schema':'c3_reset_identities_v1',
-            'resets':[{'scene_id':'train', 'episode_seed':4, 'spawn_center_xyz':[1,0,0]}]}))
+        self._reset_evidence(run)
         manifest = json.loads((dataset/'manifest.json').read_text())
         manifest.pop('frozen_sha256')
         manifest['worker_spec_sha256'] = hashlib.sha256(hs.read_bytes()).hexdigest()
@@ -330,8 +336,7 @@ class HoldoutAuditV2Tests(unittest.TestCase):
         ts.write_text(json.dumps(training))
         hs.write_text(json.dumps(holdout))
         (run/'integration.json').write_text(json.dumps({'worker_spec':training, 'seed':1}))
-        (run/'reset_identities.json').write_text(json.dumps({
-            'schema':'c3_reset_identities_v1', 'resets':[{'scene_id':'train', 'episode_seed':4, 'spawn_center_xyz':[1,0,0]}]}))
+        self._reset_evidence(run)
         manifest = json.loads((dataset/'manifest.json').read_text())
         manifest.pop('frozen_sha256')
         manifest['worker_spec_sha256'] = hashlib.sha256(hs.read_bytes()).hexdigest()
@@ -475,6 +480,7 @@ class HoldoutAuditV2Tests(unittest.TestCase):
     def test_task_scope_cannot_satisfy_scene_scope(self):
         from c3_holdout_audit import validate_independence
         manifest = {'independence': {'schema':'c3_independence_audit_v2',
+                                     'replay_field_contract':'c3_replay_evidence_fields_v2',
                                      'scope':'task_disjoint'}}
         manifest['frozen_sha256'] = hashlib.sha256(json.dumps(manifest, sort_keys=True,
             separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()

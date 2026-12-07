@@ -582,6 +582,9 @@ class HabitatObservedProvider:
         self.floor_producers = {0:self.producer}
         self.battery_wh = {r: 100. for r in self.robots}
         self.skills = HighLevelSkillExecutor(self.skill_target_specs)
+        self.actual_spawn_center_xyz = [float(v) for v in start]
+        self.robot_spawns_xyz = {robot: [float(v) for v in agent.get_state().position]
+                                 for robot, agent in self.agents.items()}
         self.semantic_sensor.reset(episode_seed)
         task_ir_pipeline = None if self.taskir is None else _CompiledTaskIR(self.instruction,self.taskir)
         self.runtime = ObservedDecisionBuilder(self.instruction, {
@@ -1756,10 +1759,19 @@ class HabitatObservedProvider:
 
 def make_env(*, output, scene, navmesh, max_plans=64, max_nodes=32,
              max_frontiers=256, max_edges=4096, max_topology=192,
-             candidate_abi='legacy_v1', **kwargs):
+             candidate_abi='legacy_v1', memory_ablation=None,
+             include_history=None, include_topology=None,
+             adaptive_history_enabled=None, adaptive_history=None,
+             history_budget_min=8, history_budget_max=32, **kwargs):
+    if adaptive_history is not None and adaptive_history_enabled is not None and adaptive_history != adaptive_history_enabled:
+        raise ValueError('adaptive_history alias contradicts adaptive_history_enabled')
+    adaptive = bool(adaptive_history if adaptive_history_enabled is None else adaptive_history_enabled)
     torch.set_num_threads(int(os.environ.get('OMP_NUM_THREADS','1')))
     provider = HabitatObservedProvider(scene=scene,navmesh=navmesh,output=output,
         max_plan_actions=max_plans,**kwargs)
     return ObservedPlanEnv(provider, output=Path(output)/'episodes',
         max_plans=max_plans,max_nodes=max_nodes,max_frontiers=max_frontiers,
-        max_edges=max_edges,max_topology=max_topology,candidate_abi=candidate_abi)
+        max_edges=max_edges,max_topology=max_topology,candidate_abi=candidate_abi,
+        memory_ablation=memory_ablation, include_history=include_history,
+        include_topology=include_topology, adaptive_history_enabled=adaptive,
+        history_budget_min=history_budget_min, history_budget_max=history_budget_max)

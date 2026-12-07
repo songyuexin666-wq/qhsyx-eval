@@ -773,6 +773,7 @@ def test_spawn_and_macro_endpoint_enforce_body_clearance():
     state = NS(position=np.asarray([.5,0.,.5]))
     agent = NS(get_state=lambda:state,set_state=lambda updated:None)
     p = object.__new__(HabitatObservedProvider)
+    p.interaction_clearance_m = .05
     p.agents = {'g1':agent}
     p.sim = NS(pathfinder=pf)
     p.robot_floor_y = {'g1':0.}
@@ -820,6 +821,7 @@ def test_interaction_contact_detour_uses_delivered_cells_or_reports_block(detour
     state = NS(position=np.asarray([1.5,0.,1.5]))
     agent = NS(get_state=lambda:state,set_state=lambda updated:None)
     provider = object.__new__(HabitatObservedProvider)
+    provider.interaction_clearance_m = .05
     provider.agents = {'g1':agent}
     provider.sim = NS(pathfinder=Pathfinder())
     provider.producer = NS(grid=grid,origin_xy=(0.,0.),resolution_m=1.,map_revision=1)
@@ -864,6 +866,7 @@ def test_contact_detour_accepts_another_observed_approach_endpoint():
     grid[1,4]=1  # the original endpoint is unavailable after contact
     state=NS(position=np.asarray([1.5,0.,1.5]),rotation=None)
     provider=object.__new__(HabitatObservedProvider)
+    provider.interaction_clearance_m = .05
     provider.agents={'g1':NS(get_state=lambda:state,set_state=lambda updated:None)}
     provider.sim=NS(pathfinder=Pathfinder())
     provider.producer=NS(grid=grid,origin_xy=(0.,0.),resolution_m=1.,map_revision=1)
@@ -889,6 +892,7 @@ def test_contact_detour_prefers_close_observed_approach_when_available():
     from c3_dreamerv3_habitat_env import HabitatObservedProvider
 
     provider=object.__new__(HabitatObservedProvider)
+    provider.interaction_clearance_m = .05
     provider.producer=NS(grid=np.zeros((7,7),np.int8),origin_xy=(0.,0.),
                          resolution_m=1.,map_revision=1)
     provider.robot_floor_id={'g1':0}
@@ -916,6 +920,7 @@ def test_interaction_commit_checks_clearance_between_waypoints():
     grid[1,1:5]=0
     state=NS(position=np.asarray([1.5,0.,1.5]),rotation=None)
     provider=object.__new__(HabitatObservedProvider)
+    provider.interaction_clearance_m = .05
     provider.agents={'g1':NS(get_state=lambda:state,set_state=lambda updated:None)}
     provider.sim=NS(pathfinder=Pathfinder())
     provider.producer=NS(grid=grid,origin_xy=(0.,0.),resolution_m=1.,map_revision=1)
