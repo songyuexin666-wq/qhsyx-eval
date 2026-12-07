@@ -122,9 +122,13 @@ def evaluate(args):
     output.mkdir(parents=True, exist_ok=True)
     run = args.run.resolve()
     _, frozen = verify_dataset(args.dataset)
-    if (args.require_independent and
-            (frozen.get('independence') or {}).get('status') != 'verified'):
-        raise ValueError('dataset has no verified independent holdout audit')
+    if args.require_independent:
+        from c3_holdout_audit import validate_independence
+        audit = validate_independence(frozen, required_scope=args.independence_scope)
+        if str(args.dataset.resolve()) != audit['dataset']:
+            raise ValueError('audit belongs to another holdout dataset')
+        if str(run) not in audit['source_runs']:
+            raise ValueError('evaluated run is not covered by the independence audit')
     if (frozen.get('schema') != 'c3_frozen_observed_openloop'
             or not frozen.get('training_replay_excluded')
             or file_sha256(args.worker_spec) != frozen['worker_spec_sha256']):
@@ -149,12 +153,6 @@ def evaluate(args):
         for _ in range(args.start_index):
             worker.step({'reset': True, 'plan': np.int32(0)})
         agent = obs_space = agent_source_sha256 = None
-        if args.method == 'actor':
-            upstream = verify_upstream(args.upstream)
-            sys.path.insert(0, str(upstream))
-            agent, obs_space, agent_source_sha256 = make_agent(
-                run, output, worker, args.action_selection,
-                args.policy_platform)
         reward_path = output / 'habitat' / 'worker_000' / 'segment_rewards.jsonl'
         reward_rows_seen = 0
         episodes = []
@@ -168,6 +166,17 @@ def evaluate(args):
             if actual != wanted:
                 raise ValueError(f'holdout episode {index} changed: {actual} != {wanted}')
             start_hash = observation_sha256(observation, actual_spaces)
+            with np.load(args.dataset / reference['file'], allow_pickle=False) as frozen_episode:
+                frozen_start = {key: frozen_episode[f'obs__{key}'][0]
+                                for key in actual_spaces}
+            if start_hash != observation_sha256(frozen_start, actual_spaces):
+                raise ValueError(f'holdout initial observation changed: {index}')
+            if args.method == 'actor' and agent is None:
+                upstream = verify_upstream(args.upstream)
+                sys.path.insert(0, str(upstream))
+                agent, obs_space, agent_source_sha256 = make_agent(
+                    run, output, worker, args.action_selection,
+                    args.policy_platform)
             with (output / 'episode_starts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(index=index, scene_id=actual[0],
                     episode_seed=actual[2], observation_sha256=start_hash)) + '\n')
@@ -313,6 +322,8 @@ def main():
     parser.add_argument('--worker-timeout', type=int, default=900)
     parser.add_argument('--worker-gpu-offset', type=int, default=0,
                         help='place Habitat on another allocated GPU while the policy uses GPU 0')
+    parser.add_argument('--independence-scope', choices=('scene_disjoint', 'task_disjoint'),
+                        default='scene_disjoint')
     parser.add_argument('--require-independent', action='store_true',
                         help='reject a holdout without the SHA-256 independence audit')
     args = parser.parse_args()

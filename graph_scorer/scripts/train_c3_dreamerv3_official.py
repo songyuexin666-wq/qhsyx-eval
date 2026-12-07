@@ -97,7 +97,7 @@ def verify_upstream(path):
     return path
 
 
-def verify_frozen_holdout(path, training_seed, logdir, training_spec):
+def verify_frozen_holdout(path, training_seed, logdir, training_spec, *, required_scope='scene_disjoint'):
     path = Path(path).resolve()
     manifest_path = path / 'manifest.json'
     manifest = json.loads(manifest_path.read_text())
@@ -121,21 +121,21 @@ def verify_frozen_holdout(path, training_seed, logdir, training_spec):
         if (path not in episode_path.parents or not episode_path.is_file()
                 or file_sha256(episode_path) != str(row.get('sha256', ''))):
             raise ValueError(f'frozen holdout episode hash mismatch: {relative}')
+    from c3_holdout_audit import validate_independence
+    manifest['frozen_sha256'] = expected
+    audit = validate_independence(manifest, required_scope=required_scope)
+    if int(training_seed) != audit['training_seed']:
+        raise ValueError('training seed differs from audited training seed')
+    if str(path) != audit['dataset']:
+        raise ValueError('audit belongs to another holdout dataset')
+    if json.loads(Path(audit['training_spec']).read_text()) != training_spec:
+        raise ValueError('training spec differs from audited training spec')
     if int(manifest.get('seed', training_seed)) == int(training_seed):
         raise ValueError('frozen holdout seed must differ from the training seed')
     resolved_logdir = Path(logdir).resolve()
     if (path == resolved_logdir or path in resolved_logdir.parents
             or resolved_logdir in path.parents):
         raise ValueError('training logdir must not contain or replace the frozen holdout')
-    excluded_scenes = set(map(str, training_spec.get('exclude_scene_ids', ())))
-    excluded_variants = set(map(
-        str, training_spec.get('exclude_task_variant_ids', ())))
-    leaked = [row for row in manifest.get('episodes', ())
-              if str(row.get('scene_id', '')) not in excluded_scenes
-              and str(row.get('variant_id', '')) not in excluded_variants]
-    if leaked:
-        raise ValueError(
-            f'frozen holdout conditions are present in training: {leaked[:3]}')
     return dict(path=str(path), frozen_sha256=expected,
                 episodes=len(episodes),files_verified=len(episodes))
 
@@ -984,6 +984,12 @@ def train(args):
         raise ValueError('--nondeterministic-gpu requires --platform cuda')
     os.environ['JAX_PLATFORMS'] = 'cuda' if args.platform == 'cuda' else 'cpu'
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
+    spec = json.loads(Path(args.worker_spec).read_text())
+    logdir = Path(args.logdir).resolve()
+    frozen_holdout = (verify_frozen_holdout(
+        args.frozen_holdout, args.seed, logdir, spec,
+        required_scope=args.independence_scope)
+        if args.frozen_holdout else None)
     upstream = verify_upstream(args.upstream)
     sys.path.insert(0, str(upstream))
     import elements
@@ -997,9 +1003,7 @@ def train(args):
         GLOBAL_SKILL_ORDER, ROBOT_PROFILES)
     from dreamerv3.main import make_replay, make_stream
 
-    logdir = Path(args.logdir).resolve()
     logdir.mkdir(parents=True, exist_ok=True)
-    spec = json.loads(Path(args.worker_spec).read_text())
     semantic_set = getattr(args, 'actor_type', 'legacy_actor') == 'semantic_set'
     if args.slot_id_ablation and (not semantic_set or args.action_input != 'semantic_action_v2'):
         raise ValueError('slot_id_ablation requires semantic_set + semantic_action_v2')
@@ -1060,9 +1064,6 @@ def train(args):
            'run.envs': args.envs, 'run.train_ratio': train_ratio,
            'agent.imag_length': args.imag_length,
            'agent.imag_last': args.imag_last, 'seed': args.seed})
-    frozen_holdout = (verify_frozen_holdout(
-        args.frozen_holdout, args.seed, logdir, spec)
-        if args.frozen_holdout else None)
     if args.steps >= 100000 and frozen_holdout is None:
         print(
             'Warning: continuing a 100k run without a frozen holdout; '
@@ -1503,6 +1504,8 @@ def main():
     p.add_argument('--worker-gpu-offset', type=int, default=0)
     p.add_argument('--allow-contract-test', action='store_true')
     p.add_argument('--frozen-holdout', type=Path)
+    p.add_argument('--independence-scope', choices=('scene_disjoint', 'task_disjoint'),
+                   default='scene_disjoint')
     args = p.parse_args()
     if min(args.steps, args.batch_size, args.batch_length, args.imag_length,
            args.save_every,

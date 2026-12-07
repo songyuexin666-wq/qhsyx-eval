@@ -146,13 +146,22 @@ def collect(args):
 def verify_dataset(directory):
     directory = Path(directory).resolve()
     manifest = json.loads((directory / 'manifest.json').read_text())
+    if not isinstance(manifest, dict) or 'frozen_sha256' not in manifest:
+        raise ValueError('invalid frozen holdout manifest')
     expected = manifest.pop('frozen_sha256')
     actual = hashlib.sha256(canonical_bytes(manifest)).hexdigest()
     manifest['frozen_sha256'] = expected
     if actual != expected:
         raise ValueError('frozen holdout manifest hash mismatch')
-    for row in manifest['episodes']:
-        if file_sha256(directory / row['file']) != row['sha256']:
+    episodes = manifest.get('episodes')
+    if not isinstance(episodes, list) or not episodes:
+        raise ValueError('invalid frozen holdout episodes')
+    for row in episodes:
+        if not isinstance(row, dict) or not isinstance(row.get('file'), str):
+            raise ValueError('invalid frozen episode entry')
+        episode = (directory / row['file']).resolve()
+        if (directory not in episode.parents or not episode.is_file()
+                or file_sha256(episode) != row.get('sha256')):
             raise ValueError(f"frozen episode hash mismatch: {row['file']}")
     return directory, manifest
 
@@ -189,6 +198,13 @@ def score(args):
     os.environ['JAX_PLATFORMS'] = args.platform
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
     dataset, manifest = verify_dataset(args.dataset)
+    if args.require_independent:
+        from c3_holdout_audit import validate_independence
+        audit = validate_independence(manifest, required_scope=args.independence_scope)
+        if str(dataset) != audit['dataset']:
+            raise ValueError('audit belongs to another holdout dataset')
+        if str(args.run.resolve()) not in audit['source_runs']:
+            raise ValueError('evaluated run is not covered by the independence audit')
     from train_c3_dreamerv3_official import verify_upstream
     upstream = verify_upstream(args.upstream)
     sys.path.insert(0, str(upstream))
@@ -305,6 +321,8 @@ def main():
     score_parser.add_argument('--platform', choices=('cpu', 'cuda'), default='cuda')
     score_parser.add_argument('--audit-full-episode', action='store_true',
                               help='Include later observed states in posterior-only audits')
+    score_parser.add_argument('--independence-scope', choices=('scene_disjoint', 'task_disjoint'),
+                              default='scene_disjoint')
     score_parser.add_argument('--require-independent', action='store_true',
                               help='reject a holdout without the SHA-256 independence audit')
     args = parser.parse_args()

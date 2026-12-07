@@ -1,0 +1,747 @@
+"""Shared primitives for the C3 holdout audit."""
+from __future__ import annotations
+
+import hashlib
+import json
+import zipfile
+import numpy as np
+
+_STORAGE_FIELDS = frozenset(('stepid', 'teacher_mask', 'consec'))
+
+
+def normalized_trajectory_fingerprint(arrays):
+    """Hash logical trajectory arrays independently of NPZ container encoding."""
+    normalized = {}
+    for name, value in arrays.items():
+        name = name.removeprefix('obs__')
+        if name in _STORAGE_FIELDS:
+            continue
+        if name in normalized:
+            raise ValueError(f'duplicate logical field: {name}')
+        value = np.asarray(value)
+        if value.dtype.hasobject or value.ndim == 0:
+            raise ValueError(f'invalid trajectory field: {name}')
+        normalized[name] = value
+    if not {'plan', 'is_first', 'is_last'}.issubset(normalized):
+        raise ValueError('trajectory must contain actions and episode boundaries')
+    if not ({'candidates', 'candidatevalid'} <= normalized.keys()
+            or {'candidate_semantics', 'candidate_valid'} <= normalized.keys()):
+        raise ValueError('physical candidate action identity evidence missing')
+    if len({len(value) for value in normalized.values()}) != 1:
+        raise ValueError('trajectory field lengths differ')
+    first = np.asarray(normalized['is_first'], dtype=bool).reshape(-1)
+    last = np.asarray(normalized['is_last'], dtype=bool).reshape(-1)
+    if (not len(first) or len(first) != len(normalized['plan']) or len(last) != len(first)
+            or not first[0] or first[1:].any() or last[:-1].any()):
+        raise ValueError('trajectory must have one complete episode boundary')
+    digest = hashlib.sha256(b'c3_trajectory_v2\0')
+    for name, value in sorted(normalized.items()):
+        header = json.dumps([name, value.dtype.str, list(value.shape)],
+                            separators=(',', ':'), ensure_ascii=False).encode()
+        digest.update(len(header).to_bytes(8, 'big'))
+        digest.update(header)
+        if name == 'plan':
+            value = value.copy()
+            value[-1] = 0
+        digest.update(np.ascontiguousarray(value).tobytes())
+    return 'c3_trajectory_v2:' + digest.hexdigest()
+
+
+def replay_contains_trajectory(root, arrays):
+    """Find a frozen logical trajectory along Replay successor chains.
+
+    Only one chunk plus the frozen row digests are resident at any time.
+    """
+    from pathlib import Path
+
+    root = Path(root)
+    files = sorted(root.rglob('*.npz')) if root.is_dir() else [root]
+    if not files:
+        raise ValueError('empty replay root')
+    chunks, successors = {}, {}
+    for path in files:
+        try:
+            _, uid, successor, count = path.stem.rsplit('-', 3)
+            count = int(count)
+        except ValueError as exc:
+            raise ValueError(f'invalid replay chunk name: {path}') from exc
+        if uid in chunks or count <= 0:
+            raise ValueError('duplicate or empty replay chunk')
+        chunks[uid] = (path, count)
+        successors[uid] = successor
+
+    expected = {}
+    for name, value in arrays.items():
+        name = name.removeprefix('obs__')
+        if name in _STORAGE_FIELDS:
+            continue
+        if name in expected:
+            raise ValueError('duplicate logical field')
+        expected[name] = np.asarray(value)
+    normalized_trajectory_fingerprint(expected)
+    fields = sorted(expected)
+
+    def row_digest(values, index, *, include_action=True):
+        digest = hashlib.sha256()
+        for name in fields:
+            if name == 'plan' and not include_action:
+                continue
+            row = np.asarray(values[name][index])
+            header = json.dumps([name, row.dtype.str, list(row.shape)],
+                                separators=(',', ':')).encode()
+            digest.update(len(header).to_bytes(8, 'big'))
+            digest.update(header)
+            digest.update(row.tobytes())
+        return digest.digest()
+
+    needle = [row_digest(expected, i) for i in range(len(expected['plan']) - 1)]
+    last_row = row_digest(expected, len(expected['plan']) - 1, include_action=False)
+
+    incoming = set()
+    for successor in successors.values():
+        if successor in chunks:
+            if successor in incoming:
+                raise ValueError('multiple replay chunk predecessors')
+            incoming.add(successor)
+        elif successor.strip('0'):
+            raise ValueError('missing replay successor')
+    visited = set()
+    for first in sorted(set(chunks) - incoming):
+        from collections import deque
+        uid = first
+        window = deque(maxlen=len(needle) + 1)
+        while uid in chunks:
+            if uid in visited:
+                raise ValueError('cyclic replay chunks')
+            visited.add(uid)
+            path, count = chunks[uid]
+            try:
+                with np.load(path, allow_pickle=False) as archive:
+                    all_values = {name: archive[name] for name in archive.files}
+                    if any(value.ndim == 0 or len(value) != count for value in all_values.values()):
+                        raise ValueError('invalid replay array length')
+                    values = {name: all_values[name] for name in fields}
+                    if any(len(value) != count for value in values.values()):
+                        raise ValueError('replay chunk length mismatch')
+                    for i in range(count):
+                        window.append((row_digest(values, i),
+                                       row_digest(values, i, include_action=False)))
+                        if (len(window) == len(needle) + 1
+                                and [row[0] for row in list(window)[:-1]] == needle
+                                and window[-1][1] == last_row):
+                            return True
+            except (OSError, KeyError, TypeError, zipfile.BadZipFile) as exc:
+                raise ValueError(f'invalid replay chunk: {path}') from exc
+            uid = successors[uid]
+    if len(visited) != len(chunks):
+        raise ValueError('cyclic replay chunks')
+    return False
+
+
+def _json(path):
+    from pathlib import Path
+    path = Path(path)
+    try:
+        if path.stat().st_size > 16 * 1024 * 1024:
+            raise ValueError('JSON evidence exceeds size limit')
+        value = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'invalid JSON evidence: {path}') from exc
+    if not isinstance(value, dict):
+        raise ValueError(f'JSON evidence must be an object: {path}')
+    return value
+
+
+def _file_hash(path):
+    from pathlib import Path
+    digest = hashlib.sha256()
+    try:
+        with Path(path).open('rb') as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(block)
+    except OSError as exc:
+        raise ValueError(f'missing evidence file: {path}') from exc
+    return digest.hexdigest()
+
+
+
+def _glb_geometry_hash(path):
+    """Identify mesh geometry independently of GLB materials and textures."""
+    import struct
+    data = path.read_bytes()
+    if len(data) < 20:
+        raise ValueError('invalid GLB scene asset')
+    magic, version, length = struct.unpack_from('<4sII', data)
+    if magic != b'glTF' or version != 2 or length != len(data):
+        raise ValueError('unsupported GLB scene asset')
+    offset, document, binary = 12, None, None
+    while offset < len(data):
+        if offset + 8 > len(data):
+            raise ValueError('truncated GLB chunk')
+        size, kind = struct.unpack_from('<II', data, offset)
+        offset += 8
+        if offset + size > len(data):
+            raise ValueError('truncated GLB chunk')
+        chunk = data[offset:offset + size]
+        offset += size
+        if kind == 0x4E4F534A:
+            if document is not None:
+                raise ValueError('duplicate GLB JSON chunk')
+            document = json.loads(chunk)
+        elif kind == 0x004E4942:
+            if binary is not None:
+                raise ValueError('duplicate GLB binary chunk')
+            binary = chunk
+    if not isinstance(document, dict) or binary is None:
+        raise ValueError('missing GLB geometry data')
+    buffers = document.get('buffers', [])
+    if len(buffers) != 1 or buffers[0].get('uri'):
+        raise ValueError('external GLB buffers are unsupported')
+    accessors = document.get('accessors', [])
+    views = document.get('bufferViews', [])
+    widths = {'SCALAR':1, 'VEC2':2, 'VEC3':3, 'VEC4':4,
+              'MAT2':4, 'MAT3':9, 'MAT4':16}
+    sizes = {5120:1, 5121:1, 5122:2, 5123:2, 5125:4, 5126:4}
+
+    def accessor_hash(index):
+        try:
+            accessor = accessors[index]
+            if 'sparse' in accessor or accessor.get('extensions'):
+                raise ValueError('sparse or extended GLB geometry unsupported')
+            view = views[accessor['bufferView']]
+            if view.get('extensions'):
+                raise ValueError('compressed GLB geometry unsupported')
+            if view.get('buffer', 0) != 0:
+                raise ValueError('external GLB geometry unsupported')
+            width = sizes[accessor['componentType']] * widths[accessor['type']]
+            count = int(accessor['count'])
+            stride = int(view.get('byteStride', width))
+            start = int(view.get('byteOffset', 0)) + int(accessor.get('byteOffset', 0))
+            end = start + (count - 1) * stride + width
+            view_end = int(view.get('byteOffset', 0)) + int(view['byteLength'])
+            if count <= 0 or stride < width or start < 0 or end > min(view_end, len(binary)):
+                raise ValueError('invalid GLB geometry bounds')
+            digest = hashlib.sha256()
+            digest.update(json.dumps([accessor['componentType'], accessor['type'], count],
+                                     separators=(',', ':')).encode())
+            for at in range(start, end, stride):
+                digest.update(binary[at:at + width])
+            return digest.hexdigest()
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError('invalid GLB accessor') from exc
+
+    primitives = []
+    for mesh in document.get('meshes', []):
+        for primitive in mesh.get('primitives', []):
+            if primitive.get('extensions') or 'POSITION' not in primitive.get('attributes', {}):
+                raise ValueError('unsupported GLB mesh geometry')
+            position = accessor_hash(primitive['attributes']['POSITION'])
+            indices = accessor_hash(primitive['indices']) if 'indices' in primitive else None
+            primitives.append((position, indices, primitive.get('mode', 4)))
+    if not primitives:
+        raise ValueError('GLB contains no auditable mesh geometry')
+    return hashlib.sha256(json.dumps(sorted(primitives, key=str),
+                        separators=(',', ':')).encode()).hexdigest()
+
+
+def _geometry_hash(path):
+    if path.suffix.lower() == '.glb':
+        return _glb_geometry_hash(path)
+    if path.suffix.lower() == '.obj':
+        digest = hashlib.sha256(b'c3_obj_geometry_v1\0')
+        vertices = faces = 0
+        try:
+            with path.open() as stream:
+                for line in stream:
+                    fields = line.split()
+                    if not fields or fields[0] not in ('v', 'f'):
+                        continue
+                    if fields[0] == 'v':
+                        if len(fields) < 4:
+                            raise ValueError('invalid OBJ vertex')
+                        values = ['v'] + [float(v).hex() for v in fields[1:4]]
+                        vertices += 1
+                    else:
+                        if len(fields) < 4:
+                            raise ValueError('invalid OBJ face')
+                        values = ['f'] + [str(int(v.split('/')[0])) for v in fields[1:]]
+                        faces += 1
+                    digest.update((' '.join(values) + '\n').encode())
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise ValueError('invalid OBJ geometry') from exc
+        if not vertices or not faces:
+            raise ValueError('OBJ geometry is empty')
+        return digest.hexdigest()
+    raise ValueError(f'unsupported geometry asset: {path}')
+
+
+def _scene_instance_identity(row, scene):
+    import glob
+    import xml.etree.ElementTree as ET
+    from pathlib import Path
+    dataset_value = row.get('scene_dataset_config')
+    if not dataset_value:
+        raise ValueError('scene instance lacks dataset config')
+    dataset_path = Path(dataset_value).resolve()
+    dataset = _json(dataset_path)
+    doc = _json(scene)
+    dependencies = {str(scene): _file_hash(scene),
+                    str(dataset_path): _file_hash(dataset_path)}
+
+    def resolve_template(section, template, suffix, extension):
+        if not isinstance(template, str) or not template:
+            raise ValueError('scene template name missing')
+        name = Path(template).name
+        paths = dataset.get(section, {}).get('paths', {}).get(extension)
+        if not isinstance(paths, list) or not paths:
+            raise ValueError(f'dataset {section} template paths missing')
+        found = set()
+        for pattern in paths:
+            if not isinstance(pattern, str):
+                raise ValueError('invalid dataset template path')
+            for candidate in glob.glob(str(dataset_path.parent / pattern)):
+                path = Path(candidate).resolve()
+                if path.is_dir():
+                    found.update(p.resolve() for p in path.glob(name + suffix) if p.is_file())
+                elif path.is_file() and path.name == name + suffix:
+                    found.add(path)
+        if not found:
+            raise ValueError(f'unresolved {section} template: {template}')
+        hashes = {_file_hash(path) for path in found}
+        if len(hashes) != 1:
+            raise ValueError(f'ambiguous {section} template: {template}')
+        result = sorted(found)[0]
+        dependencies[str(result)] = _file_hash(result)
+        return result
+
+    def config_assets(path):
+        config = _json(path)
+        for key in ('render_asset', 'collision_asset'):
+            value = config.get(key)
+            if value:
+                asset = (path.parent / str(value)).resolve()
+                if not asset.is_file():
+                    raise ValueError(f'missing {key}: {asset}')
+                dependencies[str(asset)] = _file_hash(asset)
+        return config
+
+    stage = doc.get('stage_instance')
+    if not isinstance(stage, dict):
+        raise ValueError('scene stage instance missing')
+    stage_path = resolve_template('stages', stage.get('template_name'), '.stage_config.json', '.json')
+    stage_config = config_assets(stage_path)
+    render = stage_config.get('render_asset')
+    if not render:
+        raise ValueError('stage render geometry missing')
+    stage_asset = (stage_path.parent / str(render)).resolve()
+    geometry = _geometry_hash(stage_asset)
+    for item in doc.get('object_instances', []):
+        if not isinstance(item, dict):
+            raise ValueError('invalid scene object')
+        path = resolve_template('objects', item.get('template_name'), '.object_config.json', '.json')
+        config_assets(path)
+    for item in doc.get('articulated_object_instances', []):
+        if not isinstance(item, dict):
+            raise ValueError('invalid articulated scene object')
+        path = resolve_template('articulated_objects', item.get('template_name'), '.urdf', '.urdf')
+        try:
+            xml = ET.parse(path)
+        except (ET.ParseError, OSError) as exc:
+            raise ValueError('invalid articulated object URDF') from exc
+        for mesh in xml.findall('.//mesh'):
+            name = mesh.get('filename')
+            if not name or '://' in name:
+                raise ValueError('unsupported articulated mesh reference')
+            asset = (path.parent / name).resolve()
+            dependencies[str(asset)] = _file_hash(asset)
+    return geometry, dependencies
+
+
+def _scene_identity(row):
+    from pathlib import Path
+    if not isinstance(row, dict) or not row.get('scene_id') or not row.get('scene'):
+        raise ValueError('scene evidence requires scene_id and scene asset')
+    scene = Path(row['scene']).resolve()
+    name = str(row['scene_id'])
+    if name.endswith('.habitat_geometry_only'):
+        name = name[:-len('.habitat_geometry_only')]
+    if scene.name.endswith('.scene_instance.json'):
+        geometry, dependencies = _scene_instance_identity(row, scene)
+    else:
+        geometry = _geometry_hash(scene)
+        dependencies = {str(scene): _file_hash(scene)}
+    return name, str(scene), geometry, dependencies
+
+def _effective_pool(spec):
+    from train_c3_dreamerv3_official import _scene_pool
+    pool = _scene_pool(spec)
+    if not pool:
+        raise ValueError('effective scene pool is missing')
+    return pool
+
+
+
+def _task_identity(row):
+    task = row.get('taskir')
+    if not isinstance(task, dict) or not isinstance(task.get('subtasks'), list):
+        raise ValueError('structural TaskIR evidence required')
+    subtasks = task['subtasks']
+    names = [item.get('id') for item in subtasks if isinstance(item, dict)]
+    if not names or len(names) != len(subtasks) or None in names or len(set(names)) != len(names):
+        raise ValueError('invalid TaskIR subtask identities')
+    edges = task.get('precedence', [])
+    if not isinstance(edges, list):
+        raise ValueError('invalid TaskIR precedence')
+    parents, children = {name: [] for name in names}, {name: [] for name in names}
+    for edge in edges:
+        if not isinstance(edge, (list, tuple)) or len(edge) != 2 or any(x not in parents for x in edge):
+            raise ValueError('invalid TaskIR dependency')
+        children[edge[0]].append(edge[1])
+        parents[edge[1]].append(edge[0])
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                         ensure_ascii=False).encode()).hexdigest()
+    labels = {item['id']: digest({k:v for k,v in item.items() if k != 'id'})
+              for item in subtasks}
+    for _ in names:
+        labels = {name: digest([labels[name], sorted(labels[x] for x in parents[name]),
+                                sorted(labels[x] for x in children[name])]) for name in names}
+    common = {k:v for k,v in task.items() if k not in ('subtasks', 'precedence')}
+    return digest([common, sorted(labels.values())])
+
+
+def _task_variants(row):
+    variants = row.get('task_variants')
+    if variants:
+        return [_task_identity({**row, **variant}) for variant in variants]
+    return [_task_identity(row)]
+
+def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
+                  training_seed, training_replay, source_runs,
+                  teacher_datasets, teacher_specs=None, scope='scene_disjoint'):
+    """Audit explicitly named, complete provenance; unknown lineage is rejected."""
+    from pathlib import Path
+    from prepare_c3_independent_holdout import _episode_rows
+    if scope not in ('scene_disjoint', 'task_disjoint'):
+        raise ValueError('unknown independence scope')
+    dataset = Path(dataset).resolve()
+    teacher_specs = {str(Path(k).resolve()): str(Path(v).resolve())
+                     for k, v in (teacher_specs or {}).items()}
+    training_spec, holdout_spec = Path(training_spec).resolve(), Path(holdout_spec).resolve()
+    train = _json(training_spec)
+    held = _json(holdout_spec)
+    if _file_hash(holdout_spec) != manifest.get('worker_spec_sha256'):
+        raise ValueError('holdout worker spec hash mismatch')
+    rows, hashes = _episode_rows(dataset, manifest)
+    if int(manifest.get('seed', -1)) == int(training_seed):
+        raise ValueError('training and holdout seeds must differ')
+    held_pool = _effective_pool(held)
+    train_pool = _effective_pool(train)
+    held_by_id = {str(row['scene_id']): _scene_identity(row) for row in held_pool}
+    if len(held_by_id) != len(held_pool):
+        raise ValueError('duplicate holdout scene ID')
+    try:
+        for row in rows:
+            held_by_id[str(row['scene_id'])]
+    except KeyError as exc:
+        raise ValueError('holdout scene not present in worker spec') from exc
+    hold_ids = list(held_by_id.values())
+    assignments = {str(row['scene_id']): row for row in held_pool}
+    for row in rows:
+        assignment = assignments[str(row['scene_id'])]
+        if row.get('worker_seed') is None or row.get('episode_seed') is None:
+            raise ValueError('holdout reset seed evidence missing')
+        if not isinstance(assignment.get('spawn_center_xyz'), (list, tuple)):
+            raise ValueError('holdout reset spawn evidence missing')
+    held_resets = {(held_by_id[str(row['scene_id'])][2], int(row['episode_seed']),
+                    tuple(assignments[str(row['scene_id'])]['spawn_center_xyz']))
+                   for row in rows}
+    evidence = {str(training_spec): _file_hash(training_spec),
+                str(holdout_spec): _file_hash(holdout_spec)}
+
+    def record_pool_manifest(spec):
+        if spec.get('scene_manifest'):
+            path = Path(spec['scene_manifest']).resolve()
+            _json(path)
+            evidence[str(path)] = _file_hash(path)
+    record_pool_manifest(train)
+    record_pool_manifest(held)
+    for row in rows:
+        episode = (dataset / row['file']).resolve()
+        evidence[str(episode)] = _file_hash(episode)
+    seen_runs, seen_datasets = set(), set()
+    ancestor_replays = set()
+    all_train_rows = list(train_pool)
+
+    def add_dataset(raw):
+        path = Path(raw).resolve()
+        if path in seen_datasets:
+            return
+        seen_datasets.add(path)
+        meta_path = path / 'manifest.json'
+        metadata = _json(meta_path)
+        evidence[str(meta_path)] = _file_hash(meta_path)
+        spec_path = teacher_specs.get(str(path)) or metadata.get('worker_spec_path')
+        if not spec_path:
+            raise ValueError('teacher dataset worker spec evidence missing')
+        spec_path = Path(spec_path).resolve()
+        if _file_hash(spec_path) != metadata.get('worker_spec_sha256'):
+            raise ValueError('teacher dataset worker spec mismatch')
+        evidence[str(spec_path)] = _file_hash(spec_path)
+        teacher_spec = _json(spec_path)
+        record_pool_manifest(teacher_spec)
+        teacher_pool = _effective_pool(teacher_spec)
+        all_train_rows.extend(teacher_pool)
+        teacher_assignments = {str(row['scene_id']): row for row in teacher_pool}
+        episodes = metadata.get('episodes')
+        if not isinstance(episodes, list) or not episodes:
+            raise ValueError('teacher dataset has no episodes')
+        for episode in episodes:
+            if scope == 'task_disjoint':
+                try:
+                    scene = str(episode['scene_id'])
+                    reset = (_scene_identity(teacher_assignments[scene])[2],
+                             int(episode['episode_seed']),
+                             tuple(teacher_assignments[scene]['spawn_center_xyz']))
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError('teacher reset identity missing') from exc
+                if reset in held_resets:
+                    raise ValueError('holdout reset identity overlaps teacher data')
+            name = episode.get('file')
+            if not isinstance(name, str):
+                raise ValueError('teacher dataset episode path missing')
+            file = (path / name).resolve()
+            if path not in file.parents or _file_hash(file) != episode.get('sha256'):
+                raise ValueError('teacher episode path or hash invalid')
+            evidence[str(file)] = _file_hash(file)
+            with np.load(file, allow_pickle=False) as source:
+                source_arrays = {key.removeprefix('obs__'): source[key]
+                                 for key in source.files}
+                for row in rows:
+                    with np.load(dataset / row['file'], allow_pickle=False) as frozen:
+                        frozen_arrays = {key.removeprefix('obs__'): frozen[key]
+                                         for key in frozen.files
+                                         if key.removeprefix('obs__') not in _STORAGE_FIELDS}
+                        if not frozen_arrays.keys() <= source_arrays.keys():
+                            raise ValueError('teacher data lacks comparable observation fields')
+                        normalized_trajectory_fingerprint(frozen_arrays)
+                        length = len(frozen_arrays['plan'])
+                        if any(value.ndim == 0 for value in source_arrays.values()):
+                            raise ValueError('invalid teacher array')
+                        source_length = len(source_arrays['plan'])
+                        if any(len(source_arrays[key]) != source_length for key in frozen_arrays):
+                            raise ValueError('teacher field lengths differ')
+                        for offset in range(source_length - length + 1):
+                            matches = True
+                            for key, value in frozen_arrays.items():
+                                compared = length - 1 if key == 'plan' else length
+                                left = np.asarray(source_arrays[key][offset:offset + compared])
+                                right = np.asarray(value[:compared])
+                                if (left.dtype != right.dtype or left.shape != right.shape
+                                        or not np.array_equal(left, right, equal_nan=True)):
+                                    matches = False
+                                    break
+                            if matches:
+                                raise ValueError('holdout episode occurs in teacher dataset')
+
+    def add_run(raw):
+        run = Path(raw).resolve()
+        if run in seen_runs:
+            raise ValueError('duplicate or cyclic source run')
+        seen_runs.add(run)
+        if (run / 'resume_origin.json').exists():
+            raise ValueError('resume checkpoint ancestry is not fully resolved')
+        latest = run / 'ckpt' / 'latest'
+        try:
+            checkpoint = latest.read_text().strip()
+        except OSError as exc:
+            raise ValueError('source run checkpoint pointer missing') from exc
+        if not checkpoint or Path(checkpoint).name != checkpoint:
+            raise ValueError('source run checkpoint identity unsafe')
+        agent = run / 'ckpt' / checkpoint / 'agent.pkl'
+        evidence[str(latest)] = _file_hash(latest)
+        evidence[str(agent)] = _file_hash(agent)
+        replay = run / 'replay'
+        if not replay.is_dir():
+            raise ValueError('source run replay evidence missing')
+        ancestor_replays.add(replay.resolve())
+        integration = run / 'integration.json'
+        info = _json(integration)
+        evidence[str(integration)] = _file_hash(integration)
+        if not isinstance(info.get('worker_spec'), dict):
+            raise ValueError('source run worker spec missing')
+        if info.get('seed') is None:
+            raise ValueError('source run seed evidence missing')
+        if int(info['seed']) == int(manifest.get('seed', -1)):
+            raise ValueError('source run and holdout seeds overlap')
+        record_pool_manifest(info['worker_spec'])
+        all_train_rows.extend(_effective_pool(info['worker_spec']))
+        fork = run / 'fork_origin.json'
+        lineage = fork if fork.is_file() else run / 'lineage.json'
+        origin = _json(lineage)
+        evidence[str(lineage)] = _file_hash(lineage)
+        if lineage == fork:
+            source = origin.get('source_run')
+            sources = origin.get('source_datasets')
+            if not source or not isinstance(sources, list):
+                raise ValueError('fork source lineage is incomplete')
+            checkpoint = origin.get('source_checkpoint')
+            if not isinstance(checkpoint, str) or not checkpoint or Path(checkpoint).name != checkpoint:
+                raise ValueError('fork checkpoint identity missing or unsafe')
+            source_path = Path(source).resolve()
+            latest = source_path / 'ckpt' / 'latest'
+            try:
+                if latest.read_text().strip() != checkpoint:
+                    raise ValueError('fork source checkpoint changed')
+            except OSError as exc:
+                raise ValueError('fork checkpoint pointer missing') from exc
+            agent = source_path / 'ckpt' / checkpoint / 'agent.pkl'
+            evidence[str(latest)] = _file_hash(latest)
+            evidence[str(agent)] = _file_hash(agent)
+            add_run(source)
+            for item in sources:
+                if not isinstance(item, dict) or not item.get('path'):
+                    raise ValueError('fork dataset source missing')
+                source_manifest = Path(item['path']).resolve() / 'manifest.json'
+                if _file_hash(source_manifest) != item.get('manifest_sha256'):
+                    raise ValueError('fork teacher manifest hash mismatch')
+                add_dataset(item['path'])
+        else:
+            if (origin.get('schema') != 'c3_training_lineage_v1'
+                    or origin.get('initialization') != 'scratch'
+                    or origin.get('source_run', 'missing') is not None
+                    or origin.get('source_datasets') != []):
+                raise ValueError('source run lineage is unknown')
+    if not source_runs:
+        raise ValueError('explicit source run lineage required')
+    for source in source_runs:
+        add_run(source)
+    for source in teacher_datasets:
+        add_dataset(source)
+    train_ids = [_scene_identity(row) for row in all_train_rows]
+    scene_layouts = {}
+    for _, path, _, dependencies in train_ids + hold_ids:
+        evidence.update(dependencies)
+        if path.endswith('.scene_instance.json'):
+            scene_layouts[path] = hashlib.sha256(json.dumps(
+                _json(path), sort_keys=True, separators=(',', ':'),
+                ensure_ascii=False).encode()).hexdigest()
+    if scope == 'scene_disjoint':
+        for a in hold_ids:
+            for b in train_ids:
+                if a[0] == b[0] or a[1] == b[1] or a[2] == b[2]:
+                    raise ValueError('holdout scene overlaps training or ancestor')
+    else:
+        for run in seen_runs:
+            reset_file = run / 'reset_identities.json'
+            reset_doc = _json(reset_file)
+            evidence[str(reset_file)] = _file_hash(reset_file)
+            resets = reset_doc.get('resets')
+            if (reset_doc.get('schema') != 'c3_reset_identities_v1'
+                    or not isinstance(resets, list) or not resets):
+                raise ValueError('training reset identity coverage missing')
+            observed_resets = 0
+            replay_chunks = sorted((run / 'replay').rglob('*.npz'))
+            if not replay_chunks:
+                raise ValueError('training reset replay missing')
+            for chunk in replay_chunks:
+                try:
+                    with np.load(chunk, allow_pickle=False) as archive:
+                        first = np.asarray(archive['is_first'])
+                        if first.ndim != 1:
+                            raise ValueError('invalid replay reset flags')
+                        observed_resets += int(first.astype(bool).sum())
+                except (OSError, KeyError, zipfile.BadZipFile) as exc:
+                    raise ValueError('invalid replay reset evidence') from exc
+            if observed_resets != len(resets):
+                raise ValueError('training reset identity coverage incomplete')
+            run_spec = _json(run / 'integration.json')['worker_spec']
+            run_scenes = {str(row['scene_id']): _scene_identity(row)[2]
+                          for row in _effective_pool(run_spec)}
+            try:
+                train_resets = {(run_scenes[str(item['scene_id'])], int(item['episode_seed']),
+                                 tuple(item['spawn_center_xyz'])) for item in resets}
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError('invalid training reset identity') from exc
+            if len(train_resets) != len(resets):
+                raise ValueError('duplicate training reset identities')
+            if held_resets & train_resets:
+                raise ValueError('holdout reset identity overlaps training')
+        hold_tasks = {task for row in held_pool for task in _task_variants(row)}
+        train_tasks = {task for row in all_train_rows for task in _task_variants(row)}
+        if hold_tasks & train_tasks:
+            raise ValueError('holdout task structure overlaps training or ancestor')
+    if not training_replay:
+        raise ValueError('training replay evidence required')
+    replay_files_checked = 0
+    checked_replay_roots = {Path(path).resolve() for path in training_replay} | ancestor_replays
+    for raw in sorted(checked_replay_roots):
+        replay = Path(raw).resolve()
+        if replay == dataset or replay in dataset.parents or dataset in replay.parents:
+            raise ValueError('holdout and replay must be separate')
+        files = sorted(p for p in replay.rglob('*') if p.is_file()) if replay.is_dir() else [replay]
+        if not files or not any(file.suffix.lower() == '.npz' for file in files):
+            raise ValueError('empty replay evidence')
+        for file in files:
+            if file.suffix.lower() == '.json':
+                _json(file)
+            elif file.suffix.lower() == '.npz':
+                try:
+                    with np.load(file, allow_pickle=False) as archive:
+                        if ('teacher_mask' in archive.files
+                                and np.asarray(archive['teacher_mask']).astype(bool).any()
+                                and not seen_datasets):
+                            raise ValueError('teacher replay rows lack dataset provenance')
+                except (OSError, zipfile.BadZipFile) as exc:
+                    raise ValueError('invalid replay file') from exc
+            evidence[str(file)] = _file_hash(file)
+            replay_files_checked += 1
+        for row in rows:
+            with np.load(dataset / row['file'], allow_pickle=False) as frozen:
+                if replay_contains_trajectory(replay, frozen):
+                    raise ValueError('holdout trajectory occurs in training replay')
+    return dict(schema='c3_independence_audit_v2', status='verified', scope=scope,
+                dataset=str(dataset), training_spec=str(training_spec),
+                holdout_spec=str(holdout_spec), training_seed=int(training_seed),
+                training_replay=[str(Path(p).resolve()) for p in training_replay],
+                source_runs=[str(Path(p).resolve()) for p in source_runs],
+                teacher_datasets=[str(Path(p).resolve()) for p in teacher_datasets],
+                teacher_specs=teacher_specs,
+                evidence=evidence, scene_layouts=scene_layouts,
+                episodes_checked=len(rows),
+                coverage=dict(source_runs=len(seen_runs), teacher_datasets=len(seen_datasets),
+                              replay_roots=len(checked_replay_roots),
+                              replay_files=replay_files_checked,
+                              training_scene_entries=len(train_ids),
+                              holdout_scene_entries=len(hold_ids)))
+
+
+def validate_independence(manifest, *, required_scope='scene_disjoint'):
+    if not isinstance(manifest, dict):
+        raise ValueError('invalid frozen manifest')
+    expected = manifest.get('frozen_sha256')
+    if expected:
+        payload = dict(manifest)
+        payload.pop('frozen_sha256')
+        actual = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
+                                            ensure_ascii=False).encode()).hexdigest()
+        if expected != actual:
+            raise ValueError('frozen holdout manifest hash mismatch')
+    record = manifest.get('independence')
+    if not isinstance(record, dict) or record.get('schema') != 'c3_independence_audit_v2':
+        raise ValueError('v2 independence audit required')
+    if not expected:
+        raise ValueError('frozen holdout manifest hash missing')
+    if record.get('scope') != required_scope:
+        raise ValueError('independence scope mismatch')
+    try:
+        audited = audit_sources(manifest, dataset=record['dataset'],
+            training_spec=record['training_spec'], holdout_spec=record['holdout_spec'],
+            training_seed=record['training_seed'], training_replay=record['training_replay'],
+            source_runs=record['source_runs'], teacher_datasets=record['teacher_datasets'],
+            teacher_specs=record['teacher_specs'], scope=required_scope)
+    except (KeyError, TypeError) as exc:
+        raise ValueError('incomplete independence evidence') from exc
+    if audited != record:
+        raise ValueError('independence evidence changed')
+    return audited
