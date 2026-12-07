@@ -30,3 +30,7 @@
 - C5修复d574c12：教师生成器递归、scratch教师来源绑定、TaskIR support/默认值规范化；36个聚焦测试及3个Habitat审计测试通过。独立复审确认3项均已解决，无新增Critical/Important；重复扫描性能Minor保留。
 
 - 用户确认semantic_set未来1/5/10/20预测接口交瑞鸿；本轮完成benchmark契约与缺失标记，数据可用窗口与已评估窗口分开，不新增模型预测能力或报假0成绩。
+
+- 只读训练TaskIR预检40/49合法，9个priority4变体待Task3修合法生成器；results/new_training_taskir_preflight.json。候选路径预筛最终15/22有净空配对，1103.95s，仍非完整技能QA；JAX TITAN RTX同步预检成功但不是policy延迟。
+- 用户要求18:00前保存暂停，2026-12-07T17:47:27+08:00收尾；C1提交7aa860c，146learner（最后元字段前）/66最终聚焦通过，Habitat77+6原失败。独立审查1项Important待恢复后修：summary顶层/嵌套checkpoint及episode config/code一致性。Task2未验收，Task3–5未启动；无本轮后台实验残留。
+- 续跑入口docs/yingqi/RESUME_20261207.md；全部reports/diffs/ledger在本计划.superpowers/sdd。后续须用户说继续才恢复，保留分支不推送。
