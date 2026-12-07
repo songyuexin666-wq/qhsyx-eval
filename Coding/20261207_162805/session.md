@@ -22,3 +22,5 @@
 
 - 22候选MP3D的只读NavMesh端点预筛：21存在同层、主体半径0.36m且位于最大连通岛的杯子/容器候选对，D7G3Y4RVNrH未找到。结果results/mp3d_pair_precheck.json；不替代GLB/实际技能/整路径QA。
 - 实测短成功回合没有h20窗口，Task2加入有效窗口计数及无样本null；openloop须与闭环使用一致actor类型。最终测试沿用能力拆分pytest，避免unittest漏收集。
+
+- Task1独立审查未通过，3项Important均有文件反例：教师生成模型漏审、scratch教师输入遗漏、TaskIR support/默认值改名绕过B。原实现者进行修复round1，复审通过前不进入Task2。Task3生产谱系/实际reset/teacher导入记录纳入明确交付。
