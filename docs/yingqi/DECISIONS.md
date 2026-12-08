@@ -94,3 +94,9 @@
 23. Ruling (explicit user choice): v2 QA reference prioritizes ready interaction/task-specific goals before coverage, under a fixed declared rule for all90. Preserve v1 attempts and actual TaskIR/defaultskills/reward/64/95, freshsource/batch.
 
    若判断不适用或有误：新优先级仍可能无法找到可解见证；失败仍待解决，不挑最好样本，不据此宣称不可解。
+
+## 24. 通用QA搜索v3（用户明确选择）
+用户批准由benchmark补通用搜索，仅利用已交付观测和历史动作减少重复失败。Ruling: v2全90固定运行到底，v3独立源码/身份/批次统一验证，不按episode挑优 — 原因：保留失败与信息预算，避免将参考局限误当物理不可解 — 若判断错误的代价：新参考仍可能无法证明任务可解，需额外计算与后续明确方法决策；不得改64/95、默认技能或原封套掩盖失败。
+
+## 25. v3仅改变同基础效用的探索平局（执行裁定）
+Ruling: 先保留v2任务优先级、ready/completed、合法菜单和基础效用，再以同robot/task/floor空间桶的已证历史失败数、选择次数破平局；未知不当失败 — 原因：最小通用QA改动，保留交互链及信息边界 — 若判断错误的代价：该贪心参考仍可能不能完成90条，额外统一批次计算不产生完整性保证；须保留unresolved并再明确方法，不能放宽验收。

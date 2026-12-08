@@ -19,3 +19,5 @@ Task6复审spec/quality通过，N1闭合，Minor中断目录软链接待办记le
 Task7独立复审spec/quality均通过，无未决发现。v2 A+B真实预检已启动，状态logs/solvability_preflight_v2/state.json；旧v1完整保留，未启动其余88条。
 
 v2预检实际A6段/B7段均成功，独立54文件11MB核验通过，B铰接门OPEN→inspect→CLOSE有效，最低层95.2895%。16:21剩余88条同固定batch启动，logs/solvability_full_v2/state.json；无旧结果混用。HANDOFF/RESUME更新，formal_ready仍false。
+
+进度监控曾错误由selection顺序推目录，将r1误视为001；已改为batch expected完整episode ID映射（实际010），不影响真实运行或原生账本。首个新增r1在64段horizon未找到杯子，覆盖99.55%，诊断review/task7/A_8194_t0_r1_diagnosis.md。用户已批准通用公开观测/动作历史QA搜索v3，v2全90照常继续。Task8公开字段事实调查中。
