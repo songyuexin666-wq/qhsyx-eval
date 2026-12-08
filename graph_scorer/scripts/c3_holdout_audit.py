@@ -991,6 +991,9 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
         if remaining:
             raise ValueError('unexplained teacher replay rows')
 
+    # Resolve owner roots once, just like scanned Replay roots. A replay
+    # symlink must retain inventory, teacher ancestry and reset coverage.
+    owner_roots = {run: (run / 'replay').resolve() for run in seen_runs}
     replay_files_checked = 0
     checked_replay_roots = {Path(path).resolve() for path in training_replay} | ancestor_replays
     for raw in sorted(checked_replay_roots):
@@ -998,7 +1001,7 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
         allowed_tails = set()
         for owner in seen_runs:
             inventory = owner / 'replay_inventory.json'
-            if replay == owner / 'replay' and inventory.exists():
+            if replay == owner_roots[owner] and inventory.exists():
                 from c3_training_provenance import verify_replay_inventory
                 allowed_tails.update(verify_replay_inventory(owner))
                 evidence[str(inventory)] = _file_hash(inventory)
@@ -1013,14 +1016,14 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             evidence[str(file)] = _file_hash(file)
             replay_files_checked += 1
         owners = [run for run in seen_runs
-                  if replay == run / 'replay' or run / 'replay' in replay.parents]
+                  if replay == owner_roots[run] or owner_roots[run] in replay.parents]
         observed_resets = set()
         def inspect_chunk(path, arrays):
             if 'teacher_mask' in arrays and np.asarray(arrays['teacher_mask']).astype(bool).any():
                 if not owners or any(not run_datasets[run] for run in owners):
                     raise ValueError('teacher replay rows lack dataset provenance')
                 validate_teacher_rows(arrays, owners)
-            if scope == 'task_disjoint' and any(replay == run / 'replay' for run in owners):
+            if scope == 'task_disjoint' and any(replay == owner_roots[run] for run in owners):
                 first, ids = arrays['is_first'], arrays['stepid']
                 if first.ndim != 1 or ids.shape != (len(first), 20) or ids.dtype != np.uint8:
                     raise ValueError('invalid replay reset flags/stepid')
@@ -1036,7 +1039,7 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
         matches = replay_contains_trajectories(replay, frozen_episodes(),
             terminal_successors=allowed_tails, inspect_chunk=inspect_chunk)
         for run in owners:
-            if run in reset_views and replay == run / 'replay':
+            if run in reset_views and replay == owner_roots[run]:
                 if observed_resets != reset_views[run]:
                     raise ValueError('training reset identity coverage incomplete')
         if any(matches):
