@@ -17,6 +17,7 @@ from pathlib import Path
 from multiprocessing import Pipe
 import subprocess
 import sys
+import threading
 import time
 
 UPSTREAM_COMMIT = 'e3f02248693a79dc8b0ebd62c93683888ddaccfe'
@@ -238,18 +239,51 @@ class WorkerEnv:
                    OPENBLAS_NUM_THREADS=str(self.threads), MKL_NUM_THREADS=str(self.threads),
                    PYTHONPATH=os.pathsep.join(map(str, [
                        root / 'graph_scorer', root / 'graph_scorer/scripts'])))
+        sender = None
         try:
             self.process = subprocess.Popen([self.python, str(Path(__file__).with_name('c3_dreamerv3_worker.py')),
                 '--fd', str(child.fileno()), '--spec-from-pipe'],
                 pass_fds=(child.fileno(),), env=env)
-            # Full benchmark schedules exceed Linux's per-argument byte limit.
-            # Use the same inherited private pipe; response protocol is unchanged.
-            self.conn.send(spec)
+            # Release the parent's extra reader before writing: an early child
+            # exit must break the pipe even when a large spec fills its buffer.
+            child.close()
+            errors = []
+            def transmit():
+                try:
+                    self.conn.send(spec)
+                except BaseException as error:
+                    errors.append(error)
+            sender = threading.Thread(target=transmit)
+            sender.start()
+            sender.join(self.timeout)
+            if sender.is_alive():
+                raise TimeoutError(
+                    f'Habitat/GNN worker {self.worker_index} spec transfer timed out after {self.timeout}s')
+            if errors:
+                raise errors[0]
         except BaseException:
-            self.conn.close()
+            # The reader may never have received the spec. Sending the normal
+            # close command would itself block behind the unfinished transfer.
+            self._abort_startup()
+            if sender is not None:
+                sender.join()
             raise
         finally:
             child.close()
+
+    def _abort_startup(self):
+        try:
+            if self.process is not None and self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=min(1., self.timeout))
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+        finally:
+            if self.conn is not None:
+                self.conn.close()
+            self.process = self.conn = None
 
     def _accept_description(self, description, *, initial):
         observations = {k:self.elements.Space(self.np.dtype(dtype),shape)

@@ -421,13 +421,117 @@ def test_recycled_worker_preserves_benchmark_provider_schedule(tmp_path):
     with pytest.raises(ValueError,match='exhausted'):
         HabitatObservedProvider(**episode_worker_spec(spec,60)['kwargs'])
 
-def test_worker_large_spec_reaches_real_child_factory(tmp_path):
+@pytest.mark.parametrize('payload_size', [0, 256*1024])
+def test_worker_large_spec_reaches_real_child_factory(tmp_path, payload_size):
     pytest.importorskip('elements')
     import sys
     from train_c3_dreamerv3_official import WorkerEnv
     spec=dict(factory='missing_large_spec_factory:x',
-              kwargs=dict(output=str(tmp_path),payload='x'*(256*1024)))
+              kwargs=dict(output=str(tmp_path),payload='x'*payload_size))
     # A real subprocess must receive the complete spec, then report its real
     # import failure over the existing error channel instead of OS E2BIG.
     with pytest.raises(RuntimeError,match='ModuleNotFoundError'):
         WorkerEnv(sys.executable,spec,timeout=30)
+
+@pytest.mark.parametrize('launcher', ['early_exit', 'never_reads'])
+def test_large_worker_startup_failure_is_bounded_and_cleaned(tmp_path, launcher):
+    pytest.importorskip('elements')
+    import os
+    import signal
+    import subprocess
+    import sys
+    import textwrap
+    executable = '/bin/false'
+    if launcher == 'never_reads':
+        script = tmp_path/'unread_worker'
+        script.write_text('#!'+sys.executable+'\nimport time\ntime.sleep(60)\n')
+        script.chmod(0o700)
+        executable = str(script)
+    # Isolate each genuinely blocking counterexample so a regression cannot hang
+    # pytest. Cleanup is restricted to the new probe's own process group.
+    code = textwrap.dedent("""
+        import json,sys,threading,time
+        from train_c3_dreamerv3_official import WorkerEnv
+        worker = WorkerEnv.__new__(WorkerEnv)
+        before = set(threading.enumerate())
+        start = time.monotonic()
+        try:
+            worker.__init__(sys.argv[1], dict(factory='unused:x',
+                kwargs=dict(output=sys.argv[2],payload='x'*(256*1024))), timeout=.2)
+        except (OSError, TimeoutError, RuntimeError) as error:
+            assert time.monotonic()-start < 1.5
+            assert worker.process is None and worker.conn is None
+            assert set(threading.enumerate()) == before
+            print(json.dumps(dict(error=type(error).__name__,
+                                  elapsed=time.monotonic()-start,cleaned=True)))
+        else:
+            raise AssertionError('failed launcher unexpectedly started')
+    """)
+    probe = subprocess.Popen([sys.executable,'-c',code,executable,str(tmp_path)],
+                             stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                             text=True,start_new_session=True)
+    try:
+        stdout,stderr = probe.communicate(timeout=4)
+    except subprocess.TimeoutExpired:
+        os.killpg(probe.pid,signal.SIGKILL)
+        stdout,stderr = probe.communicate(timeout=2)
+        pytest.fail('worker startup exceeded outer deadline: '+stdout+stderr)
+    finally:
+        # Includes any launcher orphan if cleanup assertions failed.
+        try:
+            os.killpg(probe.pid,signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    assert probe.returncode == 0, stdout+stderr
+    result=json.loads(stdout)
+    assert result['cleaned']
+    if launcher == 'never_reads':
+        assert result['error']=='TimeoutError'
+
+@pytest.mark.parametrize('payload_size', [0, 256*1024])
+def test_worker_pipe_success_and_recycle_on_cpu(tmp_path, payload_size):
+    pytest.importorskip('elements')
+    import sys
+    from train_c3_dreamerv3_official import WorkerEnv
+    # The supported factory interface supplies a tiny CPU environment; the
+    # real production worker still handles transport, description and steps.
+    (tmp_path/'cpu_worker_fixture.py').write_text("""
+import numpy as np
+from types import SimpleNamespace
+class Environment:
+    encoder = SimpleNamespace(max_plans=1)
+    def reset(self):
+        return dict(reward=np.asarray(0., np.float32),
+                    is_first=np.asarray(True),is_last=np.asarray(False),
+                    is_terminal=np.asarray(False))
+    def step(self, action):
+        return dict(self.reset(),reward=np.asarray(1.,np.float32),
+                    is_first=np.asarray(False))
+    def close(self):
+        pass
+def make_env(output, payload):
+    return Environment()
+""")
+    launcher=tmp_path/'cpu_worker_launcher'
+    launcher.write_text('#!'+sys.executable+'\nimport runpy,sys\n'
+        +'sys.path.insert(0,'+repr(str(tmp_path))+')\n'
+        +"worker=sys.argv.pop(1)\nrunpy.run_path(worker,run_name='__main__')\n")
+    launcher.chmod(0o700)
+    worker=WorkerEnv(str(launcher),dict(factory='cpu_worker_fixture:make_env',
+        kwargs=dict(output=str(tmp_path),payload='x'*payload_size)),timeout=2)
+    processes=[]
+    try:
+        processes.append(worker.process)
+        first=worker.step(dict(reset=np.asarray(True),plan=np.asarray(0,np.int32)))
+        assert bool(first['is_first'])
+        step=worker.step(dict(reset=np.asarray(False),plan=np.asarray(0,np.int32)))
+        assert float(step['reward'])==1.
+        reset=worker.step(dict(reset=np.asarray(True),plan=np.asarray(0,np.int32)))
+        processes.append(worker.process)
+        assert bool(reset['is_first'])
+        assert processes[0].pid!=processes[1].pid
+        assert processes[0].poll() is not None
+    finally:
+        worker.close()
+    assert all(p.poll() is not None for p in processes)
+    assert worker.process is None and worker.conn is None
