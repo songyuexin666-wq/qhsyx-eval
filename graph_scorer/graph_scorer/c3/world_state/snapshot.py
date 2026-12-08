@@ -383,6 +383,7 @@ class WorldStateAssembler:
         )
 
         return {
+            "mission": mission,
             "decision_snapshot": snapshot,
             "map_evidence": map_evidence,
             "robot_snapshot": robot_snapshot,
