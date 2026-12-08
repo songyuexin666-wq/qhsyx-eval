@@ -13,6 +13,8 @@ import hashlib
 import json
 import math
 import os
+import signal
+import socket
 from pathlib import Path
 from multiprocessing import Pipe
 import subprocess
@@ -243,7 +245,7 @@ class WorkerEnv:
         try:
             self.process = subprocess.Popen([self.python, str(Path(__file__).with_name('c3_dreamerv3_worker.py')),
                 '--fd', str(child.fileno()), '--spec-from-pipe'],
-                pass_fds=(child.fileno(),), env=env)
+                pass_fds=(child.fileno(),), env=env, start_new_session=True)
             # Release the parent's extra reader before writing: an early child
             # exit must break the pipe even when a large spec fills its buffer.
             child.close()
@@ -273,17 +275,34 @@ class WorkerEnv:
 
     def _abort_startup(self):
         try:
-            if self.process is not None and self.process.poll() is None:
-                self.process.terminate()
-                try:
-                    self.process.wait(timeout=min(1., self.timeout))
-                except subprocess.TimeoutExpired:
-                    self.process.kill()
-                    self.process.wait()
-        finally:
             if self.conn is not None:
-                self.conn.close()
-            self.process = self.conn = None
+                # Closing a descriptor cannot cancel another thread's blocked
+                # write. Shutdown the duplex Pipe socket through an owned dup.
+                with socket.socket(fileno=os.dup(self.conn.fileno())) as endpoint:
+                    endpoint.shutdown(socket.SHUT_RDWR)
+        finally:
+            try:
+                if self.process is not None:
+                    # Popen starts a private session. Its forked readers may
+                    # survive the launcher, including readers ignoring TERM.
+                    try:
+                        os.killpg(self.process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        self.process.wait(timeout=min(1., self.timeout))
+                    except subprocess.TimeoutExpired:
+                        pass
+                    finally:
+                        try:
+                            os.killpg(self.process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        self.process.wait()
+            finally:
+                if self.conn is not None:
+                    self.conn.close()
+                self.process = self.conn = None
 
     def _accept_description(self, description, *, initial):
         observations = {k:self.elements.Space(self.np.dtype(dtype),shape)

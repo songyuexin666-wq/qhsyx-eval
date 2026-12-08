@@ -433,7 +433,8 @@ def test_worker_large_spec_reaches_real_child_factory(tmp_path, payload_size):
     with pytest.raises(RuntimeError,match='ModuleNotFoundError'):
         WorkerEnv(sys.executable,spec,timeout=30)
 
-@pytest.mark.parametrize('launcher', ['early_exit', 'never_reads'])
+@pytest.mark.parametrize('launcher', [
+    'early_exit', 'never_reads', 'fork_reader', 'fork_ignores_term'])
 def test_large_worker_startup_failure_is_bounded_and_cleaned(tmp_path, launcher):
     pytest.importorskip('elements')
     import os
@@ -442,16 +443,29 @@ def test_large_worker_startup_failure_is_bounded_and_cleaned(tmp_path, launcher)
     import sys
     import textwrap
     executable = '/bin/false'
-    if launcher == 'never_reads':
+    ownership = tmp_path/'launcher.json'
+    descendant = tmp_path/'descendant.pid'
+    if launcher != 'early_exit':
         script = tmp_path/'unread_worker'
-        script.write_text('#!'+sys.executable+'\nimport time\ntime.sleep(60)\n')
+        code = ('#!'+sys.executable+'\n'
+            'import json,os,signal,time\nfrom pathlib import Path\n'
+            + 'Path('+repr(str(ownership))+').write_text(json.dumps(dict(pid=os.getpid(),pgid=os.getpgrp())))\n')
+        if launcher.startswith('fork'):
+            code += ('child=os.fork()\nif child==0:\n'
+                + ('    signal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+                   if launcher=='fork_ignores_term' else '')
+                + '    Path('+repr(str(descendant))+').write_text(str(os.getpid()))\n')
+        code += 'time.sleep(60)\n'
+        script.write_text(code)
         script.chmod(0o700)
         executable = str(script)
-    # Isolate each genuinely blocking counterexample so a regression cannot hang
-    # pytest. Cleanup is restricted to the new probe's own process group.
+    # Reap orphaned fork children inside the isolated probe, never the pytest
+    # process. This also lets the regression assert actual descendant exit.
     code = textwrap.dedent("""
-        import json,sys,threading,time
+        import ctypes,json,os,signal,sys,threading,time
+        from pathlib import Path
         from train_c3_dreamerv3_official import WorkerEnv
+        assert ctypes.CDLL(None).prctl(36,1,0,0,0)==0
         worker = WorkerEnv.__new__(WorkerEnv)
         before = set(threading.enumerate())
         start = time.monotonic()
@@ -462,30 +476,46 @@ def test_large_worker_startup_failure_is_bounded_and_cleaned(tmp_path, launcher)
             assert time.monotonic()-start < 1.5
             assert worker.process is None and worker.conn is None
             assert set(threading.enumerate()) == before
+            childfile=Path(sys.argv[2])/'descendant.pid'
+            if sys.argv[3].startswith('fork'):
+                child=int(childfile.read_text())
+                reaped,status=os.waitpid(child,0)
+                assert reaped==child and os.WIFSIGNALED(status)
+                if sys.argv[3]=='fork_ignores_term':
+                    assert os.WTERMSIG(status)==signal.SIGKILL
             print(json.dumps(dict(error=type(error).__name__,
                                   elapsed=time.monotonic()-start,cleaned=True)))
         else:
             raise AssertionError('failed launcher unexpectedly started')
     """)
-    probe = subprocess.Popen([sys.executable,'-c',code,executable,str(tmp_path)],
+    probe = subprocess.Popen([sys.executable,'-c',code,executable,str(tmp_path),launcher],
                              stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                              text=True,start_new_session=True)
+    def cleanup_owned_groups():
+        groups={probe.pid}
+        if ownership.exists():
+            owned=json.loads(ownership.read_text())
+            # Old implementation shares the probe group; new implementation
+            # creates a worker group whose PGID is exactly its launcher PID.
+            assert owned['pgid'] in (probe.pid,owned['pid'])
+            groups.add(owned['pgid'])
+        for group in groups:
+            try:
+                os.killpg(group,signal.SIGKILL)
+            except ProcessLookupError:
+                pass
     try:
         stdout,stderr = probe.communicate(timeout=4)
     except subprocess.TimeoutExpired:
-        os.killpg(probe.pid,signal.SIGKILL)
+        cleanup_owned_groups()
         stdout,stderr = probe.communicate(timeout=2)
         pytest.fail('worker startup exceeded outer deadline: '+stdout+stderr)
     finally:
-        # Includes any launcher orphan if cleanup assertions failed.
-        try:
-            os.killpg(probe.pid,signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        cleanup_owned_groups()
     assert probe.returncode == 0, stdout+stderr
     result=json.loads(stdout)
     assert result['cleaned']
-    if launcher == 'never_reads':
+    if launcher != 'early_exit':
         assert result['error']=='TimeoutError'
 
 @pytest.mark.parametrize('payload_size', [0, 256*1024])

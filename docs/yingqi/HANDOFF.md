@@ -178,3 +178,7 @@ Pipe最后修复后全套复验已完成：logs/task5_learner_transport_final.lo
 ## 实际 worker 最终证据（补充）
 
 frozen tree1adac9da3ea3ca5e04a3abe5b7eba34970c99c0e 的真实 learner父进程/Habitat子进程4reset全部匹配共同B120实际capture：fullB offset5/6与B30miss0/1，包括进程重建。actual initial observation hash、reset/semantic/failure seed、spawn anchor及三机poses均逐项相等，exit0。结果results/b1_worker_reset_check_v2/summary.json与records.json，records SHA256为5b79b79a8a9a935e7e556b9cedf57ab32ea4bff83cdd3137e08985ae24efc445。wall411.49s，maxRSS1352056KiB，输出1592439bytes；logs/b1_worker_reset_check_v2_resources.json绑定source/env/loghash。专属graphics VRAM缺可靠采样，不记零；保留共享GPU初始化等待及原始日志。该验证没有执行正式模型评分。第三个物理作业已退出，控制器继续A60/B120/3smoke。
+
+## 启动取消修复的运行边界
+
+Task5 fix round2为新WorkerEnv创建独立session/进程组，PGID等于worker launcher PID。启动发送取消先对本端duplex Pipe的dup socket执行shutdown，再TERM/KILL并回收仅该worker组，覆盖fork后代持读端及忽略TERM。外层强制取消采集/训练时，不能假定只杀训练父PG会连带新worker PG；应跟踪自有worker PID/PGID或调用WorkerEnv.close。测试的outer deadline兜底已按准确PG清理。旧冻结树的directcapture/真实worker证据保留原来源，不声称已在此修复树重跑GPU。CPU正常小/大spec生命周期与4种启动失败反例均通过；详细RED/GREEN见task-5-report.md Fix round2。
