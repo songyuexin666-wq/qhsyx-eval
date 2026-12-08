@@ -12,6 +12,18 @@ import numpy as np
 DISCOUNT_GAMMA = 0.997
 
 
+def observation_sha256(observation, keys):
+    digest = hashlib.sha256()
+    for key in sorted(keys):
+        value = np.ascontiguousarray(observation[key])
+        digest.update(key.encode() + b'\0')
+        digest.update(value.dtype.str.encode() + b'\0')
+        digest.update(json.dumps(value.shape).encode() + b'\0')
+        digest.update(value.tobytes())
+    return digest.hexdigest()
+
+
+
 def file_sha256(path):
     digest = hashlib.sha256()
     with Path(path).open('rb') as stream:

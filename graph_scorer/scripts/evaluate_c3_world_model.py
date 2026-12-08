@@ -68,6 +68,7 @@ def choose_observed_plan(observation, step, burnin, seed):
 
 def collect(args):
     from train_c3_dreamerv3_official import WorkerEnv, worker_specs
+    from c3_evaluation_contract import observation_sha256
 
     output = args.output.resolve()
     if output.exists() and any(output.iterdir()):
@@ -87,6 +88,7 @@ def collect(args):
         for episode in range(args.episodes):
             observation = worker.step({'reset': np.asarray(True),
                                        'plan': np.asarray(0, np.int32)})
+            initial_observation_sha256 = observation_sha256(observation, space_rows)
             observations = {key: [np.asarray(observation[key]).copy()]
                             for key in space_rows}
             actions = []
@@ -114,6 +116,15 @@ def collect(args):
                 variant_id=assignment.get('variant_id'),
                 worker_seed=worker.worker_info.get('seed'),
                 episode_seed=worker.worker_info.get('episode_seed'),
+                spawn_center_xyz=worker.worker_info.get('spawn_center_xyz'),
+                robot_spawns_xyz=worker.worker_info.get('robot_spawns_xyz'),
+                protocol_episode_id=assignment.get('protocol_episode_id'),
+                condition_id=assignment.get('condition_id'),
+                semantic_seed=worker.worker_info.get('semantic_seed'),
+                interaction_failure_seed=worker.worker_info.get('interaction_failure_seed'),
+                semantic_noise=worker.worker_info.get('semantic_noise'),
+                interaction_failure_probability=worker.worker_info.get('interaction_failure_probability'),
+                initial_observation_sha256=initial_observation_sha256,
                 spawn_resolution_distance_m=worker.worker_info.get(
                     'spawn_resolution_distance_m')))
     finally:

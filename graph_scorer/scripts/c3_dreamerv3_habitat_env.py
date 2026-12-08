@@ -350,7 +350,8 @@ class HabitatObservedProvider:
                  scene_dataset_config=None,
                  instruction='探索当前楼层', taskir=None, skill_targets=(),
                  spawn_center_xyz=None, task_variants=(), scene_schedule=(),
-                 episode_index_offset=0,
+                 episode_index_offset=0, schedule_semantics="legacy_global_v1",
+                 interaction_failure_probability=0.,
                  gpu_device_id=0,
                  max_plan_actions=64, max_atoms_per_robot=8,
                  episode_segments=128, segment_ticks=60, control_hz=10,
@@ -380,6 +381,12 @@ class HabitatObservedProvider:
             spawn_center_xyz=spawn_center_xyz,
             task_variants=tuple(deepcopy(dict(row)) for row in task_variants))
         self.scene_schedule = tuple(dict(row) for row in scene_schedule)
+        if schedule_semantics not in ("legacy_global_v1", "benchmark_per_scene_v1"):
+            raise ValueError("unknown scene schedule semantics")
+        self.schedule_semantics = schedule_semantics
+        self.base_interaction_failure_probability = float(interaction_failure_probability)
+        if not 0 <= self.base_interaction_failure_probability <= 1:
+            raise ValueError("interaction failure probability must be in [0,1]")
         self.episode_index_offset = int(episode_index_offset)
         if self.episode_index_offset < 0:
             raise ValueError('episode_index_offset must be nonnegative')
@@ -393,6 +400,7 @@ class HabitatObservedProvider:
             confidence_std=float(semantic_confidence_std),
             max_delay_segments=int(semantic_max_delay_segments),
             stale_after_segments=int(semantic_stale_after_segments)).validate()
+        self.base_semantic_noise = self.semantic_noise
         self.adaptive_history = bool(adaptive_history)
         self.history_budget_min = max(1, int(history_budget_min))
         self.history_budget_max = max(
@@ -455,13 +463,36 @@ class HabitatObservedProvider:
         self.episode_count = 0
 
     def _activate_scene(self, episode_index):
-        assignment = (self.scene_schedule[int(episode_index)%len(self.scene_schedule)]
+        absolute = self.episode_index_offset + int(episode_index)
+        version = getattr(self, 'schedule_semantics', 'legacy_global_v1')
+        scene_index = absolute if version == 'benchmark_per_scene_v1' else int(episode_index)
+        assignment = (self.scene_schedule[scene_index % len(self.scene_schedule)]
                       if self.scene_schedule else self.base_assignment)
         assignment = deepcopy(dict(assignment))
-        variants = tuple(assignment.get('task_variants',()))
+        variants = tuple(assignment.get('task_variants', ()))
         if variants:
-            assignment.update(deepcopy(dict(
-                variants[(self.episode_index_offset+int(episode_index))%len(variants)])))
+            index = absolute % len(variants)
+            if version == 'benchmark_per_scene_v1':
+                index = absolute // max(1, len(self.scene_schedule))
+                if index >= len(variants):
+                    raise ValueError('benchmark episode schedule exhausted')
+            assignment.update(deepcopy(dict(variants[index])))
+        if version == 'benchmark_per_scene_v1':
+            if not variants:
+                raise ValueError('benchmark schedule requires explicit variants')
+            for name in ('reset_seed', 'semantic_seed', 'interaction_failure_seed'):
+                value = assignment.get(name)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError(f'benchmark requires nonnegative integer {name}')
+        noise = self.base_semantic_noise.canonical()
+        noise.update({key: assignment['semantic_' + key] for key in noise
+                      if 'semantic_' + key in assignment})
+        self.semantic_noise = SemanticNoiseConfig(**noise).validate()
+        self.semantic_sensor = NoisySimulatorSemanticSensor(self.semantic_noise)
+        self.interaction_failure_probability = float(assignment.get(
+            'interaction_failure_probability', self.base_interaction_failure_probability))
+        if not 0 <= self.interaction_failure_probability <= 1:
+            raise ValueError('interaction failure probability must be in [0,1]')
         base = self.base_assignment
         self.current_scene_assignment = dict(assignment)
         self.scene = Path(assignment.get('scene',base['scene'])).resolve()
@@ -514,8 +545,14 @@ class HabitatObservedProvider:
         self.sim = hs.Simulator(hs.Configuration(cfg, configs))
         if not self.sim.pathfinder.load_nav_mesh(str(self.navmesh)):
             raise ValueError('failed to load collision navmesh')
-        episode_seed = int(np.random.SeedSequence(
-            [int(self.seed),self.episode_index_offset+self.episode_count]).generate_state(1)[0])
+        episode_seed = int(self.current_scene_assignment.get('reset_seed',
+            int(np.random.SeedSequence(
+                [int(self.seed), self.episode_index_offset+self.episode_count]).generate_state(1)[0])))
+        self.semantic_seed = int(self.current_scene_assignment.get('semantic_seed', episode_seed))
+        self.interaction_failure_seed = int(self.current_scene_assignment.get(
+            'interaction_failure_seed', episode_seed))
+        self.interaction_failure_rng = np.random.default_rng(np.random.SeedSequence(
+            [self.interaction_failure_seed, 0xC3FA17]))
         self.sim.pathfinder.seed(episode_seed)
         self.episode_count += 1
         self.episode_seed = episode_seed
@@ -585,7 +622,7 @@ class HabitatObservedProvider:
         self.actual_spawn_center_xyz = [float(v) for v in start]
         self.robot_spawns_xyz = {robot: [float(v) for v in agent.get_state().position]
                                  for robot, agent in self.agents.items()}
-        self.semantic_sensor.reset(episode_seed)
+        self.semantic_sensor.reset(self.semantic_seed)
         task_ir_pipeline = None if self.taskir is None else _CompiledTaskIR(self.instruction,self.taskir)
         self.runtime = ObservedDecisionBuilder(self.instruction, {
             robot:PerceptionCapability(True,robot=='g1',robot=='g1',
@@ -1554,6 +1591,9 @@ class HabitatObservedProvider:
                 execution_checks.extend(endpoint_checks)
                 if not all(row['passed'] for row in endpoint_checks):
                     raise ValueError('navigation_endpoint_outside_skill_precondition')
+                if (self.interaction_failure_probability > 0 and
+                        self.interaction_failure_rng.random() < self.interaction_failure_probability):
+                    raise ValueError('injected_interaction_failure')
                 receipt = self.skills.execute(
                     control.robot_id,control.robot_id,control.arm,control.target_id,position,
                     team_robot_positions=self._team_positions())

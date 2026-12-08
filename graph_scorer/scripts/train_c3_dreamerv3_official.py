@@ -166,6 +166,15 @@ def episode_worker_spec(spec, episode_index):
     item=deepcopy(spec)
     kwargs=item['kwargs']
     schedule=tuple(kwargs.pop('scene_schedule',()))
+    if schedule and kwargs.get('schedule_semantics') == 'benchmark_per_scene_v1':
+        # The versioned provider owns the same canonical schedule in direct
+        # capture and in recycled workers. Do not strip its per-reset overrides.
+        absolute = int(kwargs.get('episode_index_offset', 0)) + int(episode_index)
+        kwargs['scene_schedule'] = schedule
+        kwargs['episode_index_offset'] = absolute
+        item['scene_assignment'] = deepcopy(schedule[absolute % len(schedule)])
+        item['worker_episode_index'] = int(episode_index)
+        return item
     if schedule:
         assignment=deepcopy(schedule[int(episode_index)%len(schedule)])
         variants=tuple(assignment.get('task_variants',()))
@@ -231,8 +240,11 @@ class WorkerEnv:
                        root / 'graph_scorer', root / 'graph_scorer/scripts'])))
         try:
             self.process = subprocess.Popen([self.python, str(Path(__file__).with_name('c3_dreamerv3_worker.py')),
-                '--fd', str(child.fileno()), '--spec', json.dumps(spec)],
+                '--fd', str(child.fileno()), '--spec-from-pipe'],
                 pass_fds=(child.fileno(),), env=env)
+            # Full benchmark schedules exceed Linux's per-argument byte limit.
+            # Use the same inherited private pipe; response protocol is unchanged.
+            self.conn.send(spec)
         except BaseException:
             self.conn.close()
             raise

@@ -19,21 +19,12 @@ import numpy as np
 
 from evaluate_c3_world_model import choose_observed_plan, file_sha256, verify_dataset
 from c3_evaluation_contract import (DISCOUNT_GAMMA, pin_checkpoint, verify_checkpoint,
-    load_checkpoint, validate_checkpoint_audit, episode_metrics_v2, code_identity)
+    load_checkpoint, validate_checkpoint_audit, episode_metrics_v2, code_identity,
+    observation_sha256)
 from train_c3_dreamerv3_official import WorkerEnv, worker_specs, verify_upstream
 
 SKILL_STATE_WIDTH = 26
 
-
-def observation_sha256(observation, keys):
-    digest = hashlib.sha256()
-    for key in sorted(keys):
-        value = np.ascontiguousarray(observation[key])
-        digest.update(key.encode() + b'\0')
-        digest.update(value.dtype.str.encode() + b'\0')
-        digest.update(json.dumps(value.shape).encode() + b'\0')
-        digest.update(value.tobytes())
-    return digest.hexdigest()
 
 
 def observed_candidate_audit(observation):
