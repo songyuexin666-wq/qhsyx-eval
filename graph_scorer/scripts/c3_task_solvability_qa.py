@@ -19,7 +19,9 @@ import uuid
 from c3_benchmark_suites import (condition_spec, digest, file_hash,
     observation_hash, validate_actual_resets, verify_protocol, verify_seal)
 
-SCHEMA = 'c3_default_task_solvability_qa_v1'
+SCHEMA = 'c3_default_task_solvability_qa_v2'
+REFERENCE_VERSION = 'ready_semantic_goals_v2'
+PRIORITY_RULE = 'semantic_goal_first_stable_public_order'
 MAX_SEGMENTS = 64
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 RESET_KEYS = ('protocol_episode_id','scene_id','variant_id','episode_seed',
@@ -198,7 +200,8 @@ def prepare(protocol, seal, output, tie_seed, source_commit=None, source_tree=No
     source=source_identity(source_commit,source_tree)
     batch=dict(schema=SCHEMA,contract=identity,source=source,expected=rows,
         reference=dict(method='HabitatObservedProvider.observed_teacher_plan',
-                       boundary='task_completion_aware_QA',tie_seed=tie_seed),
+                       boundary='task_completion_aware_QA',tie_seed=tie_seed,
+                       version=REFERENCE_VERSION,priority_rule=PRIORITY_RULE),
         maximum_segments=64,minimum_floor_coverage=.95,formal_ready=False)
     batch['batch_sha256']=digest(batch)
     output.mkdir(parents=True)
@@ -219,7 +222,8 @@ def load_batch(directory):
             batch['schema']!=SCHEMA or batch['maximum_segments']!=64 or
             batch['minimum_floor_coverage']!=.95 or batch['formal_ready'] is not False or
             batch['reference']!={'method':'HabitatObservedProvider.observed_teacher_plan',
-                'boundary':'task_completion_aware_QA','tie_seed':batch['reference'].get('tie_seed')} or
+                'boundary':'task_completion_aware_QA','tie_seed':batch['reference'].get('tie_seed'),
+                'version':REFERENCE_VERSION,'priority_rule':PRIORITY_RULE} or
             type(batch['reference']['tie_seed']) is not int or batch['reference']['tie_seed']<0):
         raise ValueError('source/protocol/reference identity changed')
     return batch,specs
@@ -319,6 +323,7 @@ def summarize(directory, require_full=False):
     if root.exists():
         if root.is_symlink(): raise ValueError('symlink episodes directory')
         for path in sorted(root.iterdir()):
+            if path.is_symlink(): raise ValueError('symlink episode')
             if path.name not in allowed or not path.is_dir():
                 raise ValueError('foreign episode artifact')
             if not (path/'summary.json').is_file():
@@ -350,6 +355,10 @@ def reference_view(metadata, taskir, completed):
     from graph_scorer.c3.planning.contracts import RequestArm
     from graph_scorer.c3.planning.hetero_graph import BINDING_FEATURE_LAYOUT
     tasks=[t['id'] for t in taskir['subtasks']]
+    # QA-only stable partition; never mutate public TaskIR or delivered plans.
+    # Include goal-specific inspection/navigation, not only interaction arms.
+    priority=[t['id'] for t in taskir['subtasks'] if 'semantic_goal' in t]
+    priority += [t['id'] for t in taskir['subtasks'] if 'semantic_goal' not in t]
     completed=set(completed)
     if len(tasks)!=len(set(tasks)) or not completed<=set(tasks):
         raise ValueError('unknown or duplicate public task identity')
@@ -380,9 +389,11 @@ def reference_view(metadata, taskir, completed):
         plans.append(NS(plan_id=plan['plan_id'],controls=tuple(controls)))
     if not plans: raise ValueError('empty delivered menu')
     view=NS(decision=NS(plan_menu=tuple(plans),planning_snapshot=NS(bindings=tuple(bindings.values()))),
-        runtime=NS(parse_result=NS(mission=NS(subtasks=tuple(NS(task_id=t) for t in tasks)))),
+        runtime=NS(parse_result=NS(mission=NS(subtasks=tuple(NS(task_id=t) for t in priority)))),
         task_order=NS(completed_task_ids=frozenset(completed),ready=lambda task:ready[task]))
-    audit=dict(public_task_order=tasks,completed_task_ids=sorted(completed),ready=ready,
+    audit=dict(public_task_order=tasks,reference_priority_order=priority,
+        reference_version=REFERENCE_VERSION,priority_rule=PRIORITY_RULE,
+        completed_task_ids=sorted(completed),ready=ready,
         read_fields=['boundary.plan_menu','boundary.hetero_graph.binding_contexts',
                      'public_taskir.subtasks','public_taskir.precedence',
                      'QA_extension.task_order.completed_task_ids'],

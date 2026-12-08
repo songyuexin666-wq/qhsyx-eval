@@ -153,7 +153,9 @@ def batch_fixture(tmp_path,monkeypatch):
     row=qa.assignments(specs())[0]
     row['expected_reset']={'episode_seed':1}
     batch=dict(batch_sha256='batch',expected=[row],source={'commit':'a'*40},
-        contract={},reference={'tie_seed':7},formal_ready=False)
+        contract={},reference=dict(method='HabitatObservedProvider.observed_teacher_plan',
+            boundary='task_completion_aware_QA',tie_seed=7,version='ready_semantic_goals_v2',
+            priority_rule='semantic_goal_first_stable_public_order'),formal_ready=False)
     monkeypatch.setattr(qa,'load_batch',lambda p:(batch,specs()))
     return batch,row
 
@@ -265,3 +267,133 @@ def test_native_artifact_checks_even_when_inventory_is_rehashed(tmp_path,monkeyp
         summary.pop('summary_sha256');summary['summary_sha256']=qa.digest(summary)
         (directory/'summary.json').write_text(json.dumps(summary))
     with pytest.raises(ValueError):qa.validate_episode(directory,batch,row)
+
+
+
+def test_ready_open_beats_coverage_without_mutating_public_inputs():
+    pytest.importorskip('torch');pytest.importorskip('yaml')
+    public=task();public['precedence']=[]
+    meta=delivered(True)
+    original=deepcopy((public,meta))
+    slot,audit=qa.select_reference(meta,public,[],seed=7,step=1)
+    assert slot in (1,2)
+    assert qa.select_reference(meta,public,[],seed=7,step=1)==(slot,audit)
+    assert (public,meta)==original
+    assert audit['public_task_order']==['cover','open']
+    assert audit['reference_priority_order']==['open','cover']
+    assert audit['reference_version']=='ready_semantic_goals_v2'
+    assert audit['priority_rule']=='semantic_goal_first_stable_public_order'
+    assert audit['completed_task_ids']==[]
+
+
+@pytest.mark.parametrize('completed,missing,wanted',[
+    ([], None, 'open'), (['open'], None, 'inspect'),
+    (['open'], 'inspect', 'cover'), (['open','inspect'], None, 'close'),
+    (['open','inspect','close'], None, 'cover')])
+def test_reference_preserves_open_inspect_close_dependencies(completed,missing,wanted):
+    pytest.importorskip('torch');pytest.importorskip('yaml')
+    from graph_scorer.c3.planning.hetero_graph import BINDING_FEATURE_LAYOUT
+    public=dict(subtasks=[
+        dict(id='cover',type='coverage',coverage_target_pct=95),
+        dict(id='open',type='manipulate',semantic_goal={'operation':'open'}),
+        dict(id='inspect',type='semantic_search',semantic_goal={'operation':'locate'}),
+        dict(id='close',type='manipulate',semantic_goal={'operation':'close'})],
+        precedence=[['open','inspect'],['inspect','close']])
+    ready=dict(cover=True,open=True,inspect='open' in completed,close='inspect' in completed)
+    meta=dict(hetero_graph=dict(binding_contexts=[]),plan_menu=[])
+    for key,arm in [('cover','ASSIGN_FRONTIER'),('open','OPEN'),
+                    ('inspect','ASSIGN_STATIC'),('close','CLOSE')]:
+        x=[0.]*len(BINDING_FEATURE_LAYOUT)
+        x[BINDING_FEATURE_LAYOUT.index('precedence_ready')]=float(ready[key])
+        meta['hetero_graph']['binding_contexts'].append(dict(
+            binding_id=key,source_task_id=key,x=x))
+        meta['plan_menu'].append(dict(plan_id=key,controls=[dict(arm=arm,binding_id=key)]))
+    # A missing legal inspection plan must not make a dependent CLOSE ready.
+    meta['plan_menu']=[p for p in meta['plan_menu'] if p['plan_id']!=missing]
+    slot,audit=qa.select_reference(meta,public,completed,seed=7,step=len(completed))
+    assert meta['plan_menu'][slot]['plan_id']==wanted
+    assert audit['reference_priority_order']==['open','inspect','close','cover']
+    assert audit['public_task_order']==['cover','open','inspect','close']
+    assert audit['ready']==ready
+
+
+@pytest.mark.parametrize('missing', ['not_ready','no_legal_goal_plan','completed'])
+def test_goal_priority_falls_back_to_delivered_exploration(missing):
+    pytest.importorskip('torch');pytest.importorskip('yaml')
+    public=task()
+    meta=delivered(missing!='not_ready')
+    complete=[]
+    if missing!='not_ready':public['precedence']=[]
+    if missing=='no_legal_goal_plan':meta['plan_menu']=meta['plan_menu'][:1]
+    if missing=='completed':complete=['open']
+    slot,_=qa.select_reference(meta,public,complete,seed=7,step=2)
+    assert meta['plan_menu'][slot]['plan_id']=='cover-plan'
+
+
+def test_summarize_rejects_episode_root_symlink_without_summary(tmp_path,monkeypatch):
+    batch,row=batch_fixture(tmp_path,monkeypatch)
+    target=tmp_path/'external';target.mkdir()
+    (target/'partial.json').write_text('{}')
+    directory=qa.episode_directory(tmp_path,batch,row['protocol_episode_id'])
+    directory.parent.mkdir()
+    directory.symlink_to(target,target_is_directory=True)
+    with pytest.raises(ValueError,match='symlink episode'):
+        qa.summarize(tmp_path,True)
+    assert not list(tmp_path.glob('inventory_*.json'))
+
+
+def prepared_batch(tmp_path,monkeypatch):
+    protocol=tmp_path/'manifests'/'protocol';protocol.mkdir(parents=True)
+    seal=tmp_path/'manifests'/'seal.json';seal.write_text('{"files":{}}')
+    identity=dict(protocol_path=str(protocol),seal_path=str(seal))
+    rows=qa.assignments(specs())
+    monkeypatch.setattr(qa,'load_contract',lambda *a:(identity,specs(),rows))
+    monkeypatch.setattr(qa,'source_identity',lambda *a:dict(commit='a'*40,tree='b'*40,files={}))
+    directory=tmp_path/'batch'
+    batch=qa.prepare(protocol,seal,directory,7)
+    return directory,batch
+
+
+def test_prepare_load_binds_v2_reference_and_all90(tmp_path,monkeypatch):
+    directory,batch=prepared_batch(tmp_path,monkeypatch)
+    assert batch['schema']=='c3_default_task_solvability_qa_v2'
+    assert batch['reference']==dict(method='HabitatObservedProvider.observed_teacher_plan',
+        boundary='task_completion_aware_QA',tie_seed=7,version='ready_semantic_goals_v2',
+        priority_rule='semantic_goal_first_stable_public_order')
+    assert len(qa.load_batch(directory)[0]['expected'])==90
+
+
+@pytest.mark.parametrize('damage',['v1','version','rule','method','extra'])
+def test_load_rejects_rehashed_reference_drift(tmp_path,monkeypatch,damage):
+    directory,batch=prepared_batch(tmp_path,monkeypatch)
+    if damage=='v1':
+        batch['schema']='c3_default_task_solvability_qa_v1'
+        batch['reference'].pop('version',None)
+        batch['reference'].pop('priority_rule',None)
+    elif damage=='version':batch['reference']['version']='old'
+    elif damage=='rule':batch['reference']['priority_rule']='coverage_first'
+    elif damage=='method':batch['reference']['method']='other'
+    else:batch['reference']['adaptive']=True
+    batch['batch_sha256']=qa.digest({k:v for k,v in batch.items() if k!='batch_sha256'})
+    (directory/'batch.json').write_text(json.dumps(batch))
+    with pytest.raises(ValueError,match='identity changed'):qa.load_batch(directory)
+    with pytest.raises(ValueError,match='identity changed'):
+        qa.run_episode(directory,batch['expected'][0]['protocol_episode_id'])
+    assert not (directory/'episodes').exists()
+
+
+
+def test_simultaneously_ready_goals_keep_public_relative_order():
+    pytest.importorskip('torch');pytest.importorskip('yaml')
+    public=task();public['precedence']=[]
+    public['subtasks'].insert(1,dict(id='inspect',type='semantic_search',
+        semantic_goal={'operation':'locate'}))
+    meta=delivered(True)
+    binding=deepcopy(meta['hetero_graph']['binding_contexts'][1])
+    binding.update(binding_id='inspect-b',source_task_id='inspect')
+    meta['hetero_graph']['binding_contexts'].append(binding)
+    meta['plan_menu'].append(dict(plan_id='inspect-plan',
+        controls=[dict(arm='ASSIGN_STATIC',binding_id='inspect-b')]))
+    slot,audit=qa.select_reference(meta,public,[],seed=7,step=1)
+    assert meta['plan_menu'][slot]['plan_id']=='inspect-plan'
+    assert audit['reference_priority_order']==['inspect','open','cover']

@@ -4,9 +4,15 @@
 
 ## 参考方法与信息边界
 
-参考方法固定为原 `HabitatObservedProvider.observed_teacher_plan(seed, step)`，标签为 `task_completion_aware_QA`。实际调用接收最小 facade，字段只包括交付边界的 `plan_menu`、图的 `binding_contexts`，公开 TaskIR 顺序/precedence，以及用户在 2026-12-08 明确批准的 QA 专用 `task_order.completed_task_ids`。ready 从公开前驱和完成集合重建，并与每条交付绑定的 `precedence_ready` 核对。动作选择不读取模拟器位置、隐藏地图、未来结果、奖励或模型表现；奖励/覆盖及物理收据仅用于事后证据。
+v2 仍调用原 `HabitatObservedProvider.observed_teacher_plan(seed, step)`，标签为 `task_completion_aware_QA`。仅在 QA facade 中派生稳定优先顺序：所有带 `semantic_goal` 的公开任务先于 coverage 等其余任务，两组内部均保留原 TaskIR 相对顺序。语义目标包含交互链上的巡检/导航，不只 OPEN/CLOSE 动作；实际 TaskIR/spec/protocol 不排序、不修改。helper 仍通过完成集合与公开 precedence 筛选 ready 任务，只在已交付合法菜单中选择；ready 目标没有合法 plan 时自然回退覆盖/探索，固定平局规则不变。实际调用接收最小 facade，字段只包括交付边界的 `plan_menu`、图的 `binding_contexts`，公开 TaskIR 顺序/precedence，以及用户在 2026-12-08 明确批准的 QA 专用 `task_order.completed_task_ids`。ready 从公开前驱和完成集合重建，并与每条交付绑定的 `precedence_ready` 核对。动作选择不读取模拟器位置、隐藏地图、未来结果、奖励或模型表现；奖励/覆盖及物理收据仅用于事后证据。
 
-额外完成状态确有必要：`world_state/bindings.py` 中 coverage 的 explore-patch 绑定完成后仍存在，而 `planning/hetero_graph.py` 的 task 特征没有 completed 位。空完成集合会改变原 helper 的行为。本 QA 不声称与正式模型拥有相同观测预算，也不改变正式模型输入。每次选择之前记录完成集合、ready、公开任务顺序、所读字段、交付图、选槽和完整 PlanAction。固定 tie seed 在整个批次相同；不得根据结果调种子或挑选多次尝试中的最好轨迹。
+额外完成状态确有必要：`world_state/bindings.py` 中 coverage 的 explore-patch 绑定完成后仍存在，而 `planning/hetero_graph.py` 的 task 特征没有 completed 位。空完成集合会改变原 helper 的行为。本 QA 不声称与正式模型拥有相同观测预算，也不改变正式模型输入。每次选择之前记录完成集合、ready、原始 `public_task_order`、派生 `reference_priority_order`、`reference_version=ready_semantic_goals_v2`、`priority_rule=semantic_goal_first_stable_public_order`、所读字段、交付图、选槽和完整 PlanAction。固定 tie seed 在整个批次相同；不得根据结果调种子或挑选多次尝试中的最好轨迹。
+
+## v2 身份与 v1 保留
+
+新批次 schema 为 `c3_default_task_solvability_qa_v2`，reference 在原 method/boundary/tie_seed 外增加 `version=ready_semantic_goals_v2` 和 `priority_rule=semantic_goal_first_stable_public_order`。prepare 写入该固定合同，load/run/resume/summarize 精确核对完整 reference 和 schema；即使重新计算 batch hash，也不得让 v2 源码解释旧 v1 批次。全部 90 身份统一使用同一新 source/reference/batch，不得逐集选用更优策略或替换旧失败。
+
+`W/results/task6_solvability_v1` 与冻结旧源码 `W/tmp/task6-source-aced0e2` 原样保留。旧 A 首例 6 段成功；旧 B `apt_0:t0:r0` 在 44 段以 `no_executable_plan` 未解决。B 的 step 1/2 各有 15 个合法 OPEN plan，但覆盖优先 reference 未选取；随后路线门控失败，后期语义绑定消失。该失败不是不可解证明，合法 OPEN 也不等于完整任务成功。v2 的物理预检与全90仍由根代理执行，新结果与旧尝试分别保留。
 
 ## 冻结与运行
 
@@ -17,7 +23,7 @@
 ```bash
 PY=/home/aslam/c3/bin/c3-habitat-python
 QA="$SRC/graph_scorer/scripts/c3_task_solvability_qa.py"
-BATCH="$W/results/task6_solvability_<unique>"
+BATCH="$W/results/task7_solvability_v2_<unique>"
 "$PY" "$QA" prepare --protocol "$W/manifests/b1_protocol_v4" \
   --seal "$W/manifests/b1_physical_seal.json" --output "$BATCH" \
   --tie-seed 20261208 --source-commit "$COMMIT" --source-tree "$TREE"
@@ -36,11 +42,11 @@ BATCH="$W/results/task6_solvability_<unique>"
 
 ## 证据格式与归因
 
-- `batch.json`：完整 A60/Bdefault30 预期身份和 sealed reset、原始 full-suite offset、协议/seal 哈希、源码 commit/tree/文件哈希、参考方法和 tie seed。
+- `batch.json`：完整 A60/Bdefault30 预期身份和 sealed reset、原始 full-suite offset、协议/seal 哈希、源码 commit/tree/文件哈希、参考方法、版本、优先规则和 tie seed。
 - `episodes/000` 至 `089`：按固定批次顺序命名，`attempt.json` 先于初始化落盘，`worker_spec.json` 保存实际配置；`decisions.jsonl` 保存每次动作前的观测与获准任务状态。
 - 原生 runtime 下保留全部观测 JSON/NPZ、`policy_actions.jsonl`、`transitions.jsonl`、`segment_rewards.jsonl`、`execution_receipts.jsonl` 和存在时的 `skill_receipts.jsonl` 等。摘要和批次 inventory 逐文件绑定，不删除失败技能。
 - `summary.json`：实际/预期 reset 的所有种子、场景/变体/condition/profile、物理中心和各机器人位置、初始 observation hash；源码/协议/参考身份；段数、完整文件清单；`witness_success`、`unresolved` 或 `operational_error` 及原因。
-- 每次 summarize 创建新的 `inventory_<uuid>.json`，包含所有尝试的摘要哈希和全部文件绑定、固定分母、未执行身份及三个结果计数，不覆盖以前汇总。`--require-full` 拒绝缺少身份；额外身份和重复结果始终拒绝。所有产物符号链接、路径越界、未绑定文件和哈希变化拒绝恢复。
+- 每次 summarize 创建新的 `inventory_<uuid>.json`，包含所有尝试的摘要哈希和全部文件绑定、固定分母、未执行身份及三个结果计数，不覆盖以前汇总。`--require-full` 拒绝缺少身份；额外身份和重复结果始终拒绝。所有产物符号链接、路径越界、未绑定文件和哈希变化拒绝恢复。summarize 在检查 summary 是否存在之前拒绝 episode 目录本身的符号链接，未完成尝试也不能借别名吸收外部文件。
 
 success 依据原生终止和原生 task_completion 事件，另核验全部 TaskIR semantic/coverage 完成顺序、precedence、无 rejected 状态、95% 楼层覆盖和不超过64段；不按 reward 大小判定。native completion 事件在 provider 内由全部语义查询的真实完成、物理技能效果 reducer、coverage 和 task-order 合取产生。验证器还核对每步选槽/PlanAction、持久化前后观测、连续 transition、奖励/动作数量及每段三机器人 execution receipts。horizon、battery、no-executable-plan 都作为 unresolved 保留；异常不转成任务不可解。
 
