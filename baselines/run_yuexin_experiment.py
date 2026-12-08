@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""生成或执行玥鑫统一基线实验命令。"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from typing import Iterable
+
+from policy_adapter import (
+    DEFAULT_DEV_HOLDOUT,
+    DEFAULT_LEARNER_PYTHON,
+    DEFAULT_OUTPUT_ROOT,
+    DEFAULT_WORKER_PYTHON,
+    DEFAULT_WORKER_SPEC,
+    AdapterUnavailable,
+    BEIJING,
+    ExperimentRequest,
+    METHODS,
+    build_plan,
+    method_rows,
+)
+
+
+MIN_FREE_BYTES = 150 * 1024 ** 3
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def tracked_tree_is_clean(root: Path) -> bool:
+    unstaged = subprocess.run(
+        ("git", "-C", str(root), "diff", "--quiet"), check=False).returncode
+    staged = subprocess.run(
+        ("git", "-C", str(root), "diff", "--cached", "--quiet"),
+        check=False).returncode
+    return unstaged == 0 and staged == 0
+
+
+def request_from_args(args: argparse.Namespace) -> ExperimentRequest:
+    return ExperimentRequest(
+        method=args.method,
+        phase=args.phase,
+        suite=args.suite,
+        seed=args.seed,
+        steps=args.steps,
+        learner_python=args.learner_python,
+        worker_python=args.worker_python,
+        worker_spec=args.worker_spec,
+        holdout=args.holdout,
+        output_root=args.output_root,
+        teacher=args.teacher,
+        frozen_tag=args.frozen_tag,
+    )
+
+
+def add_plan_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--method", choices=tuple(METHODS), required=True)
+    parser.add_argument("--phase", choices=("smoke", "formal"), default="smoke")
+    parser.add_argument("--suite", default="dev")
+    parser.add_argument("--seed", type=int, default=20261208)
+    parser.add_argument("--steps", type=int, default=2000)
+    parser.add_argument("--learner-python", type=Path, default=DEFAULT_LEARNER_PYTHON)
+    parser.add_argument("--worker-python", type=Path, default=DEFAULT_WORKER_PYTHON)
+    parser.add_argument("--worker-spec", type=Path, default=DEFAULT_WORKER_SPEC)
+    parser.add_argument("--holdout", type=Path, default=DEFAULT_DEV_HOLDOUT)
+    parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
+    parser.add_argument("--teacher", type=Path)
+    parser.add_argument("--frozen-tag")
+
+
+def verify_run_preconditions(plan) -> None:
+    if not tracked_tree_is_clean(plan.repo_root):
+        raise RuntimeError("存在未提交的 tracked 代码改动，拒绝训练；请先审查并提交。")
+    required: Iterable[Path] = (
+        plan.request.learner_python,
+        plan.request.worker_python,
+        plan.request.worker_spec,
+    )
+    if plan.request.method == "dreamerv3_graph":
+        required = (*required, plan.request.holdout / "manifest.json")
+    if plan.request.teacher is not None:
+        required = (*required, plan.request.teacher / "manifest.json")
+    missing = [str(path) for path in required if not path.exists()]
+    if missing:
+        raise FileNotFoundError("缺少必需文件：" + "、".join(missing))
+    allowed_output_root = Path("/home/aslam/c3/outputs_ijcai2027").absolute()
+    absolute_run_dir = plan.run_dir.absolute()
+    if allowed_output_root not in (absolute_run_dir, *absolute_run_dir.parents):
+        raise RuntimeError("实验输出必须位于 /home/aslam/c3/outputs_ijcai2027/。")
+    if plan.run_dir.exists():
+        raise FileExistsError(f"拒绝复用已有实验目录：{plan.run_dir}")
+    if shutil.disk_usage("/").free < MIN_FREE_BYTES:
+        raise RuntimeError("磁盘安全门禁失败：/ 可用空间不足 150 GiB。")
+    gpu_lines = subprocess.check_output(
+        ("nvidia-smi", "--query-gpu=index", "--format=csv,noheader"),
+        text=True).splitlines()
+    if len(gpu_lines) < 2:
+        raise RuntimeError("需要两张 GPU：GPU0 learner + GPU1 Habitat workers。")
+
+
+def append_registry(output_root: Path, row: dict) -> None:
+    output_root.mkdir(parents=True, exist_ok=True)
+    path = output_root / "run_registry.csv"
+    fields = (
+        "updated_at", "run_id", "status", "method", "phase", "suite",
+        "seed", "steps", "git_sha", "run_dir", "manifest_sha256", "returncode")
+    with path.open("a+", newline="", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        handle.seek(0, os.SEEK_END)
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        if handle.tell() == 0:
+            writer.writeheader()
+        writer.writerow({key: row.get(key, "") for key in fields})
+        handle.flush()
+        os.fsync(handle.fileno())
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def stream_process(command: tuple[str, ...], environment: dict, log_path: Path) -> int:
+    env = os.environ.copy()
+    env.update(environment)
+    with log_path.open("w", encoding="utf-8") as log:
+        process = subprocess.Popen(
+            command, cwd=repo_root(), env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1)
+        assert process.stdout is not None
+        for line in process.stdout:
+            sys.stdout.write(line)
+            log.write(line)
+            log.flush()
+        return process.wait()
+
+
+def run(plan) -> int:
+    verify_run_preconditions(plan)
+    session_dir = subprocess.check_output(
+        ("bash", str(plan.repo_root / "Coding/start_session.sh"),
+         f"玥鑫：{plan.definition.label} {plan.request.phase} 实验"),
+        text=True).strip()
+    plan.run_dir.mkdir(parents=True, exist_ok=False)
+    manifest = plan.manifest()
+    manifest["manifest_sha256"] = plan.manifest_sha256()
+    manifest["created_at"] = datetime.now(BEIJING).isoformat()
+    manifest["session_dir"] = session_dir
+    manifest_path = plan.run_dir / "run_manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (plan.run_dir / "command.sh").write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n" + plan.shell_command() + "\n",
+        encoding="utf-8")
+    base_row = {
+        "updated_at": datetime.now(BEIJING).isoformat(),
+        "run_id": plan.run_id,
+        "method": plan.definition.name,
+        "phase": plan.request.phase,
+        "suite": plan.request.suite,
+        "seed": plan.request.seed,
+        "steps": plan.request.steps,
+        "git_sha": plan.git_sha,
+        "run_dir": str(plan.run_dir),
+        "manifest_sha256": manifest["manifest_sha256"],
+    }
+    append_registry(plan.request.output_root, dict(base_row, status="running"))
+    try:
+        returncode = stream_process(
+            plan.command, dict(plan.environment), plan.run_dir / "console.log")
+    except BaseException:
+        append_registry(
+            plan.request.output_root,
+            dict(base_row, updated_at=datetime.now(BEIJING).isoformat(),
+                 status="interrupted", returncode=""))
+        raise
+    status = "completed" if returncode == 0 else "failed"
+    append_registry(
+        plan.request.output_root,
+        dict(base_row, updated_at=datetime.now(BEIJING).isoformat(),
+             status=status, returncode=returncode))
+    session_path = Path(session_dir) / "session.md"
+    with session_path.open("a", encoding="utf-8") as handle:
+        handle.write(
+            "\n## 实验运行\n\n"
+            f"- run_id：{plan.run_id}\n"
+            f"- 结果：{status}（returncode={returncode}）\n"
+            f"- 产物：{plan.run_dir}\n"
+            "- 大型日志：见产物目录 console.log，未复制进仓库。\n")
+    return returncode
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("list", help="列出文档方法及本地实现就绪度")
+    plan_parser = subparsers.add_parser("plan", help="只生成命令和 manifest，不启动训练")
+    add_plan_args(plan_parser)
+    run_parser = subparsers.add_parser("run", help="执行服务器门禁后启动训练")
+    add_plan_args(run_parser)
+    args = parser.parse_args()
+    if args.command == "list":
+        print(json.dumps(method_rows(), indent=2, ensure_ascii=False))
+        return 0
+    try:
+        plan = build_plan(request_from_args(args), repo_root())
+        if args.command == "plan":
+            output = plan.manifest()
+            output["manifest_sha256"] = plan.manifest_sha256()
+            output["shell_command"] = plan.shell_command()
+            print(json.dumps(output, indent=2, ensure_ascii=False))
+            return 0
+        return run(plan)
+    except (AdapterUnavailable, FileNotFoundError, RuntimeError, ValueError) as error:
+        parser.error(str(error))
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
