@@ -1,6 +1,6 @@
 # Task5 B1 交接（2026-12-08）
 
-本轮交付前瞻性 A60/B120 协议、实际 reset/扰动接口、物理 QA 和正式运行接口。此提交时 A60/B120 初始采集、三条新 semantic smoke 与最终物理 seal 尚待完成；实际 subprocess worker 重建核验已通过。没有实际新训练 checkpoint、teacher corpus 或 A/B 模型分数；本协议不是已完成的逐模型独立性审计。
+本轮已完成前瞻性 A60/B120 协议、180次真实reset、3条semantic smoke、实际subprocess worker重建核验及物理证据封存。smoke任务完成1/3、两条64段上限失败均保留。没有实际新训练checkpoint、teacher corpus或A/B模型分数；本协议不是已完成的逐模型独立性审计。
 
 ## 路径、身份与配额
 
@@ -173,12 +173,24 @@ C3_BENCHMARK_PROTOCOL="$P" bash "$W/tools/run_habitat_tests.sh" graph_scorer/tes
 
 运行日志保留 ReplicaCAD validateMap 对未选中 staging navmesh 配置引用缺失的既有 Error 信息；这些不是所选场景的实际 reset 失败结论。所选场景必须逐条通过实际reset证据；不声称日志无warning/error。
 
-Pipe最后修复后全套复验已完成：logs/task5_learner_transport_final.log，235 passed/17 skipped，pytest142.11s、wall147.70s、RSS1408392KiB；logs/task5_habitat_transport_final.log，116 passed/2 skipped，pytest12.69s、wall13.66s、RSS378028KiB。Habitat新增skip为大spec测试所需elements缺失，该真实子进程测试在learner通过；另一skip为已单独通过的显式GPU用例。该全套覆盖最终Pipe实现，早先fullsuite仅是修复前证据。
+Pipe最后修复后全套复验已完成：logs/task5_learner_transport_final.log，235 passed/17 skipped，pytest142.11s、wall147.70s、RSS1408392KiB；logs/task5_habitat_transport_final.log，116 passed/2 skipped，pytest12.69s、wall13.66s、RSS378028KiB。Habitat新增skip为大spec测试所需elements缺失，该真实子进程测试在learner通过；另一skip为已单独通过的显式GPU用例。该全套覆盖当时首版Pipe实现；后续启动取消修复只有focused复验，最终全套待整分支审查后执行。
 
 ## 实际 worker 最终证据（补充）
 
-frozen tree1adac9da3ea3ca5e04a3abe5b7eba34970c99c0e 的真实 learner父进程/Habitat子进程4reset全部匹配共同B120实际capture：fullB offset5/6与B30miss0/1，包括进程重建。actual initial observation hash、reset/semantic/failure seed、spawn anchor及三机poses均逐项相等，exit0。结果results/b1_worker_reset_check_v2/summary.json与records.json，records SHA256为5b79b79a8a9a935e7e556b9cedf57ab32ea4bff83cdd3137e08985ae24efc445。wall411.49s，maxRSS1352056KiB，输出1592439bytes；logs/b1_worker_reset_check_v2_resources.json绑定source/env/loghash。专属graphics VRAM缺可靠采样，不记零；保留共享GPU初始化等待及原始日志。该验证没有执行正式模型评分。第三个物理作业已退出，控制器继续A60/B120/3smoke。
+frozen tree1adac9da3ea3ca5e04a3abe5b7eba34970c99c0e 的真实 learner父进程/Habitat子进程4reset全部匹配共同B120实际capture：fullB offset5/6与B30miss0/1，包括进程重建。actual initial observation hash、reset/semantic/failure seed、spawn anchor及三机poses均逐项相等，exit0。结果results/b1_worker_reset_check_v2/summary.json与records.json，records SHA256为5b79b79a8a9a935e7e556b9cedf57ab32ea4bff83cdd3137e08985ae24efc445。wall411.49s，maxRSS1352056KiB，输出1592439bytes；logs/b1_worker_reset_check_v2_resources.json绑定source/env/loghash。专属graphics VRAM缺可靠采样，不记零；保留共享GPU初始化等待及原始日志。该验证没有执行正式模型评分。第三个物理作业已退出；后续180/3smoke已完成，见物理验收节。
 
 ## 启动取消修复的运行边界
 
 Task5 fix round2为新WorkerEnv创建独立session/进程组，PGID等于worker launcher PID。启动发送取消先对本端duplex Pipe的dup socket执行shutdown，再TERM/KILL并回收仅该worker组，覆盖fork后代持读端及忽略TERM。外层强制取消采集/训练时，不能假定只杀训练父PG会连带新worker PG；应跟踪自有worker PID/PGID或调用WorkerEnv.close。测试的outer deadline兜底已按准确PG清理。旧冻结树的directcapture/真实worker证据保留原来源，不声称已在此修复树重跑GPU。CPU正常小/大spec生命周期与4种启动失败反例均通过；详细RED/GREEN见task-5-report.md Fix round2。
+
+## 物理验收已完成（2026-12-08 12:50）
+
+A60/B120全部实际reset成功；B30组四条件物理姿态完全配对，每scene/task均3个不同实际三机起点。3条Suite-A新semantic observed-priority smoke是5/64/64段，任务完成1/3，后两条episode_horizon；覆盖95.017%/81.855%/91.379%，没有删失败或改变分母。三条并不覆盖全部场景/任务的可解性，更不是LIFT新模型分数。独立核验实际初始状态与A捕获一致，逐段weighted reward与gamma=.997折扣重算一致，raw时间/能耗/碰撞统计保留。
+
+证据：results/b1_independent_physical_validation.json；封套manifests/b1_physical_seal.json，seal_sha256=e6b1e789ccfa3c2b61442c0f4b814be1a99afc6082c964f891b31b377388dcb5。results/b1_physical_artifact_inventory.json绑定1348文件/254265986bytes；results/b1_seal_independent_validation.json再次独立核对全部嵌套文件hash。common协议未改。sourcearchive在archive/b1_qa_sources_20261208；results/task5_source_roles.json区分direct028tree、actualworker1adac与CPU启动取消fix8976ae7，不混淆运行来源。
+
+资源：A捕获1915.21s（runner1946.96s）、40493415bytes；B捕获2270.73s（runner2302.24s）、50069018bytes；3smoke执行691.08s（time包含启动699.45s，runner含监测713.56s）、138474720bytes、maxRSS2402908KiB。两次XML采样记录logs/b1_{gpu_graphics_samples,smoke_gpu_graphics_samples}.json，smoke采样最高1308MiB，不是连续峰值；compute-apps中的0不代表零VRAM。
+
+预算仅粗略占位：若后续180回合与这3个Priority样例同分布、相同共享负载及串行监测方式，按runner等比例约11.9小时/180回合；15个checkpoint约7.4天。模型前向耗时未计，样本仅3条且有共享初始化等待，不能作为正式训练/模型评估承诺。无需重跑已完成capture；正式新模型仍须单独冻结权重与逐run审计。
+
+Task5代码独立审查及2轮启动修复复审通过；最后fix8976ae7，learner9pass/1skip、Habitat11pass/8skip互补，原完整套件235pass/17skip与116pass/2skip在启动修复前，不能写成最新全套。最终整分支Ponytail与最终全套另列后续结论。
