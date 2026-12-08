@@ -29,3 +29,11 @@ A60/B120全部实际reset成功；B30组四条件物理姿态完全配对，每s
 Task5代码独立审查及2轮启动修复复审通过；最后fix8976ae7，learner9pass/1skip、Habitat11pass/8skip互补，原完整套件235pass/17skip与116pass/2skip在启动修复前，不能写成最新全套。最终整分支Ponytail与最终全套另列后续结论。
 
 阶段备份archive/b1_complete_20261208已验证bundle/gzip/全部SHA，headb658fbc，约94.8MB。docs/yingqi/DECISIONS.md按原顺序归档17项既有执行判断和不适用时成本。全分支Ponytail在进行中；已发现正式collect示例burnin0被现有CLI拒绝，等待完整报告后统一fix，不更改已封存证据。
+
+Final broad review done; combined fix wave dispatched, all10findings. Physicalseal unchanged; tasksolvability pending user QA boundary. Root will run final full capability split and new source-bound group profiler afterfix.
+
+Finalcombined454: fulllearner287pass17skip/Hab116pass9skip, final_verification.json. NewCPU/GPUprofileand48seriesindependentchecksPASS, results/final_menu_profile. UserapproveddedicatedA60+Bdefault30solvabilityQA; Task6newmoduleagentstarted, noactualQAyet. Singlefinalscopedrereviewrunning.
+
+Unique finalscopedreview original10addressed, N1Important newaliasresetcoverage bypassconfirmed; breaker minimalfix carried transparentlyinto Task6 withtaskreview. O1 fork sourceadvancement limitationdeferred/documented. User additionallyapprovedQA-only existingtaskcompletion input; savedbrief/ledger, nohiddenmaporpositions.
+
+2026-12-08T14:09:35.627892+08:00 用户要求14:20前暂停保存。已停止启动新任务/实验；Task6aced代码提交与定向测试已保存，独立审查和实际QA未开始。新恢复点已写RESUME/HANDOFF，准备gitbundle/evidence归档与SHA验证。

@@ -215,3 +215,7 @@ A60/B120全部实际reset成功；B30组四条件物理姿态完全配对，每s
 预算仅粗略占位：若后续180回合与这3个Priority样例同分布、相同共享负载及串行监测方式，按runner等比例约11.9小时/180回合；15个checkpoint约7.4天。模型前向耗时未计，样本仅3条且有共享初始化等待，不能作为正式训练/模型评估承诺。无需重跑已完成capture；正式新模型仍须单独冻结权重与逐run审计。
 
 Task5代码独立审查及2轮启动修复复审通过；最后fix8976ae7，learner9pass/1skip、Habitat11pass/8skip互补，原完整套件235pass/17skip与116pass/2skip在启动修复前，不能写成最新全套。最终整分支Ponytail与最终全套另列后续结论。
+
+## 2026-12-08 14:20前暂停记录
+用户要求电脑关闭前暂停保存。Task6专用可解性QA已实现并提交aced0e2，尚待独立spec/quality审查；真实两条preflight及全90未启动。下次按RESUME_20261207.md当前暂停点继续。QA_SOLVABILITY.md记录固定参考、原A60+Bdefault30身份、64段/95%、获准QA-only任务完成状态和CLI。所有旧protocol/seal保持不变。
+454完整测试287+116通过；最终scoped复审仍发现N1 Replay alias reset覆盖回归，aced做最小canonical owner修复，待Task6审查确认；不能把454整分支审查称为通过。既有O1 fork source-latest依赖明确保留，正式fork须保持源latest/保存稳定，未提供“来源可任意继续训练”的保证。

@@ -1,6 +1,6 @@
 # 执行判断记录
 
-按progress.md原始顺序保留全部17项判断，含用户明确选择。此处仅归档既有判断，不追加新的研究决策。源ledger与全部review报告保留在本独立工作区。
+按progress.md原始顺序保留全部21项判断，含用户明确选择。前17项为既有判断，第18项为最终审查修复的发布门禁边界，第19项为用户明确确认的QA信息边界，20–21项为最终复审breaker处置。源ledger与全部review报告保留在本独立工作区。
 
 1. Ruling: Split baseline/test verification by installed capability; learner pytest uses workspace-only copied pure-Python tools and excludes only the PyTorch integration file, which runs in Habitat. No shared env changes. unittest discovery alone missed pytest functions and failed12 imports, so it is not whole-suite evidence.
 
@@ -70,3 +70,19 @@
 
    若判断不适用或有误：B需四次独立采集/审计/评估并按common汇总，增加调用成本；遗漏条件时必须拒绝汇总。
 
+
+18. Final-review Ruling: release qualification v1 is pending-only, hash-bound to protocol and physical seal. check-release rejects formal readiness; manual status/boolean edits do not upgrade it. Actual task-solvability acceptance requires user-approved evidence and a later explicit qualification version. This preserves the approved 64-segment/95% success contract without inventing an unapproved acceptance algorithm. Cost if wrong: future acceptance requires a small new validator/version rather than only adding an artifact.
+
+   若判断不适用或有误：后续验收须增加明确的新资格版本及证据验证，不能仅编辑状态文件；当前不会因此宣称正式可用。
+
+19. Ruling (explicit user choice): dedicated QA reference may read existing TaskIR completion status and save it at each decision, because delivered graph omits coverage-completed. No hidden positions/map/future outcomes; formal model inputs/default skills/rewards remain unchanged.
+
+   若判断不适用或有误：QA不构成与正式策略相同观测预算的性能baseline；只提供声明信息边界下的高层任务可解性见证。
+
+20. Ruling: final scoped N1 is a real load-bearing Replay alias reset-coverage regression. Carry minimal canonical owner-root normalization and actual alias parity regressions into authorized Task6 acceptance integration, then task-review it. Original454 remains a failing finalreview result; no second broad finalfixwave.
+
+   若判断不适用或有误：归属/连接或证据覆盖若处理错误会误拒绝或漏判，正式C5仍需保持失败关闭，必须验证普通路径与别名一致。
+
+21. Ruling: final scoped O1 is an existing fork source-advancement limitation outside its fixdiff. Defer pinned-fork enhancement, document source latest/checkpoint must remain stable; this does not block independent physicalQA.
+
+   若判断不适用或有误：源run继续训练或删除旧checkpoint将使fork审计拒绝，正式消费者需保留源或另做固定谱系增强，不能绕过审计。

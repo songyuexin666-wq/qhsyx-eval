@@ -76,3 +76,16 @@
 - [ ] Inspect22new MP3D candidate houses, perform load/navmesh/object/G1-body-reachability QA using existing Habitat, record deterministic acceptance/rejection reasons. Screen by physics only, never learned-policy scores. Record prospective scratch/new-teacher input contracts and run Task1 audit where actual completed new-run evidence exists; formal per-run verification waits for new checkpoints/replay. Unused old5k ancestry must not block prospective sealing; missing actual required evidence cannot be marked verified.
 - [ ] Run3real smoke episodes and record wallclock/GPU/memory/disk; run CPU profiling and a real synchronized GPU sample when resources permit without killing other jobs. Generate/check hash manifests, audit counterexamples and commands; formal frozen test scores wait for team's new trained checkpoints.
 - [ ] Run focused tests plus the capability-split learner/Habitat pytest wrappers (unittest discovery misses pytest functions), classify missing-environment skips vs failures. Write exact artifact paths, completed criteria, unresolved external dependencies, integration commands and cross-owner boundaries to HANDOFF/session. Commit; do not push/tag/merge or send teammate messages.
+
+
+### Task 6: user-approved default-condition solvability evidence and acceptance integration
+Added 2026-12-08 after final whole-branch review. Full exact requirements live in this plan's SDD/task-6-brief.md. BASE454d6a0. This is new user-approved evidence work.
+- [ ] Add standalone prepare/run-episode/summarize QA harness and tests, immutable source/reference/90 identity contract, per-episode ledgers/receipts and safe validated resume.
+- [ ] Reference may read existing TaskIR completion status (explicit user approval), public task order and delivered legal menu/state; save extra completion state eachdecision. No hidden positions/maps/futureoutcomes or formal model input change.
+- [ ] Apply breaker-carried N1 minimal canonical Replay owner mapping and real alias parity regressions; preserve original454 final-review failure record.
+- [ ] Focused tests, commit, independent Task6 spec/quality review of complete Task6diff (including N1), covering final tests. No second final whole-branch review/fix wave.
+- [ ] Freeze reviewed source, preflight A/B one each, then run A60+Bdefault30 at original64/95%, preserving failures and exact initial hashes/poses.
+- [ ] Independently validate all90 expected/actual identities, action/receipt/terminal evidence and completion. Keep unresolved reference failures distinct from impossibility.
+- [ ] Preserve old protocol/seal; pending-only qualification remains unless a separately reviewed evidence-consuming accepted version is justified. If no complete solvability proof, report remaining cases honestly.
+
+Preflight conflicts resolved: original graph omits coverage-completed, so user explicitly permits QA-only taskcompletion awareness; this is not a same-information-budget model performance baseline. User approved dedicated QA. No change to default environment skills, reward or success criterion. All output remains isolated workspace. N1 is load-bearing actualaudit bug; O1 source-latest fork advancement limitation is documented deferred.
