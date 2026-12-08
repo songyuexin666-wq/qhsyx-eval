@@ -58,7 +58,7 @@ direct QA固定源码树 `028762fe4fac4001657dce213eec476d93120fcb`。实际work
 "$H" graph_scorer/scripts/c3_benchmark_suites.py verify --protocol "$P"
 "$H" graph_scorer/scripts/c3_benchmark_suites.py capture-resets --protocol "$P" --suite A --output "$W/results/b1_initial_A"
 "$H" graph_scorer/scripts/c3_benchmark_suites.py capture-resets --protocol "$P" --suite B --output "$W/results/b1_initial_B"
-"$H" graph_scorer/scripts/c3_benchmark_suites.py smoke --protocol "$P" --suite B --output "$W/results/b1_semantic_smoke3"
+"$H" graph_scorer/scripts/c3_benchmark_suites.py smoke --protocol "$P" --suite A --output "$W/results/b1_semantic_smoke3"
 "$L" graph_scorer/scripts/c3_benchmark_suites.py check-worker-resets --protocol "$P" --reference "$W/results/b1_initial_B/resets.json" --worker-python "$H" --output "$W/results/b1_worker_reset_check_v2"
 ```
 

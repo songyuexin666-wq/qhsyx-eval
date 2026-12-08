@@ -9,3 +9,9 @@ Task3最小修复4e6c189已提交，RED 6失败/2通过，focused GREEN34通过�
 Task3复审通过，C3 milestone备份archive/c3_complete_20261208的bundle和evidence SHA均验证。Task4实现2383123独立审查中。root固定该源码副本运行真实GPU组件profiling成功30.80秒，maxRSS711508KiB；四K各10样本3预热，独立重算median/p95通过，结果results/menu_profile_gpu_architecture.json与menu_profile_gpu_validation.json。CPU fixture+未训练actor256units/零belief1024，只代表组件；全图编码/RSSM/完整模型延迟为空。GPU共享负载记录，既有驱动编译警告保留。SSH曾kex reset，复用连接恢复；未改服务器配置。
 
 Task4独立审查通过；非阻断排序文案Minor列入最终Ponytail。继续Task5套件/物理QA/交接。
+
+Task5基于预登记种子20261208生成v4协议，已启动60A/120B真实初始化；采集固定tree028762fe4fac4001657dce213eec476d93120fcb。B120与条件分片B30的实际初始观测/seed/三机姿态一致性检查通过168.058秒，证据results/b1_shard_reset_check。系统初始化出现短暂内核等待和nvidia-smi超时，自行恢复，未动其他作业。资源日志compute-app用量不包含graphics，不能解释成Habitat零显存。后续需完成180捕获/3smoke、真实worker重启一致性、封存及独立审查。
+
+Task5代码e49cb82和文档7096cf1已提交并交独立审查。子进程完整spec实际触发E2BIG，改现有Pipe并实际大spec回归后，4次fullB/B30及重启全部匹配；对应source1adac和results/b1_worker_reset_check_v2，411.49秒/RSS1352056KiB。独立JSON统计验证协议/4分片/预登记选场通过。额外NVML XML graphics采样5有效/3超时，A/B采样最大658/910MiB（不是连续峰值），日志b1_gpu_graphics_samples.json。真实批量仍运行，未正式seal。
+
+Task5启动超时经独立review发现大spec/Pipe及fork继承读端两反例，fixa0950e6/8976ae7各有真实RED/GREEN和scoped复审；round2通过，无新问题。A60实际capture全部完成，1915.21秒，runner1946.96秒/40493415bytes；B120与3smoke仍运行。物理来源树已持久化source tar并SHA校验，避免仅依赖无提交tree。根控制器一次远端shell引号错误未执行预期JSON注释，随后proper shell quoting重试成功，无production改变。
