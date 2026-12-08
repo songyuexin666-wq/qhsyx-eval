@@ -19,14 +19,23 @@ import uuid
 from c3_benchmark_suites import (condition_spec, digest, file_hash,
     observation_hash, validate_actual_resets, verify_protocol, verify_seal)
 
-SCHEMA = 'c3_default_task_solvability_qa_v2'
-REFERENCE_VERSION = 'ready_semantic_goals_v2'
+SCHEMA = 'c3_default_task_solvability_qa_v3'
+REFERENCE_VERSION = 'ready_goal_history_v3'
 PRIORITY_RULE = 'semantic_goal_first_stable_public_order'
 MAX_SEGMENTS = 64
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 RESET_KEYS = ('protocol_episode_id','scene_id','variant_id','episode_seed',
     'semantic_seed','interaction_failure_seed','condition_id','profile',
     'spawn_center_xyz','robot_spawns_xyz','initial_observation_sha256')
+
+
+def reference_identity(tie_seed):
+    if type(tie_seed) is not int or tie_seed<0:
+        raise ValueError('tie seed must be a nonnegative integer')
+    return dict(method='c3_task_solvability_reference.select_plan',
+        boundary='task_completion_aware_QA',tie_seed=tie_seed,
+        version=REFERENCE_VERSION,priority_rule=PRIORITY_RULE,
+        search_rule='frontier_failure_visit_tiebreak_v1',frontier_cell_m=0.2)
 
 
 def read(path):
@@ -196,12 +205,10 @@ def prepare(protocol, seal, output, tie_seed, source_commit=None, source_tree=No
         raise ValueError('batch output must remain inside protocol workspace')
     if output.exists() or any(p==output or output in p.parents or p in output.parents for p in protected):
         raise ValueError('batch output must be new and outside sealed artifacts')
-    if tie_seed<0: raise ValueError('tie seed must be nonnegative')
+    reference=reference_identity(tie_seed)
     source=source_identity(source_commit,source_tree)
     batch=dict(schema=SCHEMA,contract=identity,source=source,expected=rows,
-        reference=dict(method='HabitatObservedProvider.observed_teacher_plan',
-                       boundary='task_completion_aware_QA',tie_seed=tie_seed,
-                       version=REFERENCE_VERSION,priority_rule=PRIORITY_RULE),
+        reference=reference,
         maximum_segments=64,minimum_floor_coverage=.95,formal_ready=False)
     batch['batch_sha256']=digest(batch)
     output.mkdir(parents=True)
@@ -221,10 +228,7 @@ def load_batch(directory):
             source_identity(batch['source']['commit'],batch['source']['tree'])!=batch['source'] or
             batch['schema']!=SCHEMA or batch['maximum_segments']!=64 or
             batch['minimum_floor_coverage']!=.95 or batch['formal_ready'] is not False or
-            batch['reference']!={'method':'HabitatObservedProvider.observed_teacher_plan',
-                'boundary':'task_completion_aware_QA','tie_seed':batch['reference'].get('tie_seed'),
-                'version':REFERENCE_VERSION,'priority_rule':PRIORITY_RULE} or
-            type(batch['reference']['tie_seed']) is not int or batch['reference']['tie_seed']<0):
+            batch['reference']!=reference_identity(batch['reference'].get('tie_seed'))):
         raise ValueError('source/protocol/reference identity changed')
     return batch,specs
 
@@ -401,10 +405,13 @@ def reference_view(metadata, taskir, completed):
     return view,audit
 
 
-def select_reference(metadata, taskir, completed, *, seed, step):
-    from c3_dreamerv3_habitat_env import HabitatObservedProvider
+def select_reference(metadata, taskir, completed, *, seed, step, memory=None):
+    from c3_task_solvability_reference import select_plan
     view,audit=reference_view(metadata,taskir,completed)
-    slot=HabitatObservedProvider.observed_teacher_plan(view,seed=seed,step=step)
+    slot,exploration=select_plan(metadata,view,seed=seed,step=step,memory=memory)
+    audit['exploration']=exploration
+    audit['read_fields'] += ['boundary.hetero_graph.node_sets',
+        'boundary.hetero_graph.edge_sets','reference.own_selected_frontier_actions']
     return int(slot),audit
 
 
@@ -447,12 +454,13 @@ def run_episode(batch_dir, episode_id):
         obs=env.reset()
         summary['actual_reset']=actual_reset(env,spec,obs)
         compare_reset(assignment['expected_reset'],summary['actual_reset'])
+        reference_memory={}
         for step in range(MAX_SEGMENTS):
             if bool(obs['is_last']): raise ValueError('unexpected initial terminal boundary')
             env.boundary.validate()
             slot,audit=select_reference(env.boundary.metadata,assignment['variant']['taskir'],
                 env.provider.task_order.completed_task_ids,
-                seed=batch['reference']['tie_seed'],step=step)
+                seed=batch['reference']['tie_seed'],step=step,memory=reference_memory)
             selected=env.boundary.metadata['plan_menu'][slot]
             record=dict(step=step,selected_slot=slot,selected_plan=selected,
                 observation_sha256=observation_hash(obs),boundary_sha256=env.boundary.identity,

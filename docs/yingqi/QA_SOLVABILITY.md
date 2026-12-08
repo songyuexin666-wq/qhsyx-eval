@@ -2,28 +2,48 @@
 
 本阶段固定验证 A60 与 B default30；它只生成构造性见证或未解决记录。协议 v4、物理 seal、原始 95% 楼层覆盖、64 段上限、TaskIR、技能和奖励契约保持原样。成功参考轨迹可证明该固定任务起点有一条满足原始完成条件的轨迹；参考失败不证明任务不可能完成。`formal_ready=false`，现有 pending-only release qualification 不变。
 
-## 参考方法与信息边界
+## v3 参考方法与信息边界
 
-v2 仍调用原 `HabitatObservedProvider.observed_teacher_plan(seed, step)`，标签为 `task_completion_aware_QA`。仅在 QA facade 中派生稳定优先顺序：所有带 `semantic_goal` 的公开任务先于 coverage 等其余任务，两组内部均保留原 TaskIR 相对顺序。语义目标包含交互链上的巡检/导航，不只 OPEN/CLOSE 动作；实际 TaskIR/spec/protocol 不排序、不修改。helper 仍通过完成集合与公开 precedence 筛选 ready 任务，只在已交付合法菜单中选择；ready 目标没有合法 plan 时自然回退覆盖/探索，固定平局规则不变。实际调用接收最小 facade，字段只包括交付边界的 `plan_menu`、图的 `binding_contexts`，公开 TaskIR 顺序/precedence，以及用户在 2026-12-08 明确批准的 QA 专用 `task_order.completed_task_ids`。ready 从公开前驱和完成集合重建，并与每条交付绑定的 `precedence_ready` 核对。动作选择不读取模拟器位置、隐藏地图、未来结果、奖励或模型表现；奖励/覆盖及物理收据仅用于事后证据。
+v3 是用户批准的 QA 通用公开历史探索平局规则，入口为 `c3_task_solvability_reference.select_plan`，标签仍为 `task_completion_aware_QA`。QA facade 沿用 v2 的公开任务稳定分组：带 `semantic_goal` 的任务先于其余任务，每组内部保留 TaskIR 相对顺序。完成集合由获准的 QA-only `task_order.completed_task_ids` 提供；ready 从公开 precedence 重建，并核对交付 binding 的 `precedence_ready`。实际 TaskIR、native provider/helper、菜单、技能、奖励和正式模型输入均不改。
 
-额外完成状态确有必要：`world_state/bindings.py` 中 coverage 的 explore-patch 绑定完成后仍存在，而 `planning/hetero_graph.py` 的 task 特征没有 completed 位。空完成集合会改变原 helper 的行为。本 QA 不声称与正式模型拥有相同观测预算，也不改变正式模型输入。每次选择之前记录完成集合、ready、原始 `public_task_order`、派生 `reference_priority_order`、`reference_version=ready_semantic_goals_v2`、`priority_rule=semantic_goal_first_stable_public_order`、所读字段、交付图、选槽和完整 PlanAction。固定 tie seed 在整个批次相同；不得根据结果调种子或挑选多次尝试中的最好轨迹。
+合法候选和基础效用保持 v2：先找优先 ready 且未完成、具有交付 plan 的任务，再最大化 `(desired, frontier, moving, -other_interaction)`。只在这些基础效用相同的候选之间，依次最小化 frontier 控制的累计已知失败次数之和、累计已选尝试次数之和，最后使用原 `SHA256(seed|step|plan_id)` 字节顺序。无 memory 的调用与 v2 helper 等价；memory 不新增合法性门控，不永久排除坐标，也不能压过基础效用。
 
-## v2 身份与 v1 保留
+每 episode 显式创建一个空 memory，并在原64段循环的 `env.step` 之前选择和登记一次动作。仅 `ASSIGN_FRONTIER` 控制进入 memory。key 为 `[robot_id, source_task_id, frontier_floor, floor(x / 0.2), floor(y / 0.2)]`；floor 是包含负数的数学下取整，坐标/floor 来自经 control.binding_id 和 control.target_id 双重匹配的交付 frontier 节点。该 key 是公开空间桶，不能声称是原生地图 cell、patch lineage 或真实目标身份。patch/binding ID 更新不清除同桶记忆；不同 robot、任务和楼层分别计数。最多64×3个选中控制/key；乱序或重复推进会报错且不修改 memory。新 episode 清空状态。
 
-新批次 schema 为 `c3_default_task_solvability_qa_v2`，reference 在原 method/boundary/tie_seed 外增加 `version=ready_semantic_goals_v2` 和 `priority_rule=semantic_goal_first_stable_public_order`。prepare 写入该固定合同，load/run/resume/summarize 精确核对完整 reference 和 schema；即使重新计算 batch hash，也不得让 v2 源码解释旧 v1 批次。全部 90 身份统一使用同一新 source/reference/batch，不得逐集选用更优策略或替换旧失败。
+step s>0 仅检查上一步所选 frontier 控制的冻结 key，通过公开 `robot --has_history--> history` 边查该 robot 的唯一 `decision_tick_id == s` 行。唯一有效 failed=1/completed=0 行累计一次失败；completed=1/failed=0 不累计。缺失、旧 tick、迟到/未来 tick、重复/歧义行或没有明确状态均为 unknown，不能增加失败。不会取最新/max/JSON-last 行，不用零运动、进度/覆盖占位值、reward、receipt 或隐藏状态推断失败，也不声称失败原因。已选尝试无论结果是否 unknown 都只登记一次。OPEN/CLOSE/PICK/PLACE/PRESS、static、楼梯/elevator、KEEP/HOLD 都不受空间记忆惩罚；重复合法语义链仍由既有 ready/completed/precedence 判定。
 
-`W/results/task6_solvability_v1` 与冻结旧源码 `W/tmp/task6-source-aced0e2` 原样保留。旧 A 首例 6 段成功；旧 B `apt_0:t0:r0` 在 44 段以 `no_executable_plan` 未解决。B 的 step 1/2 各有 15 个合法 OPEN plan，但覆盖优先 reference 未选取；随后路线门控失败，后期语义绑定消失。该失败不是不可解证明，合法 OPEN 也不等于完整任务成功。v2 的物理预检与全90仍由根代理执行，新结果与旧尝试分别保留。
+选择输入限于交付 `plan_menu`、公开图的 binding_contexts/node_sets/edge_sets、公开 TaskIR、获准完成集合和自己的历史选择。`delivered_skill_state` 仍保存为证据，v3 selector 不补读 provider 位置、地图、原生 attempt memory、内部 lineage、未来或奖励。额外完成状态的原有必要性保持：coverage 的 explore-patch 绑定完成后仍可存在，task 图没有 completed 位。本 QA 不声称与正式模型具有相同观测预算。
+
+## v3 身份与旧结果保留
+
+新 schema 固定为 `c3_default_task_solvability_qa_v3`，完整 reference 恰为：
+
+```json
+{"method":"c3_task_solvability_reference.select_plan","boundary":"task_completion_aware_QA","tie_seed":20261208,"version":"ready_goal_history_v3","priority_rule":"semantic_goal_first_stable_public_order","search_rule":"frontier_failure_visit_tiebreak_v1","frontier_cell_m":0.2}
+```
+
+`tie_seed` 由 caller 显式提供且为非负整数，物理批次使用20261208。prepare 写入固定完整合同；load/run/resume/summarize 精确核对 schema、全部 reference 字段、source inventory、协议/seal 及90身份。即使重算 batch hash，旧 v1/v2、缺字段、多字段或规则漂移仍被拒绝，且不能创建 episode 输出。新的 reference 模块也被源码文件 inventory 绑定。
+
+`W/results/task6_solvability_v1`、冻结 v1 source `W/tmp/task6-source-aced0e2`、冻结 v2 source `W/tmp/task7-source-6cfc9d0` 与 v2完整90运行/结果保持原样。v2 A8194t0r1 的 unresolved 触发了用户对 v3 的单独批准，并非任务不可解证明。v3 只提供通用历史平局规则，不能保证探索完整或全部90可解；所有正常 unresolved 和异常仍按原分母保留，禁止每集改策略或选择更优版本结果。
+
+## 决策审计与独立重算
+
+每条 `decisions.jsonl` 继续保存 step、selected_slot、完整 selected_plan、delivered_graph、delivered_skill_state、边界哈希和 `task_state` 中的完成集合、ready、public_task_order、reference_priority_order、版本和所读字段。native 完整菜单在 `episode/runtime/.../observe_%06d/observation.json` 的 `plan_menu` 中。
+
+新增 `task_state.exploration` 保存 `search_rule`、`frontier_cell_m`、`tie_seed`、所选 `base_utility`、`memory_penalty=[failed_sum, attempt_sum]`、`selected_frontiers` 和 `history`。每个选中 frontier 项包含 key、attempts_before、failed_attempts_before。每个上一动作 history 项包含冻结 key、robot_id、expected_tick、observed_ticks、matching_rows、status=failed/completed/unknown 与 failure_flag=1/0/null。unknown 不提供失败原因。
+
+独立验证器可从空状态依次处理每条公开图的精确历史匹配，重建完整菜单的 v2资格/效用、memory平局和最终哈希，再登记选中控制。`state_digest_before` 位于本步历史归因后、选中尝试登记前；`state_digest_after` 位于登记后。摘要为规范对象的 SHA256：`{"next_step":s,"previous":[key...],"counts":[{"key":key,"attempts":n,"failed_attempts":f},...]}`；counts 按 key 的 tuple字典序排序，previous 按选中控制顺序。序列化使用 Python `json.dumps(sort_keys=True,separators=(',',':'),allow_nan=False)` 默认 ASCII转义、UTF-8 编码。登记后 next_step=s+1，previous 替换为本步选中 frontier key；此前 key 的累计计数保留。该摘要没有隐含 simulator 输入，重放测试在真实临时 JSON 文件上校验每步选槽和完整审计一致。
 
 ## 冻结与运行
 
-实现入口为 `graph_scorer/scripts/c3_task_solvability_qa.py`。根代理负责从已评审提交执行 `git archive`，在 W 内创建不可变独立源码目录；显式 SHA 参数是 archive 创建者提供的来源声明，脚本校验格式并绑定实际全部 Python/JSON/YAML/TOML 源文件 SHA-256。无 `.git` 时绝不向父目录搜索仓库。有 `.git` 时可省略来源参数，但源码必须已提交。每次逐集执行、恢复和汇总均重新验证源码字节、协议、seal 和完整预期身份。
+实现入口为 `graph_scorer/scripts/c3_task_solvability_qa.py`，选择器为相邻 `c3_task_solvability_reference.py`。根代理负责从已评审提交执行 `git archive`，在 W 内创建不可变独立源码目录；显式 SHA 参数是 archive 创建者提供的来源声明，脚本校验格式并绑定实际全部 Python/JSON/YAML/TOML 源文件 SHA-256。无 `.git` 时绝不向父目录搜索仓库。有 `.git` 时可省略来源参数，但源码必须已提交。每次逐集执行、恢复和汇总均重新验证源码字节、协议、seal 和完整预期身份。
 
 以下 `W` 是 `/home/aslam/workspaces/yingqi-ijcai2027-20261207`；`SRC`、`COMMIT`、`TREE` 由根代理归档步骤给定。环境应使用既有 Habitat Python，设置 `PYTHONDONTWRITEBYTECODE=1`、`TMPDIR=$W/tmp`、`XDG_CACHE_HOME=$W/tmp/cache`、三个数值库线程数为 1，`PYTHONPATH` 仅指向本次冻结源码的 graph_scorer、scripts、third_party/dreamerv3。所有输出必须位于 W。
 
 ```bash
 PY=/home/aslam/c3/bin/c3-habitat-python
 QA="$SRC/graph_scorer/scripts/c3_task_solvability_qa.py"
-BATCH="$W/results/task7_solvability_v2_<unique>"
+BATCH="$W/results/task8_solvability_v3_<unique>"
 "$PY" "$QA" prepare --protocol "$W/manifests/b1_protocol_v4" \
   --seal "$W/manifests/b1_physical_seal.json" --output "$BATCH" \
   --tie-seed 20261208 --source-commit "$COMMIT" --source-tree "$TREE"

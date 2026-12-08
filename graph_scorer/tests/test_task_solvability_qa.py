@@ -114,10 +114,11 @@ def delivered(cover_done=False):
     def binding(key, task, ready):
         x=[0.]*len(BINDING_FEATURE_LAYOUT)
         x[BINDING_FEATURE_LAYOUT.index('precedence_ready')]=float(ready)
-        return dict(binding_id=key,source_task_id=task,x=x)
+        return dict(binding_id=key,source_task_id=task,target_type='frontier',target_id='f',x=x)
     def plan(key, arm, binding):
-        return dict(plan_id=key,controls=[dict(arm=arm,binding_id=binding)])
-    return dict(hetero_graph=dict(binding_contexts=[binding('cover-b','cover',True),
+        return dict(plan_id=key,controls=[dict(robot_id='g1',arm=arm,binding_id=binding,target_id='f')])
+    return dict(hetero_graph=dict(node_sets=[dict(node_type='frontier',ids=['f'],x=[[.1,.1,1,1,1,0]]),
+        dict(node_type='robot',ids=['g1'],x=[[0,0]])],binding_contexts=[binding('cover-b','cover',True),
         binding('open-b','open',cover_done)]),plan_menu=[
             plan('cover-plan','ASSIGN_FRONTIER','cover-b'),
             plan('open-a','OPEN','open-b'),plan('open-b','OPEN','open-b')])
@@ -153,9 +154,10 @@ def batch_fixture(tmp_path,monkeypatch):
     row=qa.assignments(specs())[0]
     row['expected_reset']={'episode_seed':1}
     batch=dict(batch_sha256='batch',expected=[row],source={'commit':'a'*40},
-        contract={},reference=dict(method='HabitatObservedProvider.observed_teacher_plan',
-            boundary='task_completion_aware_QA',tie_seed=7,version='ready_semantic_goals_v2',
-            priority_rule='semantic_goal_first_stable_public_order'),formal_ready=False)
+        contract={},reference=dict(method='c3_task_solvability_reference.select_plan',
+            boundary='task_completion_aware_QA',tie_seed=7,version='ready_goal_history_v3',
+            priority_rule='semantic_goal_first_stable_public_order',
+        search_rule='frontier_failure_visit_tiebreak_v1',frontier_cell_m=0.2),formal_ready=False)
     monkeypatch.setattr(qa,'load_batch',lambda p:(batch,specs()))
     return batch,row
 
@@ -281,7 +283,7 @@ def test_ready_open_beats_coverage_without_mutating_public_inputs():
     assert (public,meta)==original
     assert audit['public_task_order']==['cover','open']
     assert audit['reference_priority_order']==['open','cover']
-    assert audit['reference_version']=='ready_semantic_goals_v2'
+    assert audit['reference_version']=='ready_goal_history_v3'
     assert audit['priority_rule']=='semantic_goal_first_stable_public_order'
     assert audit['completed_task_ids']==[]
 
@@ -300,14 +302,16 @@ def test_reference_preserves_open_inspect_close_dependencies(completed,missing,w
         dict(id='close',type='manipulate',semantic_goal={'operation':'close'})],
         precedence=[['open','inspect'],['inspect','close']])
     ready=dict(cover=True,open=True,inspect='open' in completed,close='inspect' in completed)
-    meta=dict(hetero_graph=dict(binding_contexts=[]),plan_menu=[])
+    meta=dict(hetero_graph=dict(binding_contexts=[],node_sets=[
+        dict(node_type='frontier',ids=['f'],x=[[.1,.1,1,1,1,0]]),
+        dict(node_type='robot',ids=['g1'],x=[[0,0]])]),plan_menu=[])
     for key,arm in [('cover','ASSIGN_FRONTIER'),('open','OPEN'),
                     ('inspect','ASSIGN_STATIC'),('close','CLOSE')]:
         x=[0.]*len(BINDING_FEATURE_LAYOUT)
         x[BINDING_FEATURE_LAYOUT.index('precedence_ready')]=float(ready[key])
         meta['hetero_graph']['binding_contexts'].append(dict(
-            binding_id=key,source_task_id=key,x=x))
-        meta['plan_menu'].append(dict(plan_id=key,controls=[dict(arm=arm,binding_id=key)]))
+            binding_id=key,source_task_id=key,target_type='frontier',target_id='f',x=x))
+        meta['plan_menu'].append(dict(plan_id=key,controls=[dict(robot_id='g1',arm=arm,binding_id=key,target_id='f')]))
     # A missing legal inspection plan must not make a dependent CLOSE ready.
     meta['plan_menu']=[p for p in meta['plan_menu'] if p['plan_id']!=missing]
     slot,audit=qa.select_reference(meta,public,completed,seed=7,step=len(completed))
@@ -354,22 +358,29 @@ def prepared_batch(tmp_path,monkeypatch):
     return directory,batch
 
 
-def test_prepare_load_binds_v2_reference_and_all90(tmp_path,monkeypatch):
+def test_prepare_load_binds_v3_reference_and_all90(tmp_path,monkeypatch):
     directory,batch=prepared_batch(tmp_path,monkeypatch)
-    assert batch['schema']=='c3_default_task_solvability_qa_v2'
-    assert batch['reference']==dict(method='HabitatObservedProvider.observed_teacher_plan',
-        boundary='task_completion_aware_QA',tie_seed=7,version='ready_semantic_goals_v2',
-        priority_rule='semantic_goal_first_stable_public_order')
+    assert batch['schema']=='c3_default_task_solvability_qa_v3'
+    assert batch['reference']==dict(method='c3_task_solvability_reference.select_plan',
+        boundary='task_completion_aware_QA',tie_seed=7,version='ready_goal_history_v3',
+        priority_rule='semantic_goal_first_stable_public_order',
+        search_rule='frontier_failure_visit_tiebreak_v1',frontier_cell_m=0.2)
     assert len(qa.load_batch(directory)[0]['expected'])==90
 
 
-@pytest.mark.parametrize('damage',['v1','version','rule','method','extra'])
+@pytest.mark.parametrize('damage',['v1','v2','version','rule','method','extra','search','cell','missing'])
 def test_load_rejects_rehashed_reference_drift(tmp_path,monkeypatch,damage):
     directory,batch=prepared_batch(tmp_path,monkeypatch)
     if damage=='v1':
         batch['schema']='c3_default_task_solvability_qa_v1'
         batch['reference'].pop('version',None)
         batch['reference'].pop('priority_rule',None)
+    elif damage=='v2':
+        batch['schema']='c3_default_task_solvability_qa_v2'
+        batch['reference']['version']='ready_semantic_goals_v2'
+    elif damage=='search':batch['reference']['search_rule']='other'
+    elif damage=='cell':batch['reference']['frontier_cell_m']=0.4
+    elif damage=='missing':batch['reference'].pop('search_rule')
     elif damage=='version':batch['reference']['version']='old'
     elif damage=='rule':batch['reference']['priority_rule']='coverage_first'
     elif damage=='method':batch['reference']['method']='other'
@@ -379,7 +390,9 @@ def test_load_rejects_rehashed_reference_drift(tmp_path,monkeypatch,damage):
     with pytest.raises(ValueError,match='identity changed'):qa.load_batch(directory)
     with pytest.raises(ValueError,match='identity changed'):
         qa.run_episode(directory,batch['expected'][0]['protocol_episode_id'])
+    with pytest.raises(ValueError,match='identity changed'):qa.summarize(directory)
     assert not (directory/'episodes').exists()
+    assert not list(directory.glob('inventory_*.json'))
 
 
 
@@ -397,3 +410,18 @@ def test_simultaneously_ready_goals_keep_public_relative_order():
     slot,audit=qa.select_reference(meta,public,[],seed=7,step=1)
     assert meta['plan_menu'][slot]['plan_id']=='inspect-plan'
     assert audit['reference_priority_order']==['inspect','open','cover']
+
+
+def test_actual_source_inventory_includes_new_reference_module():
+    source=qa.source_identity('a'*40,'b'*40)
+    name='graph_scorer/scripts/c3_task_solvability_reference.py'
+    assert source['files'][name]==qa.file_hash(qa.SOURCE_ROOT/name)
+
+
+@pytest.mark.parametrize('seed',[True,-1,1.5,'20261208',None])
+def test_prepare_rejects_noninteger_or_negative_seed_before_output(tmp_path,monkeypatch,seed):
+    directory,_=prepared_batch(tmp_path,monkeypatch)
+    new=tmp_path/'invalid'
+    with pytest.raises(ValueError,match='tie seed'):
+        qa.prepare(tmp_path/'manifests'/'protocol',tmp_path/'manifests'/'seal.json',new,seed)
+    assert not new.exists()
