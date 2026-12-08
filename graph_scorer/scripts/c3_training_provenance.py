@@ -192,8 +192,11 @@ def verify_replay_inventory(run):
         if (row['sha256'] != sha256(path) or row['bytes'] != path.stat().st_size
                 or row['rows'] != int(count)):
             raise ValueError('Replay inventory chunk hash/count mismatch')
-        with np.load(path, allow_pickle=False) as archive:
-            if len(archive['stepid']) != int(count):
+        import zipfile
+        from c3_holdout_audit import _array_shape
+        with zipfile.ZipFile(path) as archive:
+            shape = _array_shape(archive, 'stepid')
+            if not shape or shape[0] != int(count):
                 raise ValueError('Replay inventory row count mismatch')
         present.add(uuid); successors.add(successor)
     tails = set()

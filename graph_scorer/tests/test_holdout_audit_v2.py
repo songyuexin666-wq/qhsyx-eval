@@ -104,11 +104,11 @@ class HoldoutAuditV2Tests(unittest.TestCase):
                     'generator':generator, 'source_datasets':[],
                     'episodes':[{'file':episode.name, 'sha256':hashlib.sha256(episode.read_bytes()).hexdigest()}]}
         if generator['kind'] == 'model':
+            from c3_evaluation_contract import pin_checkpoint
+            from c3_training_provenance import teacher_generator
             run = Path(generator['source_run'])
-            metadata['source_checkpoint_agent_sha256'] = hashlib.sha256(
-                (run/'ckpt'/'step1'/'agent.pkl').read_bytes()).hexdigest()
-            metadata['source_checkpoint_config_sha256'] = hashlib.sha256(
-                (run/'config.yaml').read_bytes()).hexdigest()
+            (run/'ckpt'/'step1'/'done').write_text('done')
+            metadata.update(teacher_generator(pin_checkpoint(run, teacher, 'step1')))
         (teacher/'manifest.json').write_text(json.dumps(metadata))
         return teacher
 
@@ -172,7 +172,9 @@ class HoldoutAuditV2Tests(unittest.TestCase):
             'manifest_sha256':hashlib.sha256((teacher/'manifest.json').read_bytes()).hexdigest()}]
         (run/'lineage.json').write_text(json.dumps(lineage))
         finalize()
-        (generator/'ckpt'/'step1'/'agent.pkl').write_bytes(b'modified')
+        snapshot = teacher/'checkpoint_snapshot'/'step1'/'agent.pkl'
+        snapshot.chmod(0o644)
+        snapshot.write_bytes(b'modified')
         with self.assertRaisesRegex(ValueError, 'teacher generator checkpoint hash mismatch'):
             validate_independence(json.loads((dataset/'manifest.json').read_text()))
 

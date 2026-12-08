@@ -292,6 +292,8 @@ def prepare(args):
     train_scenes = {row['scene_id']:row for row in _scene_pool(formal_spec)}
     spec_sha = file_sha256(args.worker_spec)
     source = args.source_run.resolve()
+    from train_c3_dreamerv3_official import ensure_menu_contract
+    ensure_menu_contract(source, require_existing=True)
     bc_enabled = args.teacher_bc_scale > 0
     if bc_enabled:
         _validate_bc_source_provenance(source)
@@ -386,6 +388,7 @@ def prepare(args):
     from dreamerv3.main import make_replay
 
     output.mkdir(parents=True)
+    shutil.copy2(source / 'menu_contract.json', output / 'menu_contract.json')
     shutil.copytree(source / 'ckpt', output / 'ckpt')
     if args.mode == 'mixed' and (source / 'reset_history.jsonl').exists():
         shutil.copy2(source / 'reset_history.jsonl', output / 'reset_history.jsonl')

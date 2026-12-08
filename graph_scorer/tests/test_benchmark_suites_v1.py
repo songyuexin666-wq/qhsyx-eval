@@ -264,10 +264,27 @@ def test_audit_view_finalize_keeps_common_bytes(tmp_path):
     case=HoldoutAuditV2Tests()
     try:
         root,dataset,replay,run,ts,hs,_=case.fixture()
-        protocol=tmp_path/'protocol'; protocol.mkdir()
-        manifest=dict(schema='c3_b1_suite_protocol_v1',files={})
-        manifest['protocol_sha256']=digest(manifest)
-        write_json(protocol/'protocol.json',manifest)
+        from test_benchmark_release_review import protocol_dataset
+        original_episode=(dataset/'episode.npz').read_bytes()
+        protocol,dataset,hs=protocol_dataset(tmp_path)
+        held=json.loads((protocol/'suite_A.json').read_text())
+        for scene in held['worker_scenes']:
+            scene['scene']=str(root/'hold.glb')
+        write_json(protocol/'suite_A.json',held)
+        hs=protocol/'suite_A.json'
+        protocol_doc=json.loads((protocol/'protocol.json').read_text())
+        protocol_doc.pop('protocol_sha256')
+        protocol_doc['files']['suite_A.json']=file_hash(hs)
+        protocol_doc['protocol_sha256']=digest(protocol_doc)
+        write_json(protocol/'protocol.json',protocol_doc)
+        common=json.loads((dataset/'manifest.json').read_text())
+        common.pop('frozen_sha256')
+        common['worker_spec_sha256']=file_hash(hs)
+        for episode in common['episodes']:
+            (dataset/episode['file']).write_bytes(original_episode)
+            episode['sha256']=file_hash(dataset/episode['file'])
+        common['frozen_sha256']=digest(common)
+        write_json(dataset/'manifest.json',common)
         before={p.name:file_hash(p) for p in dataset.iterdir()}
         view=tmp_path/'run_view'
         audit_view(dataset,view,protocol)
@@ -276,9 +293,9 @@ def test_audit_view_finalize_keeps_common_bytes(tmp_path):
         assert result['independence']['status']=='verified'
         assert {p.name:file_hash(p) for p in dataset.iterdir()}==before
         assert file_hash(view/'manifest.json')!=before['manifest.json']
-        assert file_hash(view/'episode.npz')==before['episode.npz']
-        (view/'episode.npz').write_bytes(b'tampered view')
-        assert file_hash(dataset/'episode.npz')==before['episode.npz']
+        assert file_hash(view/'episode_0.npz')==before['episode_0.npz']
+        (view/'episode_0.npz').write_bytes(b'tampered view')
+        assert file_hash(dataset/'episode_0.npz')==before['episode_0.npz']
     finally:
         case.doCleanups()
 

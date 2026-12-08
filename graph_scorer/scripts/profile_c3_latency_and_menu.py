@@ -28,7 +28,7 @@ import numpy as np
 from graph_scorer.c3.planning.action_space import (
     MENU_CONTRACT_VERSION, enumerate_legal_plans, rank_plan_menu)
 from graph_scorer.c3.planning.contracts import (
-    BindingKind, PlanningSnapshot, RequestArm, RobotCapability, RouteFacts, SpatialBindingV3)
+    INTERACTION_REQUEST_ARMS, BindingKind, PlanningSnapshot, RequestArm, RobotCapability, RouteFacts, SpatialBindingV3)
 from graph_scorer.c3.planning.candidate_semantics import tensorize_semantic_candidates
 
 
@@ -93,6 +93,42 @@ def menu_coverage(snapshot, capacities, *, max_candidates=None, max_atoms_per_ro
             k_pruning_missed_count=(len(pruned_ids - selected) if selected is not None else None),
             k_pruning_miss_fraction=(len(pruned_ids - selected) / len(pruned_ids)
                                      if selected is not None else None))
+    bindings = {b.binding_id: b for b in snapshot.bindings}
+    definitions = dict(
+        interaction=('any member requests an interaction arm',
+                     lambda p: any(m.request_arm in INTERACTION_REQUEST_ARMS for m in p.members)),
+        joint=('more than one non-HOLD member', lambda p: len(p.members) > 1),
+        coalition=('any member uses a binding requiring a coalition',
+                   lambda p: any(bindings[m.binding_id].coalition_required for m in p.members)))
+    def loss(denominator, selected, *, complete):
+        if not complete:
+            return dict(missed_count=None, miss_fraction=None, status='unknown_denominator')
+        if selected is None:
+            return dict(missed_count=None, miss_fraction=None, status='unknown_selection')
+        missed = len(denominator - selected)
+        return dict(missed_count=missed,
+            miss_fraction=missed / len(denominator) if denominator else None,
+            status='known' if denominator else 'empty_denominator')
+    groups = {}
+    for name, (definition, predicate) in definitions.items():
+        full_group = {p.plan_id for p in full.plans if predicate(p)}
+        pruned_group = {p.plan_id for p in pruned.plans if predicate(p)}
+        atom = loss(full_group, pruned_group if pruned.complete else None, complete=full.complete)
+        per_k = {}
+        for k in capacities:
+            selected = ({p.plan_id for p in ranked[:k] if predicate(p)}
+                        if ranked is not None else None)
+            k_loss = loss(pruned_group, selected, complete=pruned.complete)
+            full_loss = loss(full_group, selected, complete=full.complete)
+            per_k[str(k)] = dict(selected_count=len(selected) if selected is not None else None,
+                **{'k_pruning_' + key: value for key, value in k_loss.items()},
+                full_miss_fraction=full_loss['miss_fraction'],
+                full_missed_count=full_loss['missed_count'], full_status=full_loss['status'])
+        groups[name] = dict(definition=definition, groups_may_overlap=True,
+            full_count=len(full_group) if full.complete else None,
+            pruned_count=len(pruned_group) if pruned.complete else None,
+            full_observed_count=len(full_group), pruned_observed_count=len(pruned_group),
+            **{'atom_pruning_' + key: value for key, value in atom.items()}, by_k=per_k)
     return dict(menu_contract_version=MENU_CONTRACT_VERSION,
         full_set_complete=full.complete, full_set_total=full.total_candidates,
         full_set_retained_count=len(full.plans), full_set_observed_count=full.observed_candidates,
@@ -101,7 +137,7 @@ def menu_coverage(snapshot, capacities, *, max_candidates=None, max_atoms_per_ro
         max_atoms_per_robot=max_atoms_per_robot, max_candidates=max_candidates,
         atom_pruning_missed_count=len(full_ids - pruned_ids) if known else None,
         atom_pruning_miss_fraction=len(full_ids - pruned_ids) / len(full_ids) if known else None,
-        by_k=by_k)
+        by_k=by_k, groups=groups)
 
 
 def cpu_fixture():

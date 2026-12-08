@@ -51,12 +51,69 @@ def normalized_trajectory_fingerprint(arrays):
     return 'c3_trajectory_v3:' + digest.hexdigest()
 
 
-def replay_contains_trajectory(root, arrays, *, terminal_successors=()):
-    """Find a frozen logical trajectory along Replay successor chains.
+def _array_shape(archive, name):
+    """Read only an NPY header, including for large mutable RSSM caches."""
+    with archive.open(name + '.npy') as stream:
+        version = np.lib.format.read_magic(stream)
+        if version == (1, 0):
+            shape, _, dtype = np.lib.format.read_array_header_1_0(stream)
+        elif version == (2, 0):
+            shape, _, dtype = np.lib.format.read_array_header_2_0(stream)
+        else:
+            raise ValueError('unsupported Replay NPY version')
+    if dtype.hasobject:
+        raise ValueError('object Replay arrays are unsupported')
+    return shape
 
-    Only one chunk plus the frozen row digests are resident at any time.
+
+def replay_contains_trajectories(root, trajectories, *, terminal_successors=(), inspect_chunk=None):
+    """Match a batch using one streaming scan of each linked Replay root.
+
+    Retain only frozen row digests, one chunk's immutable arrays, and one bounded
+    row window per schema. Nothing persists across audits. The final action is
+    not executed, so its value is excluded only from each needle's last row.
     """
+    from collections import deque
     from pathlib import Path
+
+    def row_digest(values, fields, index, *, include_action=True):
+        digest = hashlib.sha256()
+        for name in fields:
+            if name == 'plan' and not include_action:
+                continue
+            row = np.asarray(values[name][index])
+            header = json.dumps([name, row.dtype.str, list(row.shape)],
+                                separators=(',', ':')).encode()
+            digest.update(len(header).to_bytes(8, 'big'))
+            digest.update(header)
+            digest.update(row.tobytes())
+        return digest.digest()
+
+    groups, matched = {}, []
+    for arrays in trajectories:
+        expected = {}
+        for key in arrays:
+            name = key.removeprefix('obs__').removeprefix('extra__')
+            if name in _STORAGE_FIELDS or name in _MUTABLE_CACHE_FIELDS:
+                continue
+            if name in expected:
+                raise ValueError('duplicate logical field')
+            expected[name] = np.asarray(arrays[key])
+        normalized_trajectory_fingerprint(expected)
+        fields = tuple(sorted(expected))
+        schema = tuple((k, expected[k].dtype.str, expected[k].shape[1:]) for k in fields)
+        group = groups.setdefault(schema, dict(fields=fields, last={}, width=0))
+        length = len(expected['plan'])
+        prefix = tuple(row_digest(expected, fields, i) for i in range(length - 1))
+        last = row_digest(expected, fields, length - 1, include_action=False)
+        group['last'].setdefault(last, []).append((len(matched), prefix))
+        group['width'] = max(group['width'], length)
+        matched.append(False)
+    # Do not keep the final raw frozen episode alive throughout the Replay scan.
+    del trajectories
+    if not matched:
+        raise ValueError('at least one frozen trajectory is required')
+    del arrays, expected
 
     root = Path(root)
     files = sorted(root.rglob('*.npz')) if root.is_dir() else [root]
@@ -73,34 +130,6 @@ def replay_contains_trajectory(root, arrays, *, terminal_successors=()):
             raise ValueError('duplicate or empty replay chunk')
         chunks[uid] = (path, count)
         successors[uid] = successor
-
-    expected = {}
-    for name, value in arrays.items():
-        name = name.removeprefix('obs__').removeprefix('extra__')
-        if name in _STORAGE_FIELDS or name in _MUTABLE_CACHE_FIELDS:
-            continue
-        if name in expected:
-            raise ValueError('duplicate logical field')
-        expected[name] = np.asarray(value)
-    normalized_trajectory_fingerprint(expected)
-    fields = sorted(expected)
-
-    def row_digest(values, index, *, include_action=True):
-        digest = hashlib.sha256()
-        for name in fields:
-            if name == 'plan' and not include_action:
-                continue
-            row = np.asarray(values[name][index])
-            header = json.dumps([name, row.dtype.str, list(row.shape)],
-                                separators=(',', ':')).encode()
-            digest.update(len(header).to_bytes(8, 'big'))
-            digest.update(header)
-            digest.update(row.tobytes())
-        return digest.digest()
-
-    needle = [row_digest(expected, i) for i in range(len(expected['plan']) - 1)]
-    last_row = row_digest(expected, len(expected['plan']) - 1, include_action=False)
-
     incoming = set()
     for successor in successors.values():
         if successor in chunks:
@@ -111,9 +140,8 @@ def replay_contains_trajectory(root, arrays, *, terminal_successors=()):
             raise ValueError('missing replay successor')
     visited = set()
     for first in sorted(set(chunks) - incoming):
-        from collections import deque
+        windows = {schema: deque(maxlen=group['width']) for schema, group in groups.items()}
         uid = first
-        window = deque(maxlen=len(needle) + 1)
         while uid in chunks:
             if uid in visited:
                 raise ValueError('cyclic replay chunks')
@@ -121,25 +149,41 @@ def replay_contains_trajectory(root, arrays, *, terminal_successors=()):
             path, count = chunks[uid]
             try:
                 with np.load(path, allow_pickle=False) as archive:
-                    all_values = {name: archive[name] for name in archive.files}
-                    if any(value.ndim == 0 or len(value) != count for value in all_values.values()):
-                        raise ValueError('invalid replay array length')
-                    values = {name: all_values[name] for name in fields}
-                    if any(len(value) != count for value in values.values()):
-                        raise ValueError('replay chunk length mismatch')
-                    for i in range(count):
-                        window.append((row_digest(values, i),
-                                       row_digest(values, i, include_action=False)))
-                        if (len(window) == len(needle) + 1
-                                and [row[0] for row in list(window)[:-1]] == needle
-                                and window[-1][1] == last_row):
-                            return True
+                    if len(archive.files) != len(set(archive.files)):
+                        raise ValueError('duplicate Replay array')
+                    for name in archive.files:
+                        shape = _array_shape(archive.zip, name)
+                        if not shape or shape[0] != count:
+                            raise ValueError('invalid replay array length')
+                    # Cache contents are mutable and excluded by the field contract.
+                    values = {name: archive[name] for name in archive.files
+                              if name not in _MUTABLE_CACHE_FIELDS}
+                    if inspect_chunk is not None:
+                        inspect_chunk(path, values)
+                    for schema, group in groups.items():
+                        fields, window = group['fields'], windows[schema]
+                        if not set(fields) <= values.keys():
+                            raise ValueError('replay lacks comparable observation fields')
+                        for i in range(count):
+                            window.append(row_digest(values, fields, i))
+                            last = row_digest(values, fields, i, include_action=False)
+                            for index, prefix in group['last'].get(last, ()):
+                                if len(window) >= len(prefix) + 1:
+                                    prior = tuple(window)[:-1]
+                                    if (not prefix or prior[-len(prefix):] == prefix):
+                                        matched[index] = True
+                    del values
             except (OSError, KeyError, TypeError, zipfile.BadZipFile) as exc:
                 raise ValueError(f'invalid replay chunk: {path}') from exc
             uid = successors[uid]
     if len(visited) != len(chunks):
         raise ValueError('cyclic replay chunks')
-    return False
+    return matched
+
+
+def replay_contains_trajectory(root, arrays, *, terminal_successors=()):
+    return replay_contains_trajectories(root, [arrays],
+                                       terminal_successors=terminal_successors)[0]
 
 
 def _json(path):
@@ -377,6 +421,8 @@ def _scene_identity(row):
     return name, str(scene), geometry, dependencies
 
 def _effective_pool(spec):
+    if spec.get('qualification') == 'contract_test_only':
+        raise ValueError('contract-test fixture cannot establish physical independence')
     from train_c3_dreamerv3_official import _scene_pool
     pool = _scene_pool(spec)
     if not pool:
@@ -611,24 +657,38 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             if not raw_run:
                 raise ValueError('teacher generator source run missing')
             generator_run = Path(raw_run).resolve()
-            latest = generator_run / 'ckpt' / 'latest'
-            try:
-                checkpoint = latest.read_text().strip()
-            except OSError as exc:
-                raise ValueError('teacher generator checkpoint missing') from exc
-            if not checkpoint or Path(checkpoint).name != checkpoint:
+            # The teacher owns the checkpoint it actually used. Source training
+            # may advance latest or evict this save without changing that input.
+            from c3_evaluation_contract import verify_checkpoint
+            record_path = path / 'checkpoint_snapshot' / 'record.json'
+            record = _json(record_path)
+            checkpoint = generator.get('source_checkpoint')
+            if (not isinstance(checkpoint, str) or not checkpoint
+                    or Path(checkpoint).name != checkpoint or checkpoint in ('.', '..')):
                 raise ValueError('teacher generator checkpoint identity unsafe')
-            if (generator.get('source_checkpoint') is not None
-                    and generator['source_checkpoint'] != checkpoint):
-                raise ValueError('teacher generator checkpoint identity mismatch')
-            agent = generator_run / 'ckpt' / checkpoint / 'agent.pkl'
-            config = generator_run / 'config.yaml'
-            if (_file_hash(agent) != metadata.get('source_checkpoint_agent_sha256')
-                    or _file_hash(config) != metadata.get('source_checkpoint_config_sha256')):
+            snapshot = path / 'checkpoint_snapshot' / checkpoint
+            config = path / 'checkpoint_snapshot' / 'config.yaml'
+            if any(item.is_symlink() for item in
+                   (record_path.parent, record_path, snapshot, config)):
+                raise ValueError('teacher checkpoint snapshot must be owned regular files')
+            if (record.get('id') != checkpoint
+                    or record.get('source_run') != str(generator_run)
+                    or record.get('path') != str(snapshot)
+                    or record.get('config_path') != str(config)
+                    or record.get('source_agent_path') != str(generator_run / 'ckpt' / checkpoint / 'agent.pkl')
+                    or record.get('source_config_path') != str(generator_run / 'config.yaml')):
+                raise ValueError('teacher checkpoint snapshot/source identity mismatch')
+            if (record.get('agent_sha256') != metadata.get('source_checkpoint_agent_sha256')
+                    or record.get('config_sha256') != metadata.get('source_checkpoint_config_sha256')):
                 raise ValueError('teacher generator checkpoint hash mismatch')
-            evidence[str(latest)] = _file_hash(latest)
-            evidence[str(agent)] = _file_hash(agent)
+            try:
+                verify_checkpoint(record)
+            except (KeyError, OSError, ValueError, TypeError) as exc:
+                raise ValueError('teacher generator checkpoint hash mismatch') from exc
+            evidence[str(record_path)] = _file_hash(record_path)
             evidence[str(config)] = _file_hash(config)
+            for file in snapshot.iterdir():
+                evidence[str(file)] = _file_hash(file)
             add_run(generator_run)
         else:
             raise ValueError('unknown teacher generator kind')
@@ -815,6 +875,7 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             scene_layouts[path] = hashlib.sha256(json.dumps(
                 _json(path), sort_keys=True, separators=(',', ':'),
                 ensure_ascii=False).encode()).hexdigest()
+    reset_views = {}
     if scope == 'scene_disjoint':
         for a in hold_ids:
             for b in train_ids:
@@ -850,26 +911,7 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
                     raise ValueError('training reset current view missing from history')
             except (KeyError, TypeError, json.JSONDecodeError) as exc:
                 raise ValueError('invalid training reset history') from exc
-            observed = set()
-            replay_chunks = sorted((run / 'replay').rglob('*.npz'))
-            if not replay_chunks:
-                raise ValueError('training reset replay missing')
-            for chunk in replay_chunks:
-                try:
-                    with np.load(chunk, allow_pickle=False) as archive:
-                        first = np.asarray(archive['is_first'])
-                        ids = np.asarray(archive['stepid'])
-                        if first.ndim != 1 or ids.shape != (len(first), 20) or ids.dtype != np.uint8:
-                            raise ValueError('invalid replay reset flags/stepid')
-                        for index in np.flatnonzero(first):
-                            key = ids[index].tobytes().hex()
-                            if key in observed:
-                                raise ValueError('duplicate Replay reset stepid')
-                            observed.add(key)
-                except (OSError, KeyError, zipfile.BadZipFile) as exc:
-                    raise ValueError('invalid replay reset evidence') from exc
-            if observed != set(current):
-                raise ValueError('training reset identity coverage incomplete')
+            reset_views[run] = set(current)
             run_spec = _json(run / 'integration.json')['worker_spec']
             run_scenes = {str(row['scene_id']): _scene_identity(row)[2]
                           for row in _effective_pool(run_spec)}
@@ -930,7 +972,7 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
                             or not ({'candidates', 'candidatevalid'} <= arrays.keys()
                                     or {'candidate_semantics', 'candidate_valid'} <= arrays.keys())):
                         raise ValueError('teacher physical action evidence missing')
-                    replay_fields = set(archive.files) - _STORAGE_FIELDS - _MUTABLE_CACHE_FIELDS
+                    replay_fields = set(archive) - _STORAGE_FIELDS - _MUTABLE_CACHE_FIELDS
                     if set(fields) != replay_fields:
                         raise ValueError('teacher replay fields cannot be verified')
                     count = len(arrays['plan'])
@@ -968,24 +1010,37 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
         for file in files:
             if file.suffix.lower() == '.json':
                 _json(file)
-            elif file.suffix.lower() == '.npz':
-                try:
-                    with np.load(file, allow_pickle=False) as archive:
-                        if ('teacher_mask' in archive.files
-                                and np.asarray(archive['teacher_mask']).astype(bool).any()):
-                            owners = [run for run in seen_runs
-                                      if replay == run/'replay' or run/'replay' in replay.parents]
-                            if not owners or any(not run_datasets[run] for run in owners):
-                                raise ValueError('teacher replay rows lack dataset provenance')
-                            validate_teacher_rows(archive, owners)
-                except (OSError, zipfile.BadZipFile) as exc:
-                    raise ValueError('invalid replay file') from exc
             evidence[str(file)] = _file_hash(file)
             replay_files_checked += 1
-        for row in rows:
-            with np.load(dataset / row['file'], allow_pickle=False) as frozen:
-                if replay_contains_trajectory(replay, frozen, terminal_successors=allowed_tails):
-                    raise ValueError('holdout trajectory occurs in training replay')
+        owners = [run for run in seen_runs
+                  if replay == run / 'replay' or run / 'replay' in replay.parents]
+        observed_resets = set()
+        def inspect_chunk(path, arrays):
+            if 'teacher_mask' in arrays and np.asarray(arrays['teacher_mask']).astype(bool).any():
+                if not owners or any(not run_datasets[run] for run in owners):
+                    raise ValueError('teacher replay rows lack dataset provenance')
+                validate_teacher_rows(arrays, owners)
+            if scope == 'task_disjoint' and any(replay == run / 'replay' for run in owners):
+                first, ids = arrays['is_first'], arrays['stepid']
+                if first.ndim != 1 or ids.shape != (len(first), 20) or ids.dtype != np.uint8:
+                    raise ValueError('invalid replay reset flags/stepid')
+                for index in np.flatnonzero(first):
+                    key = ids[index].tobytes().hex()
+                    if key in observed_resets:
+                        raise ValueError('duplicate Replay reset stepid')
+                    observed_resets.add(key)
+        def frozen_episodes():
+            for row in rows:
+                with np.load(dataset / row['file'], allow_pickle=False) as frozen:
+                    yield frozen
+        matches = replay_contains_trajectories(replay, frozen_episodes(),
+            terminal_successors=allowed_tails, inspect_chunk=inspect_chunk)
+        for run in owners:
+            if run in reset_views and replay == run / 'replay':
+                if observed_resets != reset_views[run]:
+                    raise ValueError('training reset identity coverage incomplete')
+        if any(matches):
+            raise ValueError('holdout trajectory occurs in training replay')
     return dict(schema='c3_independence_audit_v2', status='verified', scope=scope,
                 replay_field_contract=REPLAY_FIELD_CONTRACT,
                 dataset=str(dataset), training_spec=str(training_spec),

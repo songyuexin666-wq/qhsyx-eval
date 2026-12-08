@@ -85,13 +85,29 @@ capture只取初始状态，记录actualseeds/noise/poses/C1hash，不是scoredr
 
 source-tree指directcapture来源；worker树需在单独执行/资源记录绑定，再加--evidence。seal只表示前瞻物理协议，不产生正式独立性或模型分数。
 
-## 正式运行（依赖团队新产物）
+## 正式运行（依赖任务可解性验收与团队新产物）
+
+当前任务可解性尚未验收。独立资格记录 $W/manifests/b1_release_qualification.json
+绑定原 protocol/seal 的身份及文件 hash，task_solvability=pending、formal_ready=false。
+180 次实际 reset 和 3 条 smoke 不能替代全部任务的可解性验收。
+验收办法仍待用户确认，不使用学习模型成绩筛选，也不改变默认技能、reward、
+95% coverage 或 64 段条件。若验收不合格，应按预登记候选顺序生成新协议版本；
+不得修改旧封套、删失败或缩分母。
+
+v1 资格记录仅支持 pending，不支持改字段自动晋级 accepted。后续需要获批方法、
+可复现原始验收证据及有证据约束的新版本资格合同。以下正式运行和正式汇总块均
+先执行 check-release，失败即退出；当前预期拒绝，后续命令是待验收后使用的交接模板。
 
 玥鑫负责新scratch训练/新teacher，瑞鸿负责正式forecastadapter/forecasting。RUN、TRAIN_SEED、TEACHER、TEACHER_SPEC必须是真实完成的新产物；多teacher重复两个选项，无teacher删去这两个选项。以下接口尚未执行，不能使用旧5k或占位数据通过审计。
 
-A执行一次N=60，scope=scene_disjoint；B按四条件各30，scope=task_disjoint。B120共同协议保持120分母，四份不当独立场景。采集只执行一次，各模型共享COMMON；随后每模型创建独立VIEW，Task1仅修改VIEW/manifest.json。audit-view复制manifest和NPZ、写common_identity.json，不hardlink共享可改文件。
+A执行一次N=60，scope=scene_disjoint；B按四条件各30，scope=task_disjoint。B120共同协议保持120分母，四份不当独立场景。采集只执行一次，各模型共享COMMON；随后每模型创建独立VIEW，Task1仅修改VIEW/manifest.json。audit-view先验证dataset与协议A或B合法分片的spec hash、精确episode身份/配额及assignment，
+再复制manifest和NPZ并写common_identity.json；状态仍为pending_per_run_finalize。
+这项关联检查不构成独立性证明。
 
 ```bash
+"$L" graph_scorer/scripts/c3_benchmark_suites.py check-release \
+  --protocol "$P" --seal "$W/manifests/b1_physical_seal.json" \
+  --qualification "$W/manifests/b1_release_qualification.json" || exit 1
 for CONDITION in default miss delay interaction_failure; do
   NAME="B_$CONDITION"
   SPEC="$W/manifests/b1_condition_specs/$NAME.json"
@@ -99,7 +115,7 @@ for CONDITION in default miss delay interaction_failure; do
   VIEW="$W/results/$(basename "$RUN")_$NAME"
   "$L" graph_scorer/scripts/evaluate_c3_world_model.py collect \
     --worker-python "$H" --worker-spec "$SPEC" --output "$COMMON" \
-    --episodes 30 --max-segments 64 --burnin 0 --seed 20261208
+    --episodes 30 --max-segments 64 --burnin 1 --seed 20261208
   "$L" graph_scorer/scripts/c3_benchmark_suites.py audit-view \
     --protocol "$P" --dataset "$COMMON" --output "$VIEW"
   "$L" graph_scorer/scripts/prepare_c3_independent_holdout.py \
@@ -114,13 +130,18 @@ for CONDITION in default miss delay interaction_failure; do
 done
 ```
 
+burnin=1使第一段即可选择observed-priority，初始观测仍取NPZ第0行；不得放宽到0。legacy forecast仍要求固定8-prefix，本semantic交接模板不宣称兼容任意legacy checkpoint。
+
 A同流程，NAME=A、SPEC="$P/suite_A.json"、episodes60、scope scene_disjoint。第二个模型从已存在COMMON开始audit-view，不重复collect。common episode bytes/seed/protocol_episode_id不变；每run audit identity可变化。C1强制实际initialobs重放一致，失败不允许删除后缩分母。
 
-forecast待瑞鸿接入semantic checkpoint后逐条件用 `evaluate_c3_world_model.py score --run "$RUN" --dataset "$VIEW" --output ... --platform cuda --independence-scope task_disjoint --require-independent`，A改scene_disjoint。保持prior-only、H20未来不posterior修正，完整root/horizon/count。
+forecast待瑞鸿接入semantic checkpoint后逐条件用 `evaluate_c3_world_model.py score --run "$RUN" --dataset "$VIEW" --output ... --batch-size 2 --platform cuda --independence-scope task_disjoint --require-independent`，A改scene_disjoint。保持prior-only、H20未来不posterior修正，完整root/horizon/count。
 
 四条件closed-loop统一汇总（校验120唯一身份及单checkpoint，保留原metrics/condition/pair，所有失败留在分母）：
 
 ```bash
+"$L" graph_scorer/scripts/c3_benchmark_suites.py check-release \
+  --protocol "$P" --seal "$W/manifests/b1_physical_seal.json" \
+  --qualification "$W/manifests/b1_release_qualification.json" || exit 1
 export W P RUN
 "$L" - <<'PY'
 import hashlib,json,os
@@ -183,7 +204,7 @@ frozen tree1adac9da3ea3ca5e04a3abe5b7eba34970c99c0e 的真实 learner父进程/H
 
 Task5 fix round2为新WorkerEnv创建独立session/进程组，PGID等于worker launcher PID。启动发送取消先对本端duplex Pipe的dup socket执行shutdown，再TERM/KILL并回收仅该worker组，覆盖fork后代持读端及忽略TERM。外层强制取消采集/训练时，不能假定只杀训练父PG会连带新worker PG；应跟踪自有worker PID/PGID或调用WorkerEnv.close。测试的outer deadline兜底已按准确PG清理。旧冻结树的directcapture/真实worker证据保留原来源，不声称已在此修复树重跑GPU。CPU正常小/大spec生命周期与4种启动失败反例均通过；详细RED/GREEN见task-5-report.md Fix round2。
 
-## 物理验收已完成（2026-12-08 12:50）
+## 实际 reset 与 smoke 证据已完成，任务可解性待验收（2026-12-08 12:50）
 
 A60/B120全部实际reset成功；B30组四条件物理姿态完全配对，每scene/task均3个不同实际三机起点。3条Suite-A新semantic observed-priority smoke是5/64/64段，任务完成1/3，后两条episode_horizon；覆盖95.017%/81.855%/91.379%，没有删失败或改变分母。三条并不覆盖全部场景/任务的可解性，更不是LIFT新模型分数。独立核验实际初始状态与A捕获一致，逐段weighted reward与gamma=.997折扣重算一致，raw时间/能耗/碰撞统计保留。
 

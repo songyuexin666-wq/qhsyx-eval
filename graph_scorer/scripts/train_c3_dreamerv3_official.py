@@ -39,7 +39,7 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def ensure_menu_contract(logdir):
+def ensure_menu_contract(logdir, *, require_existing=False):
     """Fail before loading Replay/checkpoints whose slots predate this menu."""
     from graph_scorer.c3.planning.action_space import MENU_CONTRACT_VERSION
     root = Path(logdir)
@@ -48,7 +48,7 @@ def ensure_menu_contract(logdir):
     if path.exists():
         if json.loads(path.read_text()) != contract:
             raise ValueError('menu contract mismatch; start a new run with new Replay')
-    elif any(p.is_file() for name in ('replay', 'ckpt') for p in (root / name).rglob('*')):
+    elif require_existing or any(p.is_file() for name in ('replay', 'ckpt') for p in (root / name).rglob('*')):
         raise ValueError('existing Replay/checkpoint lacks menu contract; legacy slots cannot be reused')
     else:
         path.write_text(json.dumps(contract, indent=2) + '\n')
@@ -78,6 +78,15 @@ def write_or_verify_manifest(path, manifest):
                         'min_teacher_rows_per_update'):
                 if key in saved['teacher_bc']:
                     current['teacher_bc'][key] = saved['teacher_bc'][key]
+        # The v2 ordering already had this tier; only its description was
+        # incomplete. Permit exactly this wording correction on the same menu.
+        old_priority = 'interaction_coverage_then_target_diversity_then_actual_route_distance'
+        new_priority = 'interaction_coverage_then_bounded_atomic_treatment_then_target_diversity_then_actual_route_distance'
+        if (saved.get('menu_contract_version') == current.get('menu_contract_version')
+                == 'strict_legal_diverse_menu_v2'
+                and saved.get('action_proposal', {}).get('priority') == old_priority
+                and current.get('action_proposal', {}).get('priority') == new_priority):
+            saved['action_proposal']['priority'] = new_priority
         if saved != current:
             raise ValueError('resume experiment contract differs from saved manifest')
         return
@@ -1103,6 +1112,27 @@ def same_spaces(left, right):
         and np.array_equal(left[k].high, right[k].high) for k in left)
 
 
+def replay_callback(replay, workers, logdir, *, qualification, preserve_teacher_mask):
+    """Use actual reset evidence only for qualified physical workers."""
+    import numpy as np
+    from c3_training_provenance import add_replay_row
+    if qualification not in ('habitat_observed_exploration', 'contract_test_only'):
+        raise ValueError('unknown replay worker qualification')
+    def add_replay(row, worker):
+        if preserve_teacher_mask:
+            row = dict(row, teacher_mask=np.bool_(False))
+        if qualification == 'contract_test_only':
+            replay.add(row, worker)
+            return
+        metadata = dict(workers[worker].worker_info)
+        metadata.update(metadata.get('scene_assignment') or {})
+        # Actual physical positions override any requested assignment pose.
+        metadata.update({key:workers[worker].worker_info.get(key)
+                         for key in ('spawn_center_xyz', 'robot_spawns_xyz')})
+        add_replay_row(replay, row, worker, run=logdir, reset=metadata)
+    return add_replay
+
+
 def train(args):
     # Configure before importing JAX or any upstream module. CUDA cannot silently
     # fall back to CPU, and leave GPU memory available for Habitat renderers.
@@ -1112,30 +1142,9 @@ def train(args):
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
     spec = json.loads(Path(args.worker_spec).read_text())
     logdir = Path(args.logdir).resolve()
-    frozen_holdout = (verify_frozen_holdout(
-        args.frozen_holdout, args.seed, logdir, spec,
-        required_scope=args.independence_scope)
-        if args.frozen_holdout else None)
-    upstream = verify_upstream(args.upstream)
-    sys.path.insert(0, str(upstream))
-    import elements
-    import embodied
-    import numpy as np
-    import portal
-    from ruamel.yaml import YAML
-    from c3_dreamerv3_graph_agent import create_graph_agent as Agent
-    from c3_dreamerv3_parallel import ParallelHabitatDriver
-    from graph_scorer.c3.world_model.agentic_skills import (
-        GLOBAL_SKILL_ORDER, ROBOT_PROFILES)
-    from dreamerv3.main import make_replay, make_stream
-
     logdir.mkdir(parents=True, exist_ok=True)
-    ensure_menu_contract(logdir)
-    from c3_training_provenance import (freeze_worker_spec, ensure_lineage,
-        import_scratch_teachers, add_replay_row)
+    from c3_training_provenance import freeze_worker_spec
     datasets = getattr(args, 'teacher_dataset', ())
-    resuming = (logdir / 'ckpt' / 'latest').exists()
-    ensure_lineage(logdir, datasets)
     semantic_set = getattr(args, 'actor_type', 'legacy_actor') == 'semantic_set'
     if args.slot_id_ablation and (not semantic_set or args.action_input != 'semantic_action_v2'):
         raise ValueError('slot_id_ablation requires semantic_set + semantic_action_v2')
@@ -1154,6 +1163,27 @@ def train(args):
         raise ValueError('worker spec must explicitly identify its qualification')
     if spec['qualification'] == 'contract_test_only' and not args.allow_contract_test:
         raise ValueError('test fixture is not a Habitat experiment; pass --allow-contract-test explicitly')
+    frozen_holdout = (verify_frozen_holdout(
+        args.frozen_holdout, args.seed, logdir, spec,
+        required_scope=args.independence_scope)
+        if args.frozen_holdout else None)
+    upstream = verify_upstream(args.upstream)
+    sys.path.insert(0, str(upstream))
+    import elements
+    import embodied
+    import numpy as np
+    import portal
+    from ruamel.yaml import YAML
+    from c3_dreamerv3_graph_agent import create_graph_agent as Agent
+    from c3_dreamerv3_parallel import ParallelHabitatDriver
+    from graph_scorer.c3.world_model.agentic_skills import (
+        GLOBAL_SKILL_ORDER, ROBOT_PROFILES)
+    from dreamerv3.main import make_replay, make_stream
+
+    ensure_menu_contract(logdir)
+    from c3_training_provenance import ensure_lineage, import_scratch_teachers
+    resuming = (logdir / 'ckpt' / 'latest').exists()
+    ensure_lineage(logdir, datasets)
     configs = YAML(typ='safe').load((upstream / 'dreamerv3/configs.yaml').read_text())
     teacher_controls = resolve_teacher_controls(
         getattr(args, "teacher_sampling_enabled", None), args.teacher_bc_scale,
@@ -1259,7 +1289,7 @@ def train(args):
                             'frontier_min_cluster_size',2)),
                         rgbd_pixel_stride=int(spec.get('kwargs',{}).get(
                             'rgbd_pixel_stride',4)),
-                        priority='interaction_coverage_then_target_diversity_then_actual_route_distance',
+                        priority='interaction_coverage_then_bounded_atomic_treatment_then_target_diversity_then_actual_route_distance',
                         hard_legality_authority='PlanningSnapshot',
                         frontier_endpoint_observation='face_patch_and_four_rgbd_views_3p6_seconds',
                         frontier_approach_tolerance_m=.6,
@@ -1416,18 +1446,8 @@ def train(args):
                 raise
         driver.on_step(check_data)
         driver.on_step(lambda row, worker: step.increment())
-        def add_replay(row, worker):
-            if preserve_teacher_mask:
-                # This is training-only metadata. Copy the transition so the
-                # environment observation and the actor policy ABI stay fixed.
-                row = dict(row, teacher_mask=np.bool_(False))
-            metadata = dict(workers[worker].worker_info)
-            metadata.update(metadata.get('scene_assignment') or {})
-            # Actual physical positions override any requested assignment pose.
-            metadata.update({key:workers[worker].worker_info.get(key)
-                             for key in ('spawn_center_xyz', 'robot_spawns_xyz')})
-            add_replay_row(replay, row, worker, run=logdir, reset=metadata)
-        driver.on_step(add_replay)
+        driver.on_step(replay_callback(replay, workers, logdir,
+            qualification=spec['qualification'], preserve_teacher_mask=preserve_teacher_mask))
         stream = iter(agent.stream(make_stream(config, replay, 'train')))
         carry = [agent.init_train(config.batch_size)]
         scheduler = TrainRatioScheduler(train_ratio, batch_steps)

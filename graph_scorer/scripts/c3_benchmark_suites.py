@@ -367,6 +367,35 @@ def audit_view(dataset, output, protocol):
         raise ValueError('audit view must be a new independent directory')
     manifest=_load_manifest(dataset)
     rows,_=_episode_rows(dataset,manifest)
+    protocol=Path(protocol).resolve()
+    if not {'suite_A.json','suite_B.json'} <= seal['files'].keys():
+        raise ValueError('protocol suite specs are not bound')
+    a_spec=json.loads((protocol/'suite_A.json').read_text())
+    b_spec=json.loads((protocol/'suite_B.json').read_text())
+    candidates=[('A','default',a_spec,file_hash(protocol/'suite_A.json'),60)]
+    shards={c:condition_spec(b_spec,c) for c in PROFILES}
+    validate_condition_shards(b_spec,shards)
+    for condition,spec in shards.items():
+        # Match the exact bytes emitted by export_conditions/write_json.
+        spec_hash=hashlib.sha256((json.dumps(spec,indent=2,ensure_ascii=False)+'\n').encode()).hexdigest()
+        candidates.append(('B',condition,spec,spec_hash,30))
+    matches=[item for item in candidates if item[3]==manifest.get('worker_spec_sha256')]
+    if len(matches)!=1:
+        raise ValueError('dataset worker spec is not a protocol A or B condition spec')
+    suite,condition,spec,spec_hash,quota=matches[0]
+    assignments=[(scene,v) for scene in spec['worker_scenes'] for v in scene['task_variants']]
+    expected={v['protocol_episode_id']:(scene,v) for scene,v in assignments}
+    identities=[row.get('protocol_episode_id') for row in rows]
+    if (len(assignments)!=quota or len(expected)!=quota or len(rows)!=quota
+            or len(set(identities))!=quota or set(identities)!=set(expected)):
+        raise ValueError('dataset protocol episode set/quota mismatch')
+    for row in rows:
+        scene,v=expected[row['protocol_episode_id']]
+        wanted=dict(scene_id=scene['scene_id'],variant_id=v['variant_id'],
+            episode_seed=v['reset_seed'],condition_id=v['condition_id'],
+            semantic_seed=v['semantic_seed'],interaction_failure_seed=v['interaction_failure_seed'])
+        if any(row.get(key)!=value for key,value in wanted.items()):
+            raise ValueError('dataset protocol episode assignment mismatch')
     output.mkdir(parents=True)
     for row in rows:
         target=output/row['file']; target.parent.mkdir(parents=True,exist_ok=True)
@@ -374,7 +403,9 @@ def audit_view(dataset, output, protocol):
     shutil.copy2(dataset/'manifest.json',output/'manifest.json')
     write_json(output/'common_identity.json',dict(protocol_sha256=seal['protocol_sha256'],
         common_manifest_sha256=file_hash(dataset/'manifest.json'),
-        common_dataset=str(dataset),episode_files={r['file']:r['sha256'] for r in rows}))
+        common_dataset=str(dataset),episode_files={r['file']:r['sha256'] for r in rows},
+        suite=suite,condition=condition,worker_spec_sha256=spec_hash,episode_count=quota,
+        status='pending_per_run_finalize'))
     return dict(dataset=str(output),status='pending_per_run_finalize')
 
 def condition_spec(spec, condition):
@@ -549,6 +580,49 @@ def verify_seal(path):
         raise ValueError('seal or bound evidence changed')
     return result
 
+
+def _pending_release_record(protocol, seal_path):
+    protocol,seal_path=Path(protocol).resolve(),Path(seal_path).resolve()
+    manifest=verify_protocol(protocol)
+    physical=verify_seal(seal_path)
+    if (physical.get('schema')!='c3_b1_prospective_seal_v1'
+            or physical.get('protocol_sha256')!=manifest['protocol_sha256']
+            or Path(physical['protocol_path']).resolve()!=protocol):
+        raise ValueError('release seal does not belong to protocol')
+    return dict(schema='c3_b1_release_qualification_v1',
+        protocol_path=str(protocol),protocol_sha256=manifest['protocol_sha256'],
+        protocol_file_sha256=file_hash(protocol/'protocol.json'),
+        seal_path=str(seal_path),seal_sha256=physical['seal_sha256'],
+        seal_file_sha256=file_hash(seal_path),task_solvability='pending',formal_ready=False,
+        acceptance_method=None,solvability_evidence=None)
+
+
+def create_release_qualification(protocol, seal_path, output):
+    """v1 only records pending acceptance; it cannot authorize formal release."""
+    output=Path(output).resolve()
+    if output.exists() or Path(protocol).resolve() in output.parents:
+        raise ValueError('qualification output must be new and outside protocol')
+    result=_pending_release_record(protocol,seal_path)
+    result['qualification_sha256']=digest(result)
+    output.parent.mkdir(parents=True,exist_ok=True)
+    write_json(output,result)
+    return result
+
+
+def verify_release_qualification(path, protocol, seal_path, *, require_formal=False):
+    result=json.loads(Path(path).read_text())
+    body=deepcopy(result);expected=body.pop('qualification_sha256',None)
+    if digest(body)!=expected:
+        raise ValueError('release qualification hash mismatch')
+    # Exact v1 contract deliberately has no accepted/true shortcut. A future
+    # approved acceptance method needs its evidence-backed, versioned contract.
+    if body!=_pending_release_record(protocol,seal_path):
+        raise ValueError('release qualification v1 must remain pending and bound to protocol/seal')
+    if require_formal:
+        raise ValueError('task solvability acceptance pending; formal release is blocked')
+    return result
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     commands=p.add_subparsers(dest='command',required=True)
@@ -577,6 +651,13 @@ def main():
     q=commands.add_parser('export-conditions')
     q.add_argument('--protocol',type=Path,required=True)
     q.add_argument('--output',type=Path,required=True)
+    q=commands.add_parser('create-release-qualification')
+    for name in ('protocol','seal','output'):
+        q.add_argument('--'+name,type=Path,required=True)
+    for name in ('verify-release-qualification','check-release'):
+        q=commands.add_parser(name)
+        for field in ('qualification','protocol','seal'):
+            q.add_argument('--'+field,type=Path,required=True)
     q=commands.add_parser('audit-view')
     for name in ('dataset','output','protocol'):
         q.add_argument('--'+name,type=Path,required=True)
@@ -595,6 +676,11 @@ def main():
         result=check_shard_reset(a.protocol,a.output)
     elif a.command=='export-conditions':
         result=export_conditions(a.protocol,a.output)
+    elif a.command=='create-release-qualification':
+        result=create_release_qualification(a.protocol,a.seal,a.output)
+    elif a.command in ('verify-release-qualification','check-release'):
+        result=verify_release_qualification(a.qualification,a.protocol,a.seal,
+                                           require_formal=a.command=='check-release')
     elif a.command=='audit-view':
         result=audit_view(a.dataset,a.output,a.protocol)
     else:
