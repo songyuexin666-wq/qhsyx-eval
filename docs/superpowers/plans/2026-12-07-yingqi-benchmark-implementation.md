@@ -80,12 +80,17 @@
 
 ### Task 6: user-approved default-condition solvability evidence and acceptance integration
 Added 2026-12-08 after final whole-branch review. Full exact requirements live in this plan's SDD/task-6-brief.md. BASE454d6a0. This is new user-approved evidence work.
-- [ ] Add standalone prepare/run-episode/summarize QA harness and tests, immutable source/reference/90 identity contract, per-episode ledgers/receipts and safe validated resume.
-- [ ] Reference may read existing TaskIR completion status (explicit user approval), public task order and delivered legal menu/state; save extra completion state eachdecision. No hidden positions/maps/futureoutcomes or formal model input change.
-- [ ] Apply breaker-carried N1 minimal canonical Replay owner mapping and real alias parity regressions; preserve original454 final-review failure record.
-- [ ] Focused tests, commit, independent Task6 spec/quality review of complete Task6diff (including N1), covering final tests. No second final whole-branch review/fix wave.
+- [x] Add standalone prepare/run-episode/summarize QA harness and tests, immutable source/reference/90 identity contract, per-episode ledgers/receipts and safe validated resume.
+- [x] Reference may read existing TaskIR completion status (explicit user approval), public task order and delivered legal menu/state; save extra completion state eachdecision. No hidden positions/maps/futureoutcomes or formal model input change.
+- [x] Apply breaker-carried N1 minimal canonical Replay owner mapping and real alias parity regressions; preserve original454 final-review failure record.
+- [x] Focused tests, commit, independent Task6 spec/quality review of complete Task6diff (including N1), covering final tests. No second final whole-branch review/fix wave.
 - [ ] Freeze reviewed source, preflight A/B one each, then run A60+Bdefault30 at original64/95%, preserving failures and exact initial hashes/poses.
 - [ ] Independently validate all90 expected/actual identities, action/receipt/terminal evidence and completion. Keep unresolved reference failures distinct from impossibility.
 - [ ] Preserve old protocol/seal; pending-only qualification remains unless a separately reviewed evidence-consuming accepted version is justified. If no complete solvability proof, report remaining cases honestly.
 
 Preflight conflicts resolved: original graph omits coverage-completed, so user explicitly permits QA-only taskcompletion awareness; this is not a same-information-budget model performance baseline. User approved dedicated QA. No change to default environment skills, reward or success criterion. All output remains isolated workspace. N1 is load-bearing actualaudit bug; O1 source-latest fork advancement limitation is documented deferred.
+
+### Task 7: approved ready-goal-first QA reference v2
+User explicitly approved after v1 B preflight. Exact requirements SDD/task-7-brief.md. Implement minimal explicit QA priority and schema/reference version, preserve original TaskIR/defaults/old90batch; focused RED/GREEN, capture logs, independent task review, fresh fixed-source batch/preflight then all90. Close known incomplete-directory-symlink Minor with one regression. No native model/skill/menu/release changes.
+
+Task7 code complete: 96c1d5a..6cfc9d0, independent task-7-review.md spec compliant/quality Approved; 47 Habitat and 29 learner tests passed (17 learner dependency skips covered in Habitat). Frozen v2 source/batch prepared; A+B preflight running. Physical full90 acceptance remains Task6 open.

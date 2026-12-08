@@ -1,6 +1,6 @@
 # 执行判断记录
 
-按progress.md原始顺序保留全部21项判断，含用户明确选择。前17项为既有判断，第18项为最终审查修复的发布门禁边界，第19项为用户明确确认的QA信息边界，20–21项为最终复审breaker处置。源ledger与全部review报告保留在本独立工作区。
+按progress.md原始顺序保留全部23项判断，含用户明确选择。前17项为既有判断，第18项为最终审查修复的发布门禁边界，第19项为用户明确确认的QA信息边界，20–21项为最终复审breaker处置。源ledger与全部review报告保留在本独立工作区。
 
 1. Ruling: Split baseline/test verification by installed capability; learner pytest uses workspace-only copied pure-Python tools and excludes only the PyTorch integration file, which runs in Habitat. No shared env changes. unittest discovery alone missed pytest functions and failed12 imports, so it is not whole-suite evidence.
 
@@ -86,3 +86,11 @@
 21. Ruling: final scoped O1 is an existing fork source-advancement limitation outside its fixdiff. Defer pinned-fork enhancement, document source latest/checkpoint must remain stable; this does not block independent physicalQA.
 
    若判断不适用或有误：源run继续训练或删除旧checkpoint将使fork审计拒绝，正式消费者需保留源或另做固定谱系增强，不能绕过审计。
+
+22. Ruling: defer Task6 incomplete-root symlink hardening (review Minor). Actualbatch uses fresh ordinary directories; independentverification rejects anysymlink. Such input can only count operationalerror, not witnesssuccess.
+
+   若判断不适用或有误：人为别名中断目录可能混入无关文件；独立验收须拒绝，不能称为成功见证。
+
+23. Ruling (explicit user choice): v2 QA reference prioritizes ready interaction/task-specific goals before coverage, under a fixed declared rule for all90. Preserve v1 attempts and actual TaskIR/defaultskills/reward/64/95, freshsource/batch.
+
+   若判断不适用或有误：新优先级仍可能无法找到可解见证；失败仍待解决，不挑最好样本，不据此宣称不可解。
