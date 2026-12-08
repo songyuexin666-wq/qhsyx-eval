@@ -73,6 +73,7 @@ class NoisySimulatorSemanticSensor:
         return dict(
             global_track_id=str(target['target_id']),
             canonical_label=str(target['label']),
+            target_kind=str(target['kind']),
             pose_xy=(float(point[0]+noise[0]),float(point[2]+noise[1])),
             confidence=confidence,
             first_capture_time=(float(capture_time) if first_capture_time is None

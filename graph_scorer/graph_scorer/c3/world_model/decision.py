@@ -41,7 +41,8 @@ class ObservedDecisionBuilder:
                route_facts_builder, incumbent_controls, tracks=(), associations=(),
                room_hypotheses=(), stair_portals=(), semantic_revision=0, frames=None,
                frontier_floor=0, frontier_min_cluster_size=8,
-               pair_link_evidence=None, completed_task_ids=None):
+               pair_link_evidence=None, completed_task_ids=None,
+               static_hints=()):
         result = self.cycle.run(information_cutoff=information_cutoff, grid=grid,
             resolution_m=resolution_m, origin_xy=origin_xy, map_revision=map_revision,
             robot_rows=robot_rows, mission=self.parse_result.mission,
@@ -51,7 +52,8 @@ class ObservedDecisionBuilder:
             associations=associations,room_hypotheses=room_hypotheses,
             stair_portals=stair_portals,frontier_floor=frontier_floor,
             frontier_min_cluster_size=frontier_min_cluster_size,
-            semantic_revision=semantic_revision,frames=frames)
+            semantic_revision=semantic_revision,frames=frames,
+            static_hints=static_hints)
         if pair_link_evidence is not None:
             result['pair_link_evidence'] = tuple(
                 dict(row) for row in pair_link_evidence)

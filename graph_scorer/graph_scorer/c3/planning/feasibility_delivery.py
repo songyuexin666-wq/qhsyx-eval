@@ -12,10 +12,11 @@ from .canonical import canonical_bytes, sha256_hex
 from .contracts import RequestArm
 from .feasibility_contract import Boundary, Fact, FactSource, INTERACTION_SKILLS
 from .feasibility_adapter import EvidenceBook, adapt_snapshot
+from .closed_door_gate import add_closed_door_fact
 
 
 SOURCES_SCHEMA = 'm2_planning_source_receipt_v2'
-DELIVERY_SCHEMA = 'm2_delivered_source_receipts_v2'
+DELIVERY_SCHEMA = 'm2_delivered_source_receipts_v3'
 
 
 def capture_planning_sources(snapshot, *, mission, perception_capabilities,
@@ -69,7 +70,7 @@ def _required_interaction_checks(skill, state):
     return []
 
 
-def delivered_condition_frame(observed, decision, *, step):
+def delivered_condition_frame(observed, decision, *, step, include_task_goals=False):
     """Convert *current already delivered* data into conditions and receipts.
 
     Source receipts are returned for persistence alongside M2 Replay records.
@@ -97,6 +98,7 @@ def delivered_condition_frame(observed, decision, *, step):
     if map_revision!=snapshot.revision:
         raise ValueError('map and planning revision differ')
     cycle=decision.cycle_result
+    gate_states=cycle.get('closed_door_route_admission_v1',{})
     tracks={t.global_track_id:t for t in cycle['semantic_belief'].tracks}
     patches={p.patch_id:p for p in cycle.get('frontier_patches',())}
     source_bindings={row['binding_id']:row for row in source['compiled_bindings']}
@@ -113,11 +115,33 @@ def delivered_condition_frame(observed, decision, *, step):
         reservations=snapshot.reservations,incumbent_controls=snapshot.incumbent_controls,
         semantic_tracks=list(tracks.values()))
     observation_receipt['frontier_patches']=[p.canonical() for p in patches.values()]
+    observation_receipt['typed_semantics']=meta.get('typed_semantics')
+    observation_receipt['route_blockage_certificates']=cycle.get('route_blockage_certificates',())
     # A coordinate contract is required before matching exact frontier cells.
     map_geometry=(observed.tensors['map_geometry'].tolist()
                   if hasattr(observed,'tensors') and 'map_geometry' in observed.tensors else None)
     observation_receipt['map_geometry']=map_geometry
     obs_sha=sha256_hex(observation_receipt)
+    typed=meta.get('typed_semantics')
+    if typed is not None and typed.get('schema')!='delivered_noisy_semantic_type_v1':
+        raise ValueError('unknown typed semantic evidence schema')
+    type_rows={r['target_id']:r for r in typed['rows']} if typed else {}
+    blockage={}
+    for cert in cycle.get('route_blockage_certificates',()):
+        body={k:v for k,v in cert.items() if k!='certificate_sha256'}
+        telemetry=next((r for r in cycle['robot_snapshot'].robots if r[0]==cert['robot_id']),None)
+        route_row=next((r for r in snapshot.robot_binding_routes
+                       if (r.robot_id,r.binding_id)==(cert['robot_id'],cert['binding_id'])),None)
+        if (sha256_hex(body)!=cert['certificate_sha256']
+                or cert['map_evidence_id']!=map_id or cert['map_revision']!=map_revision
+                or cert['scope']!='no_admissible_route_within_delivered_map_window'
+                or cert['unknown_cells_relaxed_to_free'] is not True
+                or cert['grid_sha256']!=sha256_hex(observed.tensors['occupancy'])
+                or telemetry is None or route_row is None
+                or tuple(cert['start_xy'])!=(float(telemetry[2]),float(telemetry[3]))
+                or cert['required_clearance_m']!=route_row.route.required_clearance_m):
+            raise ValueError('invalid delivered route blockage certificate')
+        blockage[cert['robot_id'],cert['binding_id']]=cert
     compiler_sha=decision.condition_sources['receipt_sha256']
     facts=[]
     def add(path,value,kind,scope,digest):
@@ -165,6 +189,10 @@ def delivered_condition_frame(observed, decision, *, step):
         # That is absence of a witness, not a measured clearance blocker.
         if route.path_cells and route.world_waypoints_xy:
             add(prefix+('clearance',),[route.clearance_m,route.required_clearance_m],O,'route_admission',obs_sha)
+        elif (row.robot_id,row.binding_id) in blockage:
+            add(prefix+('observed_blockage_clear',),False,FactSource.RULE,'route_admission',obs_sha)
+        if route.world_waypoints_xy:
+            add_closed_door_fact(facts,prefix,gate_states.get((row.robot_id,row.binding_id)),boundary,obs_sha)
     mission=source['mission']; tasks={t['task_id']:t for t in mission['subtasks']}
     completed=source['completed_task_ids']
     context_receipts={}; operator_receipts={}
@@ -172,37 +200,46 @@ def delivered_condition_frame(observed, decision, *, step):
         bp=('binding',binding.binding_id); compiled=source_bindings[binding.binding_id]
         if (compiled['task_id'],compiled['predicate_id'])!=(binding.source_task_id,binding.completion_predicate_id):
             raise ValueError('compiler task identity mismatch')
-        track=tracks.get(binding.target_id)
-        if track is not None and binding.semantic_track is not None:
-            if (track.global_track_id!=binding.semantic_track.track_id
-                    or track.track_version!=binding.semantic_track.version):
-                raise ValueError('track lineage does not match delivered snapshot')
-            first=float(track.first_capture_time)
-            if not math.isfinite(first) or first<0 or first>cutoff:
-                raise ValueError('invalid delivered track generation')
+        declared_static=binding.conflict_key.startswith('static_hint:')
+        if declared_static:
             add(bp+('entity_identity',),dict(target_id=binding.target_id,
-                identity=track.global_track_id,generation=int(round(first*1000000))),O,'target_identity',obs_sha)
-        elif binding.target_id in patches and map_geometry is not None:
-            patch=patches[binding.target_id]
-            if patch.cells_xy:
-                # Existing lineage uses nearest-centroid matching. For this
-                # acceptance use exact unchanged delivered cell regions only:
-                # splits, merges and moved frontiers receive different keys.
-                identity='frontier-exact-region:'+sha256_hex(dict(
-                    cells=tuple(sorted(patch.cells_xy)),floor=patch.floor,map_geometry=map_geometry))
+                identity=binding.target_id,generation=0),FactSource.COMPILER,'declared_target_identity',compiler_sha)
+        else:
+            track=tracks.get(binding.target_id)
+            if track is not None and binding.semantic_track is not None:
+                if (track.global_track_id!=binding.semantic_track.track_id
+                        or track.track_version!=binding.semantic_track.version):
+                    raise ValueError('track lineage does not match delivered snapshot')
+                first=float(track.first_capture_time)
+                if not math.isfinite(first) or first<0 or first>cutoff:
+                    raise ValueError('invalid delivered track generation')
                 add(bp+('entity_identity',),dict(target_id=binding.target_id,
-                    identity=identity,generation=0),O,'target_identity',obs_sha)
-        params={}; complete=True
-        if binding.request_arm==RequestArm.PLACE:
-            held=sorted(set(state['held_by'].values()))
-            complete=len(held)==1 and binding.target_id in visible
-            if complete: params=dict(object_identity=held[0],destination_identity=binding.target_id)
-        parameter_value=dict(complete=complete,values=params)
-        context_receipt=dict(schema='m2_compiled_context_parameters_v1',
-            compiler_sha256=compiler_sha,observation_sha256=obs_sha,
-            binding_id=binding.binding_id,parameters=parameter_value)
-        context_receipts[binding.binding_id]=context_receipt
-        add(bp+('parameters',),parameter_value,C,'context_parameters',sha256_hex(context_receipt))
+                    identity=track.global_track_id,generation=int(round(first*1000000))),O,'target_identity',obs_sha)
+            elif binding.target_id in patches and map_geometry is not None:
+                patch=patches[binding.target_id]
+                if patch.cells_xy:
+                    # Existing lineage uses nearest-centroid matching. For this
+                    # acceptance use exact unchanged delivered cell regions only:
+                    # splits, merges and moved frontiers receive different keys.
+                    identity='frontier-exact-region:'+sha256_hex(dict(
+                        cells=tuple(sorted(patch.cells_xy)),floor=patch.floor,map_geometry=map_geometry))
+                    add(bp+('entity_identity',),dict(target_id=binding.target_id,
+                        identity=identity,generation=0),O,'target_identity',obs_sha)
+        if declared_static:
+            add(bp+('parameters',),dict(complete=True,values={}),
+                FactSource.COMPILER,'context_parameters',compiler_sha)
+        else:
+            params={}; complete=True
+            if binding.request_arm==RequestArm.PLACE:
+                held=sorted(set(state['held_by'].values()))
+                complete=len(held)==1 and binding.target_id in visible
+                if complete: params=dict(object_identity=held[0],destination_identity=binding.target_id)
+            parameter_value=dict(complete=complete,values=params)
+            context_receipt=dict(schema='m2_compiled_context_parameters_v1',
+                compiler_sha256=compiler_sha,observation_sha256=obs_sha,
+                binding_id=binding.binding_id,parameters=parameter_value)
+            context_receipts[binding.binding_id]=context_receipt
+            add(bp+('parameters',),parameter_value,C,'context_parameters',sha256_hex(context_receipt))
         if completed is not None:
             predecessors=[a for a,b in mission['precedence'] if b==binding.source_task_id]
             ready=all(p in completed for p in predecessors)
@@ -236,6 +273,9 @@ def delivered_condition_frame(observed, decision, *, step):
             checks={}
             if target is not None:
                 checks['target_observed']=True
+                if binding.target_id in type_rows:
+                    expected={'OPEN':'door','CLOSE':'door','PRESS':'button','PICK':'object','PLACE':'receptacle'}
+                    checks['target_kind_compatible']=type_rows[binding.target_id]['kind']==expected[skill]
                 if skill=='OPEN': checks['door_not_open']=not target['opened']
                 if skill=='CLOSE': checks['door_open']=target['opened']
                 if skill=='PICK':
@@ -256,10 +296,14 @@ def delivered_condition_frame(observed, decision, *, step):
             # and passenger constraints are not all present in policy_state.
             # Their missing evidence intentionally prevents a positive label.
     frame=adapt_snapshot(snapshot,EvidenceBook(boundary,facts),tuple(meta['robot_ids']))
+    if include_task_goals:
+        from .task_goal_conditions import append_task_goals
+        frame=append_task_goals(frame,decision.condition_sources)
     receipts=dict(schema=DELIVERY_SCHEMA,observation=observation_receipt,
                   observation_receipt_sha256=obs_sha,compiler=decision.condition_sources,
                   context_parameters=context_receipts,operator_requirements=operator_receipts,
                   no_path_policy='unknown_without_explicit_blocking_certificate',
+                  include_task_goals=bool(include_task_goals),
                   rule_program='observed_dispatch_preconditions_v1',
                   rule_program_sha256=sha256_hex(dict(version='observed_dispatch_preconditions_v1',
                       missing_predicates_preserved=True)))

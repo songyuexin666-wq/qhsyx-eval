@@ -12,9 +12,9 @@ from .canonical import canonical_bytes, sha256_hex
 from .contracts import RequestArm
 
 
-SCHEMA_VERSION = 'entity_skill_feasibility_v2'
-CONTEXT_VERSION = 'delivered_entity_task_context_v2'
-EVIDENCE_VERSION = 'scoped_delivered_gate_evidence_v2'
+SCHEMA_VERSION = 'entity_skill_feasibility_v3'
+CONTEXT_VERSION = 'delivered_entity_task_context_v3'
+EVIDENCE_VERSION = 'scoped_delivered_gate_evidence_v3'
 CHANNELS = ('reachable', 'interactable', 'task_ready')
 SKILLS = tuple(arm.value for arm in RequestArm)
 INTERACTION_SKILLS = ('PRESS', 'PICK', 'PLACE', 'OPEN', 'CLOSE')
@@ -192,5 +192,6 @@ def schema_manifest():
                   source_vocab=[x.value for x in FactSource],
                   normalizer='raw_condition_labels_v1',
                   target_offset_segments=1, joint_resource_complete=False,
+                  entity_families=['delivered_binding','compiler_task_goal'],
                   physical_execution_certified=False)
     return dict(result, schema_sha256=sha256_hex(result))

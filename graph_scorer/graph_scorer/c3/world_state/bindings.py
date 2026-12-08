@@ -23,10 +23,11 @@ intervals are never retargeted mid-flight.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from graph_scorer.c3.canonical import canonical_sha256, tagged_sha256
 from graph_scorer.c3.task_ir.types import MissionTask, PerceptionRequirement_v1
+from graph_scorer.c3.world_state.mission_static_goal import static_hint_bindings
 from graph_scorer.c3.world_state.semantic_reducer import SemanticQueryRuntimeStateReducer
 from graph_scorer.c3.world_state.types import (
     ObservedWorldState,
@@ -46,6 +47,7 @@ def materialize_bindings(
     patches: Sequence[FrontierPatch],
     belief: Optional[SemanticBeliefSnapshot],
     decision_snapshot_id: str,
+    static_hints: Sequence[Mapping[str, Any]] = (),
 ) -> Tuple[Tuple[SpatialBindingV3, ...], str]:
     """All legal bindings for one decision boundary (deterministic order)."""
     bindings: List[SpatialBindingV3] = []
@@ -265,6 +267,8 @@ def materialize_bindings(
                 )
             )
 
+    bindings.extend(static_hint_bindings(
+        mission, static_hints, decision_snapshot_id, tuple(bindings)))
     bindings.sort(key=lambda b: (b.kind, b.conflict_key, b.binding_id))
     digest = canonical_sha256([b.canonical() for b in bindings])
     return tuple(bindings), digest
