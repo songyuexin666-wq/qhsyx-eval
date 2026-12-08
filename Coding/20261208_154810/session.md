@@ -17,3 +17,5 @@ Task6复审spec/quality通过，N1闭合，Minor中断目录软链接待办记le
 用户批准固定交互/具体目标优先的v2 QA。Task7 minimalcode6cfc9d0已提交，定向47Hab+29learner通过，rawlogs保存，独立审查正在收尾。新source/tree/archive+90身份batch已准备，尚未v2物理预检。
 
 Task7独立复审spec/quality均通过，无未决发现。v2 A+B真实预检已启动，状态logs/solvability_preflight_v2/state.json；旧v1完整保留，未启动其余88条。
+
+v2预检实际A6段/B7段均成功，独立54文件11MB核验通过，B铰接门OPEN→inspect→CLOSE有效，最低层95.2895%。16:21剩余88条同固定batch启动，logs/solvability_full_v2/state.json；无旧结果混用。HANDOFF/RESUME更新，formal_ready仍false。

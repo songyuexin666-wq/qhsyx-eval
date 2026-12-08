@@ -90,8 +90,9 @@ source-tree指directcapture来源；worker树需在单独执行/资源记录绑�
 当前任务可解性尚未验收。独立资格记录 $W/manifests/b1_release_qualification.json
 绑定原 protocol/seal 的身份及文件 hash，task_solvability=pending、formal_ready=false。
 180 次实际 reset 和 3 条 smoke 不能替代全部任务的可解性验收。
-验收办法仍待用户确认，不使用学习模型成绩筛选，也不改变默认技能、reward、
-95% coverage 或 64 段条件。若验收不合格，应按预登记候选顺序生成新协议版本；
+用户已批准专用默认条件QA：A60+Bdefault30，QA-only读取TaskIR完成状态；
+固定语义目标优先、覆盖后置的参考v2。全部90条仍须验证，不使用学习模型成绩筛选，
+也不改变默认技能、reward、95% coverage 或64段条件。若验收不合格，应按预登记候选顺序生成新协议版本；
 不得修改旧封套、删失败或缩分母。
 
 v1 资格记录仅支持 pending，不支持改字段自动晋级 accepted。后续需要获批方法、
@@ -219,3 +220,11 @@ Task5代码独立审查及2轮启动修复复审通过；最后fix8976ae7，lear
 ## 2026-12-08 14:20前暂停记录
 用户要求电脑关闭前暂停保存。Task6专用可解性QA已实现并提交aced0e2，尚待独立spec/quality审查；真实两条preflight及全90未启动。下次按RESUME_20261207.md当前暂停点继续。QA_SOLVABILITY.md记录固定参考、原A60+Bdefault30身份、64段/95%、获准QA-only任务完成状态和CLI。所有旧protocol/seal保持不变。
 454完整测试287+116通过；最终scoped复审仍发现N1 Replay alias reset覆盖回归，aced做最小canonical owner修复，待Task6审查确认；不能把454整分支审查称为通过。既有O1 fork source-latest依赖明确保留，正式fork须保持源latest/保存稳定，未提供“来源可任意继续训练”的保证。
+
+## 2026-12-08 16:21恢复与参考v2预检
+Task6独立spec/quality审查通过，N1实际Replay alias owner缺陷闭合；O1 fork源latest约束仍保留。Task6基线完整测试315 learner/145 Habitat通过，环境跳过分类见results/task6_full_verification.json。
+用户批准新固定QA参考后，Task7提交6cfc9d0/treee854c5e；独立Ponytail任务复审spec compliant/quality Approved，无未决发现，定向47 Habitat/29 learner通过，17个learner依赖跳过由Habitat覆盖。Task6中断episode根symlink Minor闭合；这不是新的整分支广泛复审。
+旧v1预检完整保留：A成功6段；B未解决44段/no_executable_plan，原因是原参考先覆盖、随后门路线不可用，不能据此判物理任务不可解。
+新v2 source为tmp/task7-source-6cfc9d0，归档archive/task7_qa_sources/6cfc9d0.tar.gz；batch为results/task7_solvability_v2，SHAba53182f8115587363a3697763f96f519d1fee2febb05006b2644c21c7c16c7d。
+v2预检两条均成功：A6段57.43s；B7段76.68s，真实铰接门joint由0变-1.7000000477再回0，巡检在关门前完成，最终每层覆盖最低95.2895%。独立验证results/task7_preflight_independent_validation.json核验54文件11076734字节，原始sealed reset/source/reference规则一致。
+同一固定v2批次剩余88条已启动，logs/solvability_full_v2/state.json，runnerPID1154774；无旧v1成功结果复用。单进程串行保留全部失败，不按场景适配、不放宽门禁、不调整配额。全部90实际结束后运行summarize --require-full及v2独立验证；当前只有2/90成功证据，不是正式可解性验收。
