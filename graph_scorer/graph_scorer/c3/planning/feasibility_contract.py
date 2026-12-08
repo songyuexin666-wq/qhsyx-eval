@@ -12,9 +12,9 @@ from .canonical import canonical_bytes, sha256_hex
 from .contracts import RequestArm
 
 
-SCHEMA_VERSION = 'entity_skill_feasibility_v1'
-CONTEXT_VERSION = 'delivered_entity_task_context_v1'
-EVIDENCE_VERSION = 'scoped_delivered_gate_evidence_v1'
+SCHEMA_VERSION = 'entity_skill_feasibility_v2'
+CONTEXT_VERSION = 'delivered_entity_task_context_v2'
+EVIDENCE_VERSION = 'scoped_delivered_gate_evidence_v2'
 CHANNELS = ('reachable', 'interactable', 'task_ready')
 SKILLS = tuple(arm.value for arm in RequestArm)
 INTERACTION_SKILLS = ('PRESS', 'PICK', 'PLACE', 'OPEN', 'CLOSE')

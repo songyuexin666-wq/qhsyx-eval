@@ -11,7 +11,7 @@ from .contracts import (BindingKind, QueryStatus, TrackStatus, RouteStatus,
                         SKILL_NAME_BY_REQUEST_ARM, RequestArm)
 from .feasibility_contract import (
     Boundary, Check, Condition, EntityContext, Fact, FactSource, SKILLS,
-    CHANNELS, INTERACTION_SKILLS, TARGETLESS_SKILLS, conjunction,
+    CHANNELS, INTERACTION_SKILLS, TARGETLESS_SKILLS, CONTEXT_VERSION, conjunction,
 )
 
 
@@ -95,6 +95,9 @@ def _context(boundary, binding, book):
                 or not isinstance(identity['identity'], str) or not identity['identity']
                 or type(identity['generation']) is not int or identity['generation'] < 0):
             raise ValueError('invalid delivered entity identity')
+        # target_id is a routing reference, not persistent physical identity.
+        # In particular frontier patch ids include the current map hash.
+        identity = dict(identity=identity['identity'],generation=identity['generation'])
     else:
         # Current-frame labels remain usable, but no transition identity is invented.
         identity = dict(local_snapshot=boundary.snapshot_id, revision=boundary.revision,
@@ -122,7 +125,7 @@ def _context(boundary, binding, book):
                    for k in ('object_identity','destination_identity')):
                 matchable = False
         parameters['executor_parameters'] = extra['values']
-    key = sha256_hex(dict(version='delivered_entity_task_context_v1',
+    key = sha256_hex(dict(version=CONTEXT_VERSION,
                           episode=boundary.episode_id, identity=identity,
                           task=binding.source_task_id, predicate=binding.completion_predicate_id,
                           parameters=parameters))
