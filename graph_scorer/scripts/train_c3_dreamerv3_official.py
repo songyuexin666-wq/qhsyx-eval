@@ -36,6 +36,21 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def ensure_menu_contract(logdir):
+    """Fail before loading Replay/checkpoints whose slots predate this menu."""
+    from graph_scorer.c3.planning.action_space import MENU_CONTRACT_VERSION
+    root = Path(logdir)
+    path = root / 'menu_contract.json'
+    contract = dict(menu_contract_version=MENU_CONTRACT_VERSION)
+    if path.exists():
+        if json.loads(path.read_text()) != contract:
+            raise ValueError('menu contract mismatch; start a new run with new Replay')
+    elif any(p.is_file() for name in ('replay', 'ckpt') for p in (root / name).rglob('*')):
+        raise ValueError('existing Replay/checkpoint lacks menu contract; legacy slots cannot be reused')
+    else:
+        path.write_text(json.dumps(contract, indent=2) + '\n')
+
+
 def write_or_verify_manifest(path, manifest):
     """Compare the persisted JSON contract, including tuple-to-list conversion."""
     path = Path(path)
@@ -1050,6 +1065,7 @@ def train(args):
     from dreamerv3.main import make_replay, make_stream
 
     logdir.mkdir(parents=True, exist_ok=True)
+    ensure_menu_contract(logdir)
     from c3_training_provenance import (freeze_worker_spec, ensure_lineage,
         import_scratch_teachers, add_replay_row)
     datasets = getattr(args, 'teacher_dataset', ())
@@ -1140,7 +1156,8 @@ def train(args):
         semantic_stale_after_segments=8)
     semantic_noise = {name:spec.get('kwargs',{}).get(name,value)
                       for name,value in semantic_defaults.items()}
-    manifest = dict(upstream_commit=UPSTREAM_COMMIT,
+    from graph_scorer.c3.planning.action_space import MENU_CONTRACT_VERSION
+    manifest = dict(menu_contract_version=MENU_CONTRACT_VERSION, upstream_commit=UPSTREAM_COMMIT,
                     encoder='heterograph_with_observed_candidate_context',
                     decoder='bernoulli_masks_with_active_node_reconstruction',
                     action='joint_plan_identity_and_physical_semantics',
@@ -1177,7 +1194,7 @@ def train(args):
                             'frontier_min_cluster_size',2)),
                         rgbd_pixel_stride=int(spec.get('kwargs',{}).get(
                             'rgbd_pixel_stride',4)),
-                        priority='coalition_then_interaction_then_shortest_route',
+                        priority='interaction_coverage_then_target_diversity_then_actual_route_distance',
                         hard_legality_authority='PlanningSnapshot',
                         frontier_endpoint_observation='face_patch_and_four_rgbd_views_3p6_seconds',
                         frontier_approach_tolerance_m=.6,
