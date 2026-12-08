@@ -27,3 +27,5 @@ A60/B120全部实际reset成功；B30组四条件物理姿态完全配对，每s
 预算仅粗略占位：若后续180回合与这3个Priority样例同分布、相同共享负载及串行监测方式，按runner等比例约11.9小时/180回合；15个checkpoint约7.4天。模型前向耗时未计，样本仅3条且有共享初始化等待，不能作为正式训练/模型评估承诺。无需重跑已完成capture；正式新模型仍须单独冻结权重与逐run审计。
 
 Task5代码独立审查及2轮启动修复复审通过；最后fix8976ae7，learner9pass/1skip、Habitat11pass/8skip互补，原完整套件235pass/17skip与116pass/2skip在启动修复前，不能写成最新全套。最终整分支Ponytail与最终全套另列后续结论。
+
+阶段备份archive/b1_complete_20261208已验证bundle/gzip/全部SHA，headb658fbc，约94.8MB。docs/yingqi/DECISIONS.md按原顺序归档17项既有执行判断和不适用时成本。全分支Ponytail在进行中；已发现正式collect示例burnin0被现有CLI拒绝，等待完整报告后统一fix，不更改已封存证据。
