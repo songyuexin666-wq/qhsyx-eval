@@ -1,6 +1,6 @@
 # Task5 B1 交接（2026-12-08）
 
-本轮交付前瞻性 A60/B120 协议、实际 reset/扰动接口、物理 QA 和正式运行接口。此提交时 A60/B120 初始采集、三条新 semantic smoke、实际 subprocess worker 重建核验与最终物理 seal 尚待完成。没有实际新训练 checkpoint、teacher corpus 或 A/B 模型分数；本协议不是已完成的逐模型独立性审计。
+本轮交付前瞻性 A60/B120 协议、实际 reset/扰动接口、物理 QA 和正式运行接口。此提交时 A60/B120 初始采集、三条新 semantic smoke 与最终物理 seal 尚待完成；实际 subprocess worker 重建核验已通过。没有实际新训练 checkpoint、teacher corpus 或 A/B 模型分数；本协议不是已完成的逐模型独立性审计。
 
 ## 路径、身份与配额
 
@@ -50,7 +50,7 @@ B 是 apt_0/apt_2/apt_3/apt_4/g1_simple_two_floor_elevator 五个已知场景×2
 
 ## 真实采集与封存入口
 
-direct QA固定源码树 `028762fe4fac4001657dce213eec476d93120fcb`。实际worker新树 `1adac9da3ea3ca5e04a3abe5b7eba34970c99c0e` 修复：旧辅助函数提前清除schedule；完整spec超过Linux单参数限制E2BIG，改用已有private Pipe传spec、保留旧--spec。响应协议不变。失败记录 `logs/b1_worker_reset_check.log`；256KiB真实子进程回归RED→GREEN在 `logs/task5_{red,green}_large_spec.log`。旧树directcapture不等同于已核验新worker，二者capture/hash算法相同。
+direct QA固定源码树 `028762fe4fac4001657dce213eec476d93120fcb`。实际worker验证通过的源码树 `1adac9da3ea3ca5e04a3abe5b7eba34970c99c0e` 修复：旧辅助函数提前清除schedule；完整spec超过Linux单参数限制E2BIG，改用已有private Pipe传spec、保留旧--spec。响应协议不变。失败记录 `logs/b1_worker_reset_check.log`；256KiB真实子进程回归RED→GREEN在 `logs/task5_{red,green}_large_spec.log`。旧树directcapture不等同于已核验新worker，二者capture/hash算法相同。
 
 以下为生产入口，只用于新输出目录，不要重复启动已有采集。控制器使用 `tools/run_b1_physical_qa.py` 固定源码/GPU/资源日志。
 
@@ -174,3 +174,7 @@ C3_BENCHMARK_PROTOCOL="$P" bash "$W/tools/run_habitat_tests.sh" graph_scorer/tes
 运行日志保留 ReplicaCAD validateMap 对未选中 staging navmesh 配置引用缺失的既有 Error 信息；这些不是所选场景的实际 reset 失败结论。所选场景必须逐条通过实际reset证据；不声称日志无warning/error。
 
 Pipe最后修复后全套复验已完成：logs/task5_learner_transport_final.log，235 passed/17 skipped，pytest142.11s、wall147.70s、RSS1408392KiB；logs/task5_habitat_transport_final.log，116 passed/2 skipped，pytest12.69s、wall13.66s、RSS378028KiB。Habitat新增skip为大spec测试所需elements缺失，该真实子进程测试在learner通过；另一skip为已单独通过的显式GPU用例。该全套覆盖最终Pipe实现，早先fullsuite仅是修复前证据。
+
+## 实际 worker 最终证据（补充）
+
+frozen tree1adac9da3ea3ca5e04a3abe5b7eba34970c99c0e 的真实 learner父进程/Habitat子进程4reset全部匹配共同B120实际capture：fullB offset5/6与B30miss0/1，包括进程重建。actual initial observation hash、reset/semantic/failure seed、spawn anchor及三机poses均逐项相等，exit0。结果results/b1_worker_reset_check_v2/summary.json与records.json，records SHA256为5b79b79a8a9a935e7e556b9cedf57ab32ea4bff83cdd3137e08985ae24efc445。wall411.49s，maxRSS1352056KiB，输出1592439bytes；logs/b1_worker_reset_check_v2_resources.json绑定source/env/loghash。专属graphics VRAM缺可靠采样，不记零；保留共享GPU初始化等待及原始日志。该验证没有执行正式模型评分。第三个物理作业已退出，控制器继续A60/B120/3smoke。
