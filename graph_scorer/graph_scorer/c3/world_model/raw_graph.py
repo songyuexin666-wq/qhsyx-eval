@@ -13,6 +13,8 @@ from .agentic_skills import (
     GLOBAL_SKILL_ORDER, capability_mask, skill_one_hot, supports_request_arm)
 from .high_level_skills import FACILITY_ACTIONS, FACILITY_STATES
 from ..task_ir.preference import resolve_profile
+from ..planning.candidate_semantics import (
+    LEGACY_ABI, SEMANTIC_ABI, tensorize_semantic_candidates)
 
 NODE_TYPES = ('robot', 'team', 'frontier', 'task', 'region', 'portal', 'semantic', 'history')
 RELATIONS = tuple(sorted(EDGE_FEATURE_DIMS))
@@ -63,7 +65,12 @@ def _candidate_action_context(nodes, types, candidates, valid):
 
 class RawGraphFeatures:
     def __init__(self, *, max_plans=64, max_nodes=32, max_frontiers=None,
-                 max_edges=2048, max_topology=192, memory_ablation=False):
+                 max_edges=2048, max_topology=192, memory_ablation=False,
+                 candidate_abi=LEGACY_ABI):
+        if candidate_abi not in (LEGACY_ABI, SEMANTIC_ABI):
+            raise ValueError(f'unsupported candidate ABI: {candidate_abi}')
+        self.candidate_abi = candidate_abi
+        self.last_semantic_batch = None
         if not isinstance(memory_ablation, bool):
             raise ValueError('memory_ablation must be a boolean')
         self.memory_ablation = memory_ablation
@@ -208,6 +215,23 @@ class RawGraphFeatures:
         if edges:
             packed_edges[:len(edges)] = edges
             edge_mask[:len(edges)] = 1
+        if self.candidate_abi == SEMANTIC_ABI:
+            batch = tensorize_semantic_candidates(
+                decision.planning_snapshot, decision.plan_menu,
+                robot_ids=boundary.metadata['robot_ids'], max_plans=self.max_plans,
+                skill_state=boundary.metadata.get('skill_state'),
+                mission=decision.cycle_result.get('mission'))
+            batch = batch.with_admission_evidence(getattr(decision, 'admission_evidence', ()))
+            self.last_semantic_batch = batch
+            # State graph has no candidate axis. The semantic set is separate.
+            result = dict(graphnodes=nodes.reshape(-1), graphmask=mask, graphtypes=types,
+                        graphedges=packed_edges.reshape(-1), edgemask=edge_mask,
+                        frameage=np.concatenate([boundary.tensors[f'frame_age_{i}']
+                                                 for i in range(3)]),
+                        **batch.learning_inputs())
+            if not all(np.isfinite(value).all() for value in result.values()):
+                raise ValueError('raw graph contains nonfinite observations')
+            return result
         plans = decision.plan_menu
         if len(plans)>self.max_plans:
             raise ValueError('candidate capacity exceeded')

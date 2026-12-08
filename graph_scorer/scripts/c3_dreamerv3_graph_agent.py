@@ -16,6 +16,9 @@ from dreamerv3.agent import (
     Agent as UpstreamAgent, concat, f32, imag_loss, isimage, prefix,
     repl_loss, sample, sg)
 from dreamerv3.rssm import Decoder, RSSM as UpstreamRSSM
+from c3_semantic_set import (
+    SET_KEYS, VALUE_GROUPS, SemanticCandidateEncoder, SetCandidateScorer, SemanticSetPolicy,
+    fixed_action_context, semantic_descriptor, semantic_argmax)
 
 # Must match the numeric suffix emitted by world_model.raw_graph. Keep this
 # module importable in the JAX-only learner environment.
@@ -165,12 +168,13 @@ def teacher_behavior_cloning(
 class GraphEncoder(nj.Module):
     units: int = 64
     layers: int = 3
+    state_only: bool = False
 
     def __init__(self, obs_space):
         self.spaces = obs_space
         self.nodes = obs_space['graphmask'].shape[0]
         self.edges = obs_space['edgemask'].shape[0]
-        self.plans = obs_space['candidatevalid'].shape[0]
+        self.plans = 0 if self.state_only else obs_space['candidatevalid'].shape[0]
         self.node_width = obs_space['graphnodes'].shape[0] // self.nodes
         if (obs_space['graphnodes'].shape[0] != self.nodes * GRAPH_NODE_WIDTH
                 or self.node_width != GRAPH_NODE_WIDTH):
@@ -179,7 +183,8 @@ class GraphEncoder(nj.Module):
                 f'got {self.node_width}. Old replay and checkpoints need '
                 'their original release.')
         self.edge_width = obs_space['graphedges'].shape[0] // self.edges
-        self.action_width = obs_space['candidates'].shape[0] // (self.plans * 3)
+        self.action_width = (0 if self.state_only else
+            obs_space['candidates'].shape[0] // (self.plans * 3))
 
     @property
     def entry_space(self): return {}
@@ -232,6 +237,12 @@ class GraphEncoder(nj.Module):
             active = mask * (types == kind)
             pooled.append((x * active[:, :, None]).sum(1) /
                           (active.sum(1)[:, None] + 1e-8))
+        if self.state_only:
+            token = jnp.concatenate([
+                x[:, :3].reshape(batch, -1), *pooled,
+                cast(obs['frameage']).reshape(batch, -1)], -1)
+            token = jax.nn.silu(linear('output', token, self.units * 4))
+            return carry, {}, token.reshape((*shape, -1))
         plans = cast(obs['candidates']).reshape(
             batch, self.plans, 3, self.action_width)
         target_index = plans[:, :, :, 0].reshape(batch, -1).astype(jnp.int32)
@@ -268,6 +279,7 @@ class GraphDecoder(Decoder):
     bspace: int = 8
     outer: bool = False
     strided: bool = False
+    candidate_head: bool = True
 
     def _hidden(self, feat, bshape):
         inp = [nn.cast(feat[k]) for k in ('stoch', 'deter')]
@@ -278,6 +290,8 @@ class GraphDecoder(Decoder):
         return x.reshape((*bshape, *x.shape[1:]))
 
     def candidate_logits(self, feat, bdims):
+        if not self.candidate_head:
+            raise ValueError('semantic_action_v2 has no slot-validity prediction head')
         x = self._hidden(feat, feat['deter'].shape[:bdims])
         shape = self.obs_space['candidatevalid'].shape
         return self.sub('candidatevalid_logit', nn.Linear, shape,
@@ -298,13 +312,13 @@ class GraphDecoder(Decoder):
                                **dict(**self.kw, outscale=self.outscale))(x)
         heads['graphmask'] = embodied.jax.outs.Agg(
             embodied.jax.outs.Binary(graph_logit), len(graph_shape), jnp.mean)
-        candidate_shape = self.obs_space['candidatevalid'].shape
-        candidate_logit = self.sub(
-            'candidatevalid_logit', nn.Linear, candidate_shape,
-            **dict(**self.kw, outscale=self.outscale))(x)
-        heads['candidatevalid'] = embodied.jax.outs.Agg(
-            embodied.jax.outs.Binary(candidate_logit),
-            len(candidate_shape), jnp.mean)
+        if self.candidate_head:
+            candidate_shape = self.obs_space['candidatevalid'].shape
+            candidate_logit = self.sub(
+                'candidatevalid_logit', nn.Linear, candidate_shape,
+                **dict(**self.kw, outscale=self.outscale))(x)
+            heads['candidatevalid'] = embodied.jax.outs.Agg(
+                embodied.jax.outs.Binary(candidate_logit), len(candidate_shape), jnp.mean)
         return carry, {}, heads
 
 
@@ -402,9 +416,56 @@ class SemanticActionRSSM(UpstreamRSSM):
         return carry, feat, action
 
 
+class SemanticActionV2RSSM(SemanticActionRSSM):
+    """Learn a joint-action embedding without reading menu identity by default."""
+    # Ninjax does not inherit declared module options.
+    deter: int = 4096
+    hidden: int = 2048
+    stoch: int = 32
+    classes: int = 32
+    norm: str = 'rms'
+    act: str = 'gelu'
+    unroll: bool = False
+    unimix: float = 0.01
+    outscale: float = 1.0
+    imglayers: int = 2
+    obslayers: int = 1
+    dynlayers: int = 1
+    absolute: bool = False
+    blocks: int = 8
+    free_nats: float = 1.0
+    semantic_units: int = 128
+    slot_id_ablation: bool = False
+
+    def _action_embedding(self, carry, action):
+        if '_semantic' not in action:
+            raise ValueError('semantic_action_v2 requires the selected physical descriptor; '
+                             'predicting a slot menu is not a fallback')
+        values = jnp.asarray(action['_semantic'], jnp.float32)
+        if values.shape[-1] != self.context_width:
+            raise ValueError(f'semantic action width {values.shape[-1]} != {self.context_width}')
+        x = jnp.sign(values) * jnp.log1p(jnp.abs(values))
+        for index in range(2):
+            x = self.sub(f'semantic_action{index}', nn.Linear, self.semantic_units,
+                         **self.kw)(nn.cast(x))
+            x = jax.nn.silu(x)
+        if self.slot_id_ablation:
+            if 'plan' not in action:
+                raise ValueError('slot_id_ablation requires an explicit menu index')
+            identity = jax.nn.one_hot(action['plan'].astype(jnp.int32), self.plans, dtype=x.dtype)
+            x = jnp.concatenate((x, identity), -1)
+        return nn.cast(x)
+
+    def predict_action_contexts(self, feat):
+        raise ValueError('semantic_action_v2 never predicts an action pool by slot')
+
+
 class GraphAgent(UpstreamAgent):
     eval_action_selection = 'argmax_observed_valid'
     def __init__(self, obs_space, act_space, config):
+        if 'candidate_semantics' in obs_space:
+            raise ValueError('semantic_v2 requires actor_type=semantic_set via '
+                             'create_graph_agent; legacy GraphAgent cannot consume this ABI')
         self.teacher_bc_scale = float(getattr(
             config, 'teacher_bc_scale', 0.0))
         if (not math.isfinite(self.teacher_bc_scale)
@@ -958,3 +1019,302 @@ class GraphAgent(UpstreamAgent):
         entries = (enc_entries, dyn_entries, dec_entries)
         outputs = {'tokens': tokens, 'repfeat': repfeat, 'losses': losses}
         return loss, (new_carry, entries, outputs, metrics)
+
+
+def semantic_graph_reconstruction(target, prediction, mask, types):
+    """Preserve legacy active-node/state reconstruction on the C2 path."""
+    nodes = mask.shape[-1]
+    width = target.shape[-1] // nodes
+    suffix = width - SKILL_STATE_WIDTH
+    shape = (*mask.shape, width)
+    truth, pred = target.reshape(shape), prediction.reshape(shape)
+    def reduce(value, node_mask):
+        weight = node_mask[..., None]
+        return (value * weight).sum((-2, -1)) / jnp.maximum(
+            jnp.broadcast_to(weight, value.shape).sum((-2, -1)), 1.)
+    base = reduce(jnp.square(pred[..., :suffix] - nn.symlog(truth[..., :suffix])), mask)
+    robot, semantic = mask * (types == 0), mask * (types == 6)
+    def binary(fields, active):
+        logit, value = pred[..., fields], truth[..., fields]
+        return reduce(jax.nn.softplus(logit) - value * logit, active)
+    continuous = jnp.asarray((15, 16, 17, 22)) + suffix
+    semantic_binary = jnp.asarray((0, 1, 2, 3, 4, 5, 18, 19, 20, 21, 23, 24, 25)) + suffix
+    state = -(truth[..., suffix + 6:suffix + 12] *
+              jax.nn.log_softmax(pred[..., suffix + 6:suffix + 12], -1)).sum(-1)
+    action = -(truth[..., suffix + 12:suffix + 15] *
+               jax.nn.log_softmax(pred[..., suffix + 12:suffix + 15], -1)).sum(-1)
+    terms = (
+        reduce(jnp.square(pred[..., suffix + 1:suffix + 2] - nn.symlog(truth[..., suffix + 1:suffix + 2])), robot),
+        binary(jnp.asarray((0, 2)) + suffix, robot),
+        reduce(jnp.square(pred[..., continuous] - nn.symlog(truth[..., continuous])), semantic),
+        binary(semantic_binary, semantic),
+        (state * semantic).sum(-1) / jnp.maximum(semantic.sum(-1), 1.),
+        (action * semantic).sum(-1) / jnp.maximum(semantic.sum(-1), 1.))
+    return base, sum(terms) / len(terms)
+
+
+class SemanticSetAgent(GraphAgent):
+    """Set actor with versioned C2 legacy or C3 semantic action dynamics.
+
+    Missing action_input preserves historical C2 configs. New training CLI
+    runs explicitly select semantic_action_v2 by default. Imagination freezes
+    the current delivered pool, with no future true menu or invented entity.
+    """
+    eval_action_selection = 'semantic_argmax_observed_valid'
+
+    def __init__(self, obs_space, act_space, config):
+        if 'candidate_semantics' not in obs_space or 'candidatevalid' in obs_space:
+            raise ValueError('semantic_set requires semantic_v2 observations')
+        if set(act_space) != {'plan'}:
+            raise ValueError('semantic_set requires one joint plan action')
+        state_keys = ('graphnodes', 'graphmask', 'graphtypes', 'graphedges', 'edgemask', 'frameage')
+        expected = set(SET_KEYS) | set(state_keys) | {'reward', 'is_first', 'is_last', 'is_terminal'}
+        if set(obs_space) != expected:
+            raise ValueError(f'semantic_set r1 observation schema mismatch: '
+                             f'missing={sorted(expected - set(obs_space))}, '
+                             f'extra={sorted(set(obs_space) - expected)}')
+        if config.repval_loss and config.imag_last == 1:
+            raise ValueError('semantic_set replay value loss requires imag_last >= 2 (or 0 for all states)')
+        self.teacher_bc_scale = float(getattr(config, 'teacher_bc_scale', 0.))
+        if not math.isfinite(self.teacher_bc_scale) or self.teacher_bc_scale < 0:
+            raise ValueError('invalid teacher BC scale')
+        # Upstream's generic image encoder rejects rank-4 resource tensors.
+        # Initialize common heads with state spaces, then install explicit
+        # state/set encoders and restore the full Replay observation contract.
+        UpstreamAgent.__init__(self, {key: obs_space[key] for key in state_keys}, act_space, config)
+        self.obs_space = obs_space
+        self.plans = obs_space['candidate_valid'].shape[0]
+        self.action_input = getattr(config, 'action_input', 'legacy_identity_semantic')
+        if self.action_input not in ('legacy_identity_semantic', 'semantic_action_v2'):
+            raise ValueError(f'unknown action_input: {self.action_input}')
+        self.slot_id_ablation = getattr(config, 'slot_id_ablation', False)
+        if not isinstance(self.slot_id_ablation, bool):
+            raise ValueError('slot_id_ablation must be a boolean')
+        if self.slot_id_ablation and self.action_input != 'semantic_action_v2':
+            raise ValueError('slot_id_ablation is only defined for semantic_action_v2')
+        self.context_width = (sum(3 * math.prod(obs_space[value].shape[1:])
+                                 for value, _, _ in VALUE_GROUPS) + 1
+                              if self.action_input == 'semantic_action_v2' else 64)
+        if self.action_input == 'semantic_action_v2':
+            if int(getattr(config, 'semantic_action_units', 128)) < 1:
+                raise ValueError('semantic_action_units must be positive')
+            self.dyn = SemanticActionV2RSSM(act_space, self.plans, self.context_width,
+                semantic_units=int(getattr(config, 'semantic_action_units', 128)),
+                slot_id_ablation=self.slot_id_ablation,
+                **config.dyn[config.dyn.typ], name='dyn')
+        else:
+            self.dyn = SemanticActionRSSM(act_space, self.plans, self.context_width,
+                                         **config.dyn[config.dyn.typ], name='dyn')
+        self.enc = GraphEncoder({key: obs_space[key] for key in state_keys},
+            state_only=True, units=min(config.enc.simple.units, 256), layers=3, name='enc')
+        dec_space = {key: obs_space[key] for key in ('graphnodes', 'graphmask', 'frameage')}
+        legacy_heads = self.action_input == 'legacy_identity_semantic'
+        if legacy_heads:
+            dec_space['candidatevalid'] = obs_space['candidate_valid']
+        self.dec = GraphDecoder(dec_space, candidate_head=legacy_heads, **config.dec.simple, name='dec')
+        self.pol = SemanticSetPolicy(units=int(getattr(config, 'set_units', 128)), name='pol')
+        self.modules = [self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
+        self.opt = embodied.jax.Optimizer(self.modules, self._make_opt(**config.opt),
+                                         summary_depth=1, name='opt')
+        scales = config.loss_scales.copy()
+        rec = scales.pop('rec')
+        scales.update(graphnodes=rec, graphmask=rec,
+                      nodestate=rec, frameage=.1 * rec,
+                      candidate_td=float(getattr(config, 'candidate_td_scale', .1)))
+        if legacy_heads:
+            scales.update(candidatevalid=rec, actsem=.25 * rec)
+        if not math.isfinite(scales['candidate_td']) or scales['candidate_td'] < 0:
+            raise ValueError('candidate_td_scale must be finite and nonnegative')
+        if self.teacher_bc_scale:
+            scales['bc'] = self.teacher_bc_scale
+        self.scales = scales
+
+    def _set_policy(self, feat, obs):
+        result = self.pol(self.feat2tensor(feat), obs)
+        return {'plan': embodied.jax.outs.Categorical(result['logits'])}, result
+
+    def _action_context(self, obs):
+        return (semantic_descriptor(obs) if self.action_input == 'semantic_action_v2'
+                else fixed_action_context(obs))
+
+    def init_train(self, batch_size):
+        # The precompiled learner requires the carry tree to remain identical
+        # after every update, including the previous physical descriptor.
+        return self.init_policy(batch_size)
+
+    def init_report(self, batch_size):
+        return self.init_policy(batch_size)
+
+    def policy(self, carry, obs, mode='train'):
+        enc_carry, dyn_carry, dec_carry, prevact = carry
+        enc_carry, enc_entry, tokens = self.enc(enc_carry, obs, obs['is_first'],
+                                              training=False, single=True)
+        dyn_carry, dyn_entry, feat = self.dyn.observe(dyn_carry, tokens, prevact,
+            obs['is_first'], training=False, single=True)
+        policy, scores = self._set_policy(feat, obs)
+        if mode == 'eval':
+            plan, unresolved = semantic_argmax(scores['logits'], obs)
+            act = {'plan': plan}
+        else:
+            act, unresolved = sample(policy), jnp.zeros_like(obs['is_first'], bool)
+        fullact = dict(act, _semantic=self._select_context(self._action_context(obs), act['plan']))
+        out = {'log/policy_logits': scores['logits'],
+               'log/candidate_value': scores['value'],
+               'log/candidate_td_std': scores['uncertainty'],
+               'log/empty_candidates': ~scores['has_valid'],
+               'log/unresolved_semantic_tie': unresolved}
+        if self.teacher_bc_scale:
+            out['teacher_mask'] = jnp.zeros_like(obs['is_first'], bool)
+        if mode == 'eval':
+            out['log/belief'] = self.feat2tensor(feat)
+            out['log/belief_deter'] = feat['deter']
+            out['log/belief_stoch'] = feat['stoch']
+        if self.config.replay_context:
+            out.update(elements.tree.flatdict(dict(enc=enc_entry, dyn=dyn_entry, dec={})))
+        out['finite'] = elements.tree.flatdict(jax.tree.map(
+            lambda x: jnp.isfinite(x).all(range(1, x.ndim)),
+            dict(tokens=tokens, feat=feat, scores=scores)))
+        return (enc_carry, dyn_carry, dec_carry, fullact), act, out
+
+    def _apply_replay_context(self, carry, data):
+        previous = carry[-1]
+        carry, obs, prevact, stepid = UpstreamAgent._apply_replay_context(self, carry, data)
+        context = self._action_context(data)
+        offset = int(self.config.replay_context)
+        if offset:
+            previous_context = context[:, offset - 1:-1]
+        else:
+            selected = self._select_context(context, data['plan'])
+            initial = previous.get('_semantic', jnp.zeros_like(selected[:, 0]))
+            selected = jnp.concatenate((initial[:, None], selected[:, :-1]), 1)
+            previous_context = None
+        prevact = dict(prevact)
+        prevact['_semantic'] = (self._select_context(previous_context, prevact['plan'])
+                                if offset else selected)
+        obs = dict(obs, _action_plan=data['plan'][:, offset:])
+        return carry, obs, prevact, stepid
+
+    def train(self, carry, data):
+        carry, outs, metrics = GraphAgent.train(self, carry, data)
+        last = dict(carry[-1])
+        last['_semantic'] = self._select_context(self._action_context(data), data['plan'])[:, -1]
+        return (*carry[:-1], last), outs, metrics
+
+    def report(self, carry, data):
+        # The legacy report assumes packed slot candidates. Do not silently
+        # reinterpret semantic tensors or label old reports as new results.
+        base, obs, prevact, _ = self._apply_replay_context(carry, data)
+        _, (new_carry, _, _, metrics) = self.loss(base, obs, prevact, False)
+        last = {key: data[key][:, -1] for key in self.act_space}
+        last['_semantic'] = self._select_context(self._action_context(data), data['plan'])[:, -1]
+        return (*new_carry, last), metrics
+
+    def loss(self, carry, obs, prevact, training, teacher_plan=None, teacher_mask=None):
+        enc, dyn, dec = carry
+        reset = obs['is_first']
+        batch, length = reset.shape
+        enc, enc_entry, tokens = self.enc(enc, obs, reset, training)
+        dyn, dyn_entry, losses, feat, metrics = self.dyn.loss(dyn, tokens, prevact, reset, training)
+        dec, dec_entry, recons = self.dec(dec, feat, reset, training)
+        belief = self.feat2tensor(feat)
+        losses['rew'] = self.rew(sg(belief, skip=self.config.reward_grad), 2).loss(obs['reward'])
+        continuation = f32(~obs['is_terminal'])
+        if self.config.contdisc:
+            continuation *= 1 - 1 / self.config.horizon
+        losses['con'] = self.con(belief, 2).loss(continuation)
+        for key, recon in recons.items():
+            target = obs['candidate_valid'] if key == 'candidatevalid' else obs[key]
+            if key == 'graphnodes':
+                losses[key], losses['nodestate'] = semantic_graph_reconstruction(
+                    jnp.asarray(target, jnp.float32), recon.output.pred(),
+                    jnp.asarray(obs['graphmask'], jnp.float32),
+                    jnp.asarray(obs['graphtypes'], jnp.int32))
+                continue
+            losses[key] = recon.loss(sg(target))
+        valid = jnp.asarray(obs['candidate_valid'], jnp.float32)
+        if self.action_input == 'legacy_identity_semantic':
+            context = self._action_context(obs)
+            error = jnp.square(self.dyn.predict_action_contexts(feat) - sg(context)).mean(-1)
+            losses['actsem'] = (error * valid).sum(-1) / jnp.maximum(valid.sum(-1), 1.)
+
+        # Shared per-candidate value and positive TD residual scale. This is
+        # value uncertainty, NOT calibrated physical-feasibility probability.
+        real = self.pol(sg(belief), obs)
+        plan = jnp.asarray(obs['_action_plan'], jnp.int32)
+        chosen = lambda value: jnp.take_along_axis(value, plan[..., None], -1)[..., 0]
+        mean = chosen(real['value'])
+        std = jnp.maximum(chosen(real['uncertainty']), 1e-3)
+        offset, scale = self.valnorm.stats()
+        nextval = self.val(sg(belief), 2).pred() * scale + offset
+        target = sg(obs['reward'][:, 1:] + (1 - 1 / self.config.horizon) *
+                    (~obs['is_terminal'][:, 1:]) * nextval[:, 1:])
+        usable = (~obs['is_last'][:, :-1] & ~obs['is_first'][:, 1:] &
+                  chosen(obs['candidate_valid'])[:, :-1])
+        residual = (target - mean[:, :-1]) / std[:, :-1]
+        nll = .5 * jnp.square(residual) + jnp.log(std[:, :-1])
+        losses['candidate_td'] = jnp.pad(jnp.where(usable, nll, 0.), ((0, 0), (0, 1)))
+        if self.teacher_bc_scale:
+            if teacher_plan is None or teacher_mask is None:
+                raise ValueError('semantic_set BC requires explicit teacher provenance')
+            bc_scores = self.pol(sg(belief), obs)['logits']
+            losses['bc'], bc_metrics = teacher_behavior_cloning(
+                bc_scores, obs['candidate_valid'], teacher_plan, teacher_mask, obs['is_last'])
+            metrics.update(bc_metrics)
+
+        keep = min(self.config.imag_last or length, length)
+        horizon = self.config.imag_length
+        starts = self.dyn.starts(dyn_entry, dyn, keep)
+        pool = {key: obs[key][:, -keep:].reshape((batch * keep, *obs[key].shape[2:]))
+                for key in SET_KEYS}
+        pool_context = self._action_context(pool)
+        def policyfn(state):
+            distribution, _ = self._set_policy(state, pool)
+            action = sample(distribution)
+            action['_semantic'] = self._select_context(pool_context, action['plan'])
+            return action
+        _, imgfeat, imgprev = self.dyn.imagine(starts, policyfn, horizon, training)
+        first = jax.tree.map(lambda x: x[:, -keep:].reshape((batch * keep, 1, *x.shape[2:])), feat)
+        imgfeat = concat([sg(first, skip=self.config.ac_grads), sg(imgfeat)], 1)
+        last = jax.tree.map(lambda x: x[:, None], policyfn(jax.tree.map(lambda x: x[:, -1], imgfeat)))
+        imgact = concat([imgprev, last], 1)
+        repeated = {key: jnp.broadcast_to(value[:, None],
+                    (batch * keep, horizon + 1, *value.shape[1:])) for key, value in pool.items()}
+        distribution, _ = self._set_policy(imgfeat, repeated)
+        inp = self.feat2tensor(imgfeat)
+        imagined, imagined_out, imagined_metrics = imag_loss(
+            {'plan': imgact['plan']}, self.rew(inp, 2).pred(), self.con(inp, 2).prob(1),
+            distribution, self.val(inp, 2), self.slowval(inp, 2), self.retnorm,
+            self.valnorm, self.advnorm, update=training, contdisc=self.config.contdisc,
+            horizon=self.config.horizon, **self.config.imag_loss)
+        losses.update({key: value.mean(1).reshape(batch, keep) for key, value in imagined.items()})
+        metrics.update(imagined_metrics)
+        selected_valid = jnp.take_along_axis(
+            repeated['candidate_valid'], imgact['plan'][..., None], -1)[..., 0]
+        metrics['imag/invalid_action_rate'] = (~selected_valid).astype(jnp.float32).mean()
+        metrics['imag/frozen_current_pool'] = jnp.asarray(1.)
+        metrics['set/unknown_candidate_fraction'] = (obs['candidate_unknown'] * valid).sum() / jnp.maximum(valid.sum(), 1.)
+        if self.config.repval_loss:
+            state = sg(feat, skip=self.config.repval_grad)
+            sliced = lambda x: x[:, -keep:]
+            rep_losses, _, rep_metrics = repl_loss(
+                sliced(obs['is_last']), sliced(obs['is_terminal']), sliced(obs['reward']),
+                imagined_out['ret'][:, 0].reshape(batch, keep),
+                self.val(self.feat2tensor(jax.tree.map(sliced, state)), 2),
+                self.slowval(self.feat2tensor(jax.tree.map(sliced, state)), 2),
+                self.valnorm, update=training, horizon=self.config.horizon, **self.config.repl_loss)
+            losses.update(rep_losses)
+            metrics.update(prefix(rep_metrics, 'reploss'))
+        assert set(losses) == set(self.scales), (sorted(losses), sorted(self.scales))
+        metrics.update({f'loss/{key}': value.mean() for key, value in losses.items()})
+        total = sum(value.mean() * self.scales[key] for key, value in losses.items())
+        return total, ((enc, dyn, dec), (enc_entry, dyn_entry, dec_entry),
+                       dict(tokens=tokens, repfeat=feat, losses=losses), metrics)
+
+
+def create_graph_agent(obs_space, act_space, config):
+    actor_type = getattr(config, 'actor_type', 'legacy_actor')
+    if actor_type == 'legacy_actor':
+        return GraphAgent(obs_space, act_space, config)
+    if actor_type == 'semantic_set':
+        return SemanticSetAgent(obs_space, act_space, config)
+    raise ValueError(f'unknown actor_type: {actor_type}')

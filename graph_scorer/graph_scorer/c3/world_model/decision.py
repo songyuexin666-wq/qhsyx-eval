@@ -15,6 +15,7 @@ class ObservedDecision:
     plan_menu: tuple
     action_table_sha256: str
     hetero_graph_payload: dict
+    admission_evidence: tuple = ()
 
 
 class ObservedDecisionBuilder:

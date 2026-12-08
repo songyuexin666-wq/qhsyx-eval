@@ -36,6 +36,14 @@ def observation_sha256(observation, keys):
 
 def observed_candidate_audit(observation):
     """Classify legal button plans from the delivered action and graph ABI."""
+    if 'candidate_valid' in observation:
+        from graph_scorer.c3.planning.candidate_semantics import SKILLS
+        valid = np.flatnonzero(np.asarray(observation['candidate_valid']))
+        semantics = np.asarray(observation['candidate_semantics'])
+        press = [int(i) for i in valid if semantics[i, :, SKILLS.index('PRESS')].any()]
+        return dict(valid_plan_count=len(valid), press_slots=press,
+                    call_slots=None, select_slots=None,
+                    facility_action_audit='unavailable_in_semantic_r1')
     valid = np.flatnonzero(np.asarray(observation['candidatevalid']) > .5)
     plans = len(observation['candidatevalid'])
     candidates = np.asarray(observation['candidates'], np.float32).reshape(
@@ -73,11 +81,6 @@ def make_agent(run, output, worker, action_selection, policy_platform):
     import elements
     import c3_dreamerv3_graph_agent as agent_module
 
-    GraphAgent = agent_module.GraphAgent
-    if (action_selection == 'greedy' and
-            getattr(GraphAgent, 'eval_action_selection', None)
-            != 'argmax_observed_valid'):
-        raise ValueError('greedy evaluation requires an agent with argmax eval mode')
 
     obs_space = {key: value for key, value in worker.obs_space.items()
                  if not key.startswith('log/')}
@@ -91,7 +94,12 @@ def make_agent(run, output, worker, action_selection, policy_platform):
     nested['jax'] = dict(config.jax)
     nested['jax']['precompile'] = False
     config = elements.Config(nested)
-    agent = GraphAgent(obs_space, act_space, elements.Config(
+    actor_class = (agent_module.SemanticSetAgent if getattr(config.agent, 'actor_type', 'legacy_actor')
+                   == 'semantic_set' else agent_module.GraphAgent)
+    if action_selection == 'greedy' and getattr(actor_class, 'eval_action_selection', None) not in (
+            'argmax_observed_valid', 'semantic_argmax_observed_valid'):
+        raise ValueError('greedy evaluation requires an explicit argmax contract')
+    agent = agent_module.create_graph_agent(obs_space, act_space, elements.Config(
         **config.agent, logdir=config.logdir, seed=config.seed,
         jax=config.jax, batch_size=config.batch_size,
         batch_length=config.batch_length,
@@ -176,16 +184,20 @@ def evaluate(args):
                     mode = 'eval' if args.action_selection == 'greedy' else 'train'
                     carry, action, policy_out = agent.policy(carry, batch, mode=mode)
                     slot = int(np.asarray(action['plan'])[0])
-                if not np.asarray(observation['candidatevalid'])[slot]:
+                if agent is not None and any(bool(np.asarray(policy_out.get(key, False)).any())
+                        for key in ('log/empty_candidates', 'log/unresolved_semantic_tie')):
+                    raise ValueError('semantic policy has no unique valid physical selection')
+                mask_key = 'candidate_valid' if 'candidate_valid' in observation else 'candidatevalid'
+                if not np.asarray(observation[mask_key])[slot]:
                     raise ValueError(f'policy selected invalid plan {slot}')
                 candidate_audit = observed_candidate_audit(observation)
                 ranking = None
                 if agent is not None and args.action_selection == 'greedy':
                     logits = np.asarray(policy_out['log/policy_logits'])[0]
-                    decoder_logits = np.asarray(
-                        policy_out['log/predicted_candidatevalid_logits'])[0]
+                    decoder_logits = (np.asarray(policy_out['log/predicted_candidatevalid_logits'])[0]
+                                      if 'log/predicted_candidatevalid_logits' in policy_out else None)
                     selected_logit = float(logits[slot])
-                    select_slots = candidate_audit['select_slots']
+                    select_slots = candidate_audit['select_slots'] or []
                     best_select = (max(select_slots, key=lambda index: logits[index])
                                    if select_slots else None)
                     ranking = dict(selected_logit=selected_logit,
