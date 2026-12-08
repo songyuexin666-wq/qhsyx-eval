@@ -6,6 +6,7 @@ from graph_scorer.c3.world_state.snapshot import WorldStateAssembler
 from ..planning.bridge import build_planning_snapshot
 from ..planning.hetero_graph import build_plan_hetero_graph
 from ..planning.action_space import build_plan_menu, explicit_plan_menu_digest
+from ..planning.feasibility_delivery import capture_planning_sources
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,7 @@ class ObservedDecision:
     action_table_sha256: str
     hetero_graph_payload: dict
     admission_evidence: tuple = ()
+    condition_sources: Any = None
 
 
 class ObservedDecisionBuilder:
@@ -69,4 +71,8 @@ class ObservedDecisionBuilder:
                                      max_atoms_per_robot=self.max_atoms_per_robot))
         if not menu:
             raise ValueError('empty observed action menu')
-        return ObservedDecision(result,snapshot,menu,explicit_plan_menu_digest(menu),graph.to_payload())
+        sources = capture_planning_sources(snapshot,mission=self.parse_result.mission,
+            perception_capabilities=self.perception_capabilities,
+            completed_task_ids=completed_task_ids,information_cutoff=information_cutoff)
+        return ObservedDecision(result,snapshot,menu,explicit_plan_menu_digest(menu),
+                                graph.to_payload(),condition_sources=sources)
