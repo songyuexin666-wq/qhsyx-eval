@@ -256,3 +256,31 @@ report_length: 3
         require_independent=False,upstream=tmp_path,batch_size=1,audit_full_episode=False)
     with pytest.raises(ValueError,match='training-time evaluation binding'):evaluation.score(args)
     assert not loaded
+
+
+@pytest.mark.parametrize('tamper',['hash_only','proof_and_hash','missing_proof'])
+def test_resealed_child_spec_cannot_change_execution_contract(tmp_path,tamper):
+    import hashlib
+    from c3_nsr_evaluation import derive_dataset
+    from evaluate_c3_world_model import verify_dataset,canonical_bytes
+    from c3_evaluation_contract import file_sha256
+    parent=tmp_path/'parent';child=tmp_path/'child'
+    frozen_fixture(parent);frozen_fixture(child,True)
+    for directory,enabled in ((parent,False),(child,True)):
+        spec=directory/'spec.json';spec.write_text(json.dumps({'kwargs':{'nsr_enabled':enabled,'max_segments':64}}))
+        m=json.loads((directory/'manifest.json').read_text());m['worker_spec_sha256']=file_sha256(spec);m.pop('frozen_sha256')
+        m['frozen_sha256']=hashlib.sha256(canonical_bytes(m)).hexdigest();(directory/'manifest.json').write_text(json.dumps(m))
+    original={p.name:p.read_bytes() for p in parent.iterdir()}
+    derive_dataset(parent,child,parent/'spec.json',child/'spec.json');verify_dataset(child)
+    m=json.loads((child/'manifest.json').read_text())
+    spec=json.loads((child/'spec.json').read_text());spec['kwargs']['max_segments']=999
+    (child/'spec.json').write_text(json.dumps(spec));m['worker_spec_sha256']=file_sha256(child/'spec.json')
+    if tamper=='proof_and_hash':
+        m['nsr_derivation']['spec_evidence']={
+            'parent':dict(raw_utf8=(parent/'spec.json').read_text(),sha256=file_sha256(parent/'spec.json')),
+            'extension':dict(raw_utf8=(child/'spec.json').read_text(),sha256=file_sha256(child/'spec.json'))}
+    if tamper=='missing_proof':m['nsr_derivation'].pop('spec_evidence',None)
+    m.pop('frozen_sha256');m['frozen_sha256']=hashlib.sha256(canonical_bytes(m)).hexdigest()
+    (child/'manifest.json').write_text(json.dumps(m))
+    with pytest.raises(ValueError,match='spec'):verify_dataset(child)
+    assert original=={p.name:p.read_bytes() for p in parent.iterdir()}

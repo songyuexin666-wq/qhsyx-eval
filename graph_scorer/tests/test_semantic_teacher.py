@@ -52,7 +52,7 @@ def test_qa_or_undeclared_sources_cannot_be_semantic_teacher():
     spec=dict(worker_scenes=[dict(scene_id='scene',scene='scene.glb',navmesh='scene.navmesh')])
     validate_train_pool(pool,spec)
     with pytest.raises(ValueError):validate_train_pool(dict(pool,split='Dev'),spec)
-    manifest=dict(schema=SEMANTIC_TEACHER_SCHEMA,source='declared_train_scene_task_source_only',
+    manifest=dict(schema=SEMANTIC_TEACHER_SCHEMA,nsr_target_schema='c3_nsr_transition_targets_v2',source='declared_train_scene_task_source_only',
         observation_contract=OBSERVATION_CONTRACT,selection_policy='all_collected_episodes_no_success_filter',
         train_pool=pool,source_datasets=[],generator=dict(kind='model_free',actor_source_sha256='a'*64),
         episodes=[dict(scene_id='scene',variant_id=None)])

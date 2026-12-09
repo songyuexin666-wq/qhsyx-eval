@@ -21,6 +21,11 @@ LABEL = 'entity_feasibility'
 KNOWN = LABEL + '_known'
 APPLICABLE = LABEL + '_applicable'
 APPKNOWN = LABEL + '_applicability_known'
+NSR_TARGET_SCHEMA = 'c3_nsr_transition_targets_v2'
+NEXT_TARGET_KEYS = ('nsr_next_labels', 'nsr_next_mask', 'nsr_next_matched',
+                    'nsr_next_skill_labels', 'nsr_next_skill_mask',
+                    'nsr_next_applicable', 'nsr_next_applicability_known')
+
 ARRAY_KEYS = (LABEL, KNOWN, APPLICABLE, APPKNOWN, 'entity_present',
               'robot_present', 'skill_avail', 'skill_avail_known')
 
@@ -247,6 +252,8 @@ class TransitionSupervision:
     labels: np.ndarray
     mask: np.ndarray
     matched_entities: np.ndarray
+    applicable: np.ndarray
+    applicability_known: np.ndarray
     skill_labels: np.ndarray
     skill_mask: np.ndarray
     coverage: dict
@@ -269,6 +276,8 @@ def transition_supervision(before, after):
         raise ValueError('episode robot roster changed')
     labels=np.full(before.arrays[LABEL].shape,UNKNOWN,np.int8)
     mask=np.zeros(labels.shape,bool)
+    applicable=np.zeros(labels.shape,bool)
+    applicability_known=np.zeros(labels.shape,bool)
     present=before.arrays['entity_present'][:,None,None,None] & before.arrays['robot_present'][None,:,None,None]
     labels[np.broadcast_to(~present,labels.shape)]=PADDING
     matched=np.zeros(before.manifest['entity_capacity'],bool)
@@ -281,6 +290,8 @@ def transition_supervision(before, after):
             rr=nr.index(robot)
             labels[i,r]=after.arrays[LABEL][j,rr]
             mask[i,r]=after.arrays[KNOWN][j,rr]
+            applicable[i,r]=after.arrays[APPLICABLE][j,rr]
+            applicability_known[i,r]=after.arrays[APPKNOWN][j,rr]
     skill_labels=np.full(before.arrays['skill_avail'].shape,PADDING,np.int8)
     skill_mask=np.zeros(skill_labels.shape,bool)
     for r,robot in enumerate(br):
@@ -291,7 +302,8 @@ def transition_supervision(before, after):
                   supervised_cells=int(mask.sum()),
                   # task_ready is repeated across R; count it once per entity/skill.
                   unique_task_ready_cells=int(mask[...,2].any(axis=1).sum()))
-    return TransitionSupervision(labels,mask,matched,skill_labels,skill_mask,coverage)
+    return TransitionSupervision(labels,mask,matched,applicable,applicability_known,
+                                 skill_labels,skill_mask,coverage)
 
 
 def write_record(path, batch):

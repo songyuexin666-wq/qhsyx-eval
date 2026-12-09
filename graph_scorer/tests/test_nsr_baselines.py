@@ -65,3 +65,29 @@ def test_no_feas_pool_ignores_condition_values_and_keeps_structural_candidates()
 def test_parameter_counts_exclude_integer_training_counter():
     counts=parameter_counts({'updates':np.array(2,np.int32),'pol/kernel':np.ones((2,3),np.float32)})
     assert counts['backbone']==6
+
+
+@pytest.mark.parametrize('state,expected_label,expected_known',[
+    ('positive',1.,True),('negative',0.,True),('unknown',None,False),
+    ('unknown_applicability',None,False),('unmatched',None,False),('padding',None,False)])
+def test_future_navigation_target_preserves_delivered_applicability(state,expected_label,expected_known):
+    # Actual contract: N/A and unknown both encode -1; padding=-2.
+    y=np.ones((1,1,3,10,3),np.int8);known=np.ones_like(y,bool)
+    app=np.ones_like(y,bool);ak=np.ones_like(y,bool)
+    y[0,0,0,0,1]=-1;known[0,0,0,0,1]=False;app[0,0,0,0,1]=False
+    matched=np.ones((1,1),bool)
+    if state=='negative':y[0,0,0,0,0]=0
+    if state=='unknown':y[0,0,0,0,0]=-1;known[0,0,0,0,0]=False
+    if state=='unknown_applicability':ak[0,0,0,0,1]=False
+    if state=='unmatched':matched[:]=False
+    if state=='padding':
+        y[0,0,0,0,1]=-2;app[0,0,0,0,1]=False;ak[0,0,0,0,1]=False
+    obs=dict(nsr_next_labels=y,nsr_next_mask=known,nsr_next_matched=matched,
+        nsr_next_applicable=app,nsr_next_applicability_known=ak,
+        nsr_candidate_entity=np.array([[[0,-1,-1]]]),nsr_candidate_skill=np.array([[[0,2,2]]]),
+        nsr_candidate_mapped=np.array([[[True,False,False]]]),
+        nsr_next_skill_labels=np.ones((1,3,10)),nsr_next_skill_mask=np.ones((1,3,10),bool),
+        candidate_valid=np.ones((1,1),bool),is_last=np.zeros(1,bool))
+    probability,mask=covered_future_target(obs)
+    assert bool(np.asarray(mask)[0,0]) is expected_known
+    if expected_known:assert float(np.asarray(probability)[0,0])==expected_label

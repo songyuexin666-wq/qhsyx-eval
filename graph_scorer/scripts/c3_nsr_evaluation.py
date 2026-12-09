@@ -14,9 +14,11 @@ def runtime_binding(config, integration):
     """Persist at training time; evaluation compares instead of refreshing hashes."""
     root=Path(__file__).resolve().parents[1]
     files=['scripts/c3_condition_effect.py','scripts/c3_feasibility_reasoner.py',
-           'scripts/c3_empirical.py','scripts/c3_nsr_baselines.py','scripts/c3_dreamerv3_graph_agent.py',
+           'scripts/c3_empirical.py','scripts/c3_nsr_replay.py','scripts/c3_nsr_baselines.py','scripts/c3_dreamerv3_graph_agent.py',
            'graph_scorer/c3/planning/feasibility_adapter.py',
            'graph_scorer/c3/planning/feasibility_contract.py',
+           'graph_scorer/c3/planning/feasibility_tensor.py',
+           'graph_scorer/c3/world_model/nsr_delivered.py',
            'graph_scorer/c3/world_model/dynamic_semantic_kb.py']
     return dict(schema='c3_nsr_evaluation_binding_v1',condition=schema_manifest(),
         sources={p:file_sha256(root/p) for p in files},
@@ -251,15 +253,44 @@ def evaluate_dataset(agent, dataset, manifest, *, seed):
     return dict(pooled_result(results),kb_resets=resets,stage_latency=predictor.timings if predictor else [])
 
 
+def _verify_spec_extension(evidence, parent_hash, extension_hash):
+    """Recheck exact persisted bytes and the NSR-only delta on every acceptance."""
+    import hashlib
+    specs=[]
+    if not isinstance(evidence,dict) or set(evidence)!={'parent','extension'}:
+        raise ValueError('derived NSR spec proof missing')
+    for name,expected in (('parent',parent_hash),('extension',extension_hash)):
+        proof=evidence[name]
+        if not isinstance(proof,dict) or not isinstance(proof.get('raw_utf8'),str):
+            raise ValueError('derived NSR spec bytes missing')
+        raw=proof['raw_utf8'].encode('utf-8')
+        if hashlib.sha256(raw).hexdigest()!=expected or proof.get('sha256')!=expected:
+            raise ValueError('derived NSR spec hash mismatch')
+        try:
+            spec=json.loads(raw)
+        except (ValueError,UnicodeError) as error:
+            raise ValueError('invalid derived NSR spec JSON') from error
+        if not isinstance(spec,dict) or not isinstance(spec.get('kwargs'),dict):
+            raise ValueError('invalid derived NSR spec structure')
+        for key in ('nsr_enabled','nsr_entity_capacity','kb_enabled'):
+            spec['kwargs'].pop(key,None)
+        specs.append(spec)
+    if specs[0]!=specs[1]:
+        raise ValueError('NSR worker spec changed frozen base configuration')
+
+
 def verify_derivation(directory, manifest):
     from evaluate_c3_world_model import verify_dataset
     derived=manifest['nsr_derivation']
+    if derived.get('schema')!='c3_nsr_sealed_extension_v2':
+        raise ValueError('derived NSR spec proof version missing or obsolete')
     parent_path=Path(derived['parent_directory']).resolve()
     if parent_path==Path(directory).resolve() or json.loads((parent_path/'manifest.json').read_text()).get('nsr_derivation'):
         raise ValueError('NSR extension must reference original sealed parent, not derived cycle/chain')
     parent_dir,parent=verify_dataset(parent_path)
     if parent['frozen_sha256']!=derived['parent_frozen_sha256']:
         raise ValueError('derived NSR parent hash mismatch')
+    _verify_spec_extension(derived.get('spec_evidence'),parent['worker_spec_sha256'],manifest['worker_spec_sha256'])
     if len(parent['episodes'])!=len(manifest['episodes']): raise ValueError('derived episode quota mismatch')
     base=parent['observation_spaces'];extended=manifest['observation_spaces']
     if derived.get('parent_worker_spec_sha256')!=parent['worker_spec_sha256'] or derived.get('base_observation_spaces')!=base:
@@ -282,13 +313,10 @@ def derive_dataset(parent_directory, extended_directory, parent_spec, extended_s
     parent_dir,parent=verify_dataset(parent_directory)
     directory,manifest=verify_dataset(extended_directory)
     if directory==parent_dir or manifest.get('nsr_derivation'): raise ValueError('new extension dataset required')
-    old=json.loads(Path(parent_spec).read_text());new=json.loads(Path(extended_spec).read_text())
-    for key in ('nsr_enabled','nsr_entity_capacity','kb_enabled'):
-        new['kwargs'].pop(key,None);old['kwargs'].pop(key,None)
-    if new!=old: raise ValueError('NSR worker spec changed frozen base configuration')
-    if file_sha256(parent_spec)!=parent['worker_spec_sha256'] or file_sha256(extended_spec)!=manifest['worker_spec_sha256']:
-        raise ValueError('derivation worker spec identity mismatch')
-    manifest['nsr_derivation']=dict(schema='c3_nsr_sealed_extension_v1',
+    evidence={name:dict(raw_utf8=Path(path).read_bytes().decode('utf-8'),sha256=file_sha256(path))
+              for name,path in (('parent',parent_spec),('extension',extended_spec))}
+    _verify_spec_extension(evidence,parent['worker_spec_sha256'],manifest['worker_spec_sha256'])
+    manifest['nsr_derivation']=dict(schema='c3_nsr_sealed_extension_v2',spec_evidence=evidence,
         parent_directory=str(parent_dir),parent_frozen_sha256=parent['frozen_sha256'],
         parent_worker_spec_sha256=parent['worker_spec_sha256'],
         base_observation_spaces=parent['observation_spaces'],

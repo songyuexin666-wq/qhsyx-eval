@@ -121,6 +121,9 @@ def test_teacher_artifact_aligns_next_labels_and_masks_final_row(tmp_path):
     assert arrays['nsr_next_matched'][0,0]
     assert arrays['nsr_next_mask'][0].any()
     assert not arrays['nsr_next_mask'][-1].any()
+    assert arrays['nsr_next_applicability_known'][0].any()
+    assert not arrays['nsr_next_applicability_known'][-1].any()
+    assert not arrays['nsr_next_applicable'][-1].any()
     with pytest.raises(ValueError,match='frame count'):
         teacher_supervision(tmp_path,3)
 
@@ -138,3 +141,24 @@ def test_real_semantic_proxy_refresh_keeps_lifecycle_identity():
     assert first[0]['identity_generation']==second[0]['identity_generation']==0
     assert first[0]['last_capture_time']<second[0]['last_capture_time']
     assert second[0]['kind']=='door'
+
+
+def test_future_applicability_is_identity_matched_delivered_evidence():
+    from graph_scorer.c3.planning.feasibility_tensor import APPLICABLE, APPKNOWN, LABEL, KNOWN
+    before,_=frame()
+    after,_=frame(1,target='renamed-routing-id')
+    b=tensorize_frame(before,entity_capacity=4)
+    n=tensorize_frame(after,entity_capacity=4)
+    sup=transition_supervision(b,n)
+    assert sup.matched_entities[0]
+    np.testing.assert_array_equal(sup.applicable[0],n.arrays[APPLICABLE][0])
+    np.testing.assert_array_equal(sup.applicability_known[0],n.arrays[APPKNOWN][0])
+    na=(~n.arrays[APPLICABLE][0]) & n.arrays[APPKNOWN][0]
+    assert na.any()
+    assert np.all(sup.labels[0][na]==-1) and not sup.mask[0][na].any()
+    unknown=(~n.arrays[APPKNOWN][0]) & (n.arrays[LABEL][0]==-1)
+    assert unknown.any() and not sup.applicability_known[0][unknown].any()
+    assert not sup.applicability_known[1:].any()  # padding is not N/A
+    changed,_=frame(1,generation=1)
+    missing=transition_supervision(b,tensorize_frame(changed,entity_capacity=4))
+    assert not missing.applicability_known.any() and not missing.applicable.any()

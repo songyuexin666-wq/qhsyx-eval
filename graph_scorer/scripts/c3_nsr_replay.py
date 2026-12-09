@@ -11,6 +11,8 @@ def empty_targets(batch):
     labels=np.where(present,-1,-2).astype(np.int8)
     labels=np.broadcast_to(labels,batch.arrays['entity_feasibility'].shape).copy()
     return dict(nsr_next_labels=labels,
+        nsr_next_applicable=np.zeros_like(batch.arrays['entity_feasibility_known']),
+        nsr_next_applicability_known=np.zeros_like(batch.arrays['entity_feasibility_known']),
         nsr_next_mask=np.zeros_like(batch.arrays['entity_feasibility_known']),
         nsr_next_matched=np.zeros_like(batch.arrays['entity_present']),
         nsr_next_skill_labels=np.full_like(batch.arrays['skill_avail'],-1),
@@ -57,6 +59,7 @@ def online_nsr_callback(add, workers):
             old,previous= pending.pop(worker)
             sup=transition_supervision(previous,batch)
             targets=dict(nsr_next_labels=sup.labels,nsr_next_mask=sup.mask,
+                nsr_next_applicable=sup.applicable,nsr_next_applicability_known=sup.applicability_known,
                 nsr_next_matched=sup.matched_entities,nsr_next_skill_labels=sup.skill_labels,
                 nsr_next_skill_mask=sup.skill_mask)
             if kb_workers[worker]: targets.update(execution_target(worker,previous,old))
@@ -69,3 +72,30 @@ def online_nsr_callback(add, workers):
         else:
             pending[worker]=(dict(row),batch)
     return callback
+
+
+def validate_target_fields(rows):
+    """Reject v1 extras; N/A cannot be reconstructed from unknown label values."""
+    from graph_scorer.c3.planning.feasibility_tensor import NEXT_TARGET_KEYS
+    missing=set(NEXT_TARGET_KEYS)-set(rows)
+    if missing: raise ValueError('NSR target schema v2 fields missing: '+str(sorted(missing)))
+    labels=np.asarray(rows['nsr_next_labels'])
+    if labels.ndim < 4 or labels.shape[-3:]!=(3,10,3) or labels.dtype!=np.int8:
+        raise ValueError('NSR target labels shape/dtype mismatch')
+    for key in ('nsr_next_mask','nsr_next_applicable','nsr_next_applicability_known'):
+        value=np.asarray(rows[key])
+        if value.shape!=labels.shape or value.dtype!=np.dtype(bool):
+            raise ValueError('NSR target applicability/mask shape/dtype mismatch')
+    matched=np.asarray(rows['nsr_next_matched'])
+    if matched.shape!=labels.shape[:-3] or matched.dtype!=np.dtype(bool):
+        raise ValueError('NSR target identity mask shape/dtype mismatch')
+    if np.any(rows['nsr_next_applicability_known'] & ~matched[...,None,None,None]):
+        raise ValueError('unmatched NSR target cannot assert applicability')
+    return True
+
+
+def validate_target_replay(replay):
+    for chunk in replay.chunks.values():
+        if chunk.data and chunk.length:
+            validate_target_fields({k:v[:chunk.length] for k,v in chunk.data.items()
+                                    if k.startswith('nsr_next_')})

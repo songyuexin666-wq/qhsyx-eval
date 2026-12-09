@@ -33,8 +33,11 @@ def nsr_observations():
     after,_=frame(1)
     sup=transition_supervision(batch,tensorize_frame(after,entity_capacity=128,robot_capacity=3))
     targets=dict(nsr_next_labels=sup.labels,nsr_next_mask=sup.mask,nsr_next_matched=sup.matched_entities,
+        nsr_next_applicable=sup.applicable,nsr_next_applicability_known=sup.applicability_known,
         nsr_next_skill_labels=sup.skill_labels,nsr_next_skill_mask=sup.skill_mask)
     targets={k:np.broadcast_to(v,(1,3,*v.shape)).copy() for k,v in targets.items()}
+    targets['nsr_next_applicable'][:,-1]=False
+    targets['nsr_next_applicability_known'][:,-1]=False
     targets['nsr_next_mask'][:,-1]=False
     targets['nsr_next_skill_mask'][:,-1]=False
     return obs,targets
@@ -155,3 +158,23 @@ def test_nsr_next_targets_remain_aligned_after_production_replay_context_cut():
     for key in NEXT_KEYS:
         np.testing.assert_array_equal(aligned[key],data[key][:,1:])
     np.testing.assert_array_equal(previous,model._action_context(obs)[:,:-1,0])
+
+
+def test_old_replay_targets_rejected_by_agent_and_resume_audit():
+    import pytest
+    from types import SimpleNamespace
+    from c3_nsr_replay import validate_target_replay
+    nn.COMPUTE_DTYPE=jnp.float32
+    obs,targets=nsr_observations()
+    old=dict(targets);old.pop('nsr_next_applicability_known')
+    chunk=SimpleNamespace(data=old,length=1)
+    with pytest.raises(ValueError,match='target schema v2'):
+        validate_target_replay(SimpleNamespace(chunks={0:chunk}))
+    model=object.__new__(SemanticSetAgent)
+    model.__init__(spaces(obs,2),{'plan':elements.Space(np.int32,(),0,5)},elements.Config(config()))
+    data=dict(obs,**old,plan=np.zeros((1,3),np.int32),consec=np.zeros((1,3),np.int32),
+        stepid=np.zeros((1,3,20),np.uint8))
+    def apply(data):
+        return model._apply_replay_context(model.init_train(1),data)
+    with pytest.raises(ValueError,match='target schema v2'):
+        nj.pure(apply)({},data,seed=3)

@@ -266,6 +266,10 @@ def import_scratch_teachers(replay, datasets, obs_space, ext_space, run, *,
     for dataset in datasets:
         dataset = Path(dataset).resolve()
         manifest = json.loads((dataset / 'manifest.json').read_text())
+        if 'nsr_next_labels' in expected:
+            from graph_scorer.c3.planning.feasibility_tensor import NSR_TARGET_SCHEMA
+            if manifest.get('nsr_target_schema')!=NSR_TARGET_SCHEMA:
+                raise ValueError('NSR teacher target schema mismatch')
         if semantic:
             from c3_semantic_teacher import validate_semantic_dataset
             validate_semantic_dataset(manifest,dataset,semantic_worker_spec,semantic_train_pool)
@@ -289,6 +293,9 @@ def import_scratch_teachers(replay, datasets, obs_space, ext_space, run, *,
                     if key in expected and key not in rows:
                         dtype, shape = expected[key]
                         rows[key] = np.zeros((len(rows['plan']), *shape), dtype=dtype)
+            if 'nsr_next_labels' in expected:
+                from c3_nsr_replay import validate_target_fields
+                validate_target_fields(rows)
             _validate_teacher_rows(rows, expected, episode)
             if semantic:
                 from c3_semantic_teacher import validate_semantic_bindings

@@ -19,9 +19,14 @@ class BlackBoxFeasibilityHead(nj.Module):
 
 def covered_future_target(obs):
     """Only the delivered NSR-covered conjunction, never global joint hard legality."""
-    y=obs['nsr_next_labels'];known=obs['nsr_next_mask']
+    y=obs['nsr_next_labels']
+    matched=obs['nsr_next_matched'][...,:,None,None,None]
+    known=obs['nsr_next_mask'] & matched
+    # N/A is delivered applicability evidence, not a guess from -1 labels.
+    applicable=obs['nsr_next_applicable']
+    applicability_known=obs['nsr_next_applicability_known'] & matched
     result=DifferentiableFeasibilityReasoner()(jnp.where(known,y,.5),
-        jnp.ones_like(known),jnp.ones_like(known),known,
+        applicable,applicability_known,known,
         obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],obs['nsr_candidate_mapped'],
         obs['nsr_next_skill_labels'],obs['nsr_next_skill_mask'])
     mask=result['known'] & obs['candidate_valid'] & ~obs['is_last'][...,None]

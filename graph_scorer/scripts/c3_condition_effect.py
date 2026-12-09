@@ -16,8 +16,7 @@ NSR_BASE_KEYS = (
     'skill_avail', 'skill_avail_known', 'candidate_entity', 'candidate_skill',
     'candidate_mapped', 'context_node', 'context_node_valid', 'context_task_node',
     'context_task_node_valid', 'context_skill', 'robot_node')
-NEXT_KEYS = ('nsr_next_labels','nsr_next_mask','nsr_next_matched',
-             'nsr_next_skill_labels','nsr_next_skill_mask')
+from graph_scorer.c3.planning.feasibility_tensor import NEXT_TARGET_KEYS as NEXT_KEYS
 
 
 class ConditionEffectHead(nj.Module):

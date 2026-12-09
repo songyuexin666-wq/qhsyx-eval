@@ -158,6 +158,9 @@ def replay_contains_trajectories(root, trajectories, *, terminal_successors=(), 
                     # Cache contents are mutable and excluded by the field contract.
                     values = {name: archive[name] for name in archive.files
                               if name not in _MUTABLE_CACHE_FIELDS}
+                    if 'nsr_entity_feasibility' in values:
+                        from c3_nsr_replay import validate_target_fields
+                        validate_target_fields(values)
                     if inspect_chunk is not None:
                         inspect_chunk(path, values)
                     for schema, group in groups.items():

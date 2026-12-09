@@ -186,6 +186,8 @@ def teacher_supervision(directory, length):
     batches = [read_record(p) for p in paths]
     labels = np.full((length,)+batches[0].arrays[LABEL].shape,-1,np.int8)
     mask = np.zeros(labels.shape,bool)
+    applicable = np.zeros(labels.shape,bool)
+    applicability_known = np.zeros(labels.shape,bool)
     matched = np.zeros((length,batches[0].manifest['entity_capacity']),bool)
     skill_labels=np.full((length,)+batches[0].arrays['skill_avail'].shape,-1,np.int8)
     skill_mask=np.zeros(skill_labels.shape,bool)
@@ -193,7 +195,9 @@ def teacher_supervision(directory, length):
         supervision = transition_supervision(batches[i],batches[i+1])
         labels[i],mask[i],matched[i] = supervision.labels,supervision.mask,supervision.matched_entities
         skill_labels[i],skill_mask[i] = supervision.skill_labels,supervision.skill_mask
+        applicable[i],applicability_known[i] = supervision.applicable,supervision.applicability_known
     return dict(nsr_next_labels=labels,nsr_next_mask=mask,nsr_next_matched=matched,
+                nsr_next_applicable=applicable,nsr_next_applicability_known=applicability_known,
                 nsr_next_skill_labels=skill_labels,nsr_next_skill_mask=skill_mask)
 
 

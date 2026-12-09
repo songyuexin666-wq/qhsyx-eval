@@ -1381,7 +1381,8 @@ def train(args):
             manifest['cooperation_policy']=dict(schema='nsr_cooperation_policy_v1',**optional)
         if nsr_enabled:
             manifest['imagination_candidate_source']='current_delivered_binding_robot_single_control_templates'
-            manifest['nsr']=dict(model_schema='c3_condition_effect_single_control_v1',
+            from graph_scorer.c3.planning.feasibility_tensor import NSR_TARGET_SCHEMA
+            manifest['nsr']=dict(target_schema=NSR_TARGET_SCHEMA,model_schema='c3_condition_effect_single_control_v1',
                 feasibility_mode=feasibility_mode,condition_schema='entity_skill_feasibility_v3',entity_capacity=128,robot_capacity=3,
                 template_capacity=385,template_scope='one_active_control_plus_hold',
                 condition_focal_gamma=2.,transition_weight=4.,
@@ -1504,6 +1505,9 @@ def train(args):
         cp = elements.Checkpoint(elements.Path(str(logdir / 'ckpt')))
         cp.agent, cp.replay, cp.step, cp.updates = agent, replay, step, updates
         cp.load_or_save()
+        if nsr_enabled:
+            from c3_nsr_replay import validate_target_replay
+            validate_target_replay(replay)
         if resuming and datasets and not (logdir / 'teacher_imports.json').exists():
             raise ValueError('resume lacks completed teacher import evidence')
         if datasets and not resuming:

@@ -276,6 +276,8 @@ def collect(args):
             arrays['plan'] = np.asarray(actions,np.int32)
             nsr_directory = worker.worker_info.get('nsr_directory')
             if nsr_directory:
+                from graph_scorer.c3.planning.feasibility_tensor import NSR_TARGET_SCHEMA
+                metadata['nsr_target_schema']=NSR_TARGET_SCHEMA
                 from graph_scorer.c3.world_model.nsr_delivered import teacher_supervision
                 arrays.update({'extra__'+key:value for key,value in
                     teacher_supervision(nsr_directory,len(actions)).items()})

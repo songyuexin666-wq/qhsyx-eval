@@ -1251,7 +1251,7 @@ class SemanticSetAgent(GraphAgent):
             for key in NEXT_KEYS:
                 shape = ((128,) if key == 'nsr_next_matched' else
                          (3,10) if 'skill' in key else (128,3,10,3))
-                dtype = bool if 'mask' in key or 'matched' in key else np.int8
+                dtype = np.int8 if key.endswith('labels') else bool
                 spaces[key] = elements.Space(dtype,shape)
         if self.kb_enabled:
             spaces.update(nsr_execution_label=elements.Space(np.float32,()),
@@ -1490,6 +1490,8 @@ class SemanticSetAgent(GraphAgent):
                                 if offset else selected)
         obs = dict(obs, _action_plan=data['plan'][:, offset:])
         if self.nsr_enabled:
+            missing=set(NEXT_KEYS)-set(data)
+            if missing: raise ValueError('NSR target schema v2 fields missing: '+str(sorted(missing)))
             obs.update({key:data[key][:,offset:] for key in NEXT_KEYS})
         if self.kb_enabled: obs.update({key:data[key][:,offset:] for key in EXEC_KEYS})
         return carry, obs, prevact, stepid

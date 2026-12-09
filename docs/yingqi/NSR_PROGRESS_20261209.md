@@ -1,12 +1,12 @@
 # NSR 当前进度 — 2026-12-09 恢复后
 
-用户已恢复完整开发授权，范围含完整模型与原队友分工模块，仅交付 feat/yingqi-nsr-infra。Task1–4已完成并独立审查；Task4基线 a1d250a。Task5工程入口、定点测试与真实Dev检查已完成，等待root独立审查；最终整分支审查/推送在新增Task6之后。
+用户已恢复完整开发授权，范围含完整模型与原队友分工模块，仅交付 feat/yingqi-nsr-infra。Task1–4已完成并独立审查；Task4基线 a1d250a。Task5工程入口已交付；独立审查I1/I2的fix1已完成并通过定向测试，等待root复审；最终整分支审查/推送在新增Task6之后。
 
 - Task4解释器、critic v2/slowval、Top8多步重排、独立teacher BC/可选decoder已交付，不再是unintegrated draft。旧raw draft仅历史。
 - Task5已接实际C1/C5来源审计、KB reset、H1/5/10/20条件与最后一步跃迁汇总、公平NSR/BlackBox/No-Feas训练/评测调度、独立压力与实际物理配对入口。操作/证据/限制见 [Task5交付](NSR_TASK5_DELIVERY_20261209.md)。
 - Task2构造/compiled future-pool计时pending已关闭：实际E128/R3/K385输入测量完成；小网络B1 CPU证据不代表默认训练资源达标。
 - 当前无正式NSR模型成绩、无已证明物理协同或压力自修正收益；归因75/500，缺425。正式数值配置/多seed仍待研究方案。
-- 用户选择保持Replay100000，新增Task6先实现无损内存压缩再运行；不能用容量缩减或float16代替。原始估计121.10GB，默认24GB训练fit未测。
+- 用户选择保持Replay100000，新增Task6先实现无损内存压缩再运行；不能用容量缩减或float16代替。v1历史原始估计121.10GB；fix1 target v2实际行1,234,022B，100000条原始123.40GB，Task6须重新profile；默认24GB训练fit未测。
 - QA v3独立审计完成90条：31见证成功、59未解决、0运行错误/缺失；A21/60、B默认10/30。formal_ready=false，QA不是模型成绩。见 [QA最终状态](QA_V3_RESULT_20261209.md)。
 - 瑞鸿8e7aac5只读审阅后未整体合并（静态未观察目标/门禁/shape契约不一致）；不宣称同步全部最新分支。
 

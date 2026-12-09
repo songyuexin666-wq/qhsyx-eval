@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import numpy as np
+from graph_scorer.c3.planning.feasibility_tensor import NSR_TARGET_SCHEMA
 
 SEMANTIC_TEACHER_SCHEMA='c3_semantic_teacher_replay_v1'
 POOL_SCHEMA='declared_semantic_teacher_train_pool_v1'
@@ -95,6 +96,8 @@ def validate_semantic_bindings(rows, episode, dataset):
     from graph_scorer.c3.world_model.symbolic_feasibility_explainer import (
         frame_from_audit,action_identity,frame_identity)
     from train_c3_dreamerv3_official import file_sha256
+    from c3_nsr_replay import validate_target_fields
+    validate_target_fields(rows)
     dataset=Path(dataset).resolve()
     binding_path=(dataset/episode['bindings_file']).resolve()
     if dataset not in binding_path.parents or file_sha256(binding_path)!=episode['bindings_sha256']:
@@ -140,6 +143,8 @@ def validate_semantic_bindings(rows, episode, dataset):
 
 def validate_semantic_dataset(manifest, dataset, worker_spec, train_pool):
     validate_train_pool(train_pool,worker_spec)
+    if manifest.get('nsr_target_schema')!=NSR_TARGET_SCHEMA:
+        raise ValueError('NSR teacher target schema mismatch; recollect or audited frame reconstruction required')
     if (manifest.get('schema')!=SEMANTIC_TEACHER_SCHEMA
             or manifest.get('source')!='declared_train_scene_task_source_only'
             or manifest.get('observation_contract')!=OBSERVATION_CONTRACT

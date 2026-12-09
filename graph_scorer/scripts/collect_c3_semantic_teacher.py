@@ -17,6 +17,7 @@ from evaluate_c3_world_model import choose_observed_plan
 from train_c3_dreamerv3_official import WorkerEnv,worker_specs,file_sha256
 from graph_scorer.c3.planning.feasibility_tensor import read_record
 from graph_scorer.c3.world_model.nsr_delivered import teacher_supervision
+from graph_scorer.c3.planning.feasibility_tensor import NSR_TARGET_SCHEMA
 from graph_scorer.c3.world_model.symbolic_feasibility_explainer import (
     frame_from_audit,frame_identity,action_identity)
 from explain_c3_feasibility import plan_from_dict
@@ -101,7 +102,7 @@ def collect(args):
                 bindings_file=binding_file,bindings_sha256=file_sha256(output/binding_file))
             row.update(actual_reset(dict(worker.worker_info,scene_id=row['scene_id'],variant_id=row['variant_id'])))
             episodes.append(row)
-            manifest=dict(schema=SEMANTIC_TEACHER_SCHEMA,source='declared_train_scene_task_source_only',
+            manifest=dict(schema=SEMANTIC_TEACHER_SCHEMA,nsr_target_schema=NSR_TARGET_SCHEMA,source='declared_train_scene_task_source_only',
                 train_pool=pool,train_pool_sha256=file_sha256(args.train_pool),
                 observation_contract=OBSERVATION_CONTRACT,
                 selection_policy='all_collected_episodes_no_success_filter',
