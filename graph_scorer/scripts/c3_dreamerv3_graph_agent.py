@@ -19,6 +19,7 @@ from dreamerv3.rssm import Decoder, RSSM as UpstreamRSSM
 from c3_semantic_set import (
     SET_KEYS, VALUE_GROUPS, SemanticCandidateEncoder, SetCandidateScorer, SemanticSetPolicy,
     fixed_action_context, semantic_descriptor, semantic_argmax)
+from graph_scorer.c3.world_model.condition_effect_ninjax import ConditionEffectHead
 
 # Must match the numeric suffix emitted by world_model.raw_graph. Keep this
 # module importable in the JAX-only learner environment.
@@ -472,6 +473,26 @@ class GraphAgent(UpstreamAgent):
                 or self.teacher_bc_scale < 0):
             raise ValueError(
                 'agent.teacher_bc_scale must be a finite non-negative float')
+        self.condition_effect_probe = bool(getattr(
+            config, 'condition_effect_probe', False))
+        self.condition_effect_scale = float(getattr(
+            config, 'condition_effect_scale', 0.0))
+        self.condition_delta_scale = float(getattr(
+            config, 'condition_delta_scale', 0.0))
+        if (not math.isfinite(self.condition_effect_scale)
+                or self.condition_effect_scale < 0
+                or not math.isfinite(self.condition_delta_scale)
+                or self.condition_delta_scale < 0):
+            raise ValueError(
+                'condition scales must be finite non-negative floats')
+        self.condition_head_enabled = (
+            self.condition_effect_probe and
+            (self.condition_effect_scale > 0 or self.condition_delta_scale > 0))
+        self.condition_candidate_mask = bool(getattr(
+            config, 'condition_candidate_mask', False))
+        if self.condition_candidate_mask:
+            raise ValueError(
+                'condition candidate masking requires actor_type=semantic_set')
         super().__init__(obs_space, act_space, config)
         if set(act_space) != {'plan'}:
             raise ValueError('C3 long-term learner expects one joint-plan action')
@@ -488,8 +509,12 @@ class GraphAgent(UpstreamAgent):
         decode_keys = {'graphnodes', 'graphmask', 'candidatevalid', 'frameage'}
         dec_space = {k: v for k, v in obs_space.items() if k in decode_keys}
         self.dec = GraphDecoder(dec_space, **config.dec.simple, name='dec')
-        self.modules = [
+        modules = [
             self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
+        if self.condition_head_enabled:
+            self.cond = ConditionEffectHead(name='cond')
+            modules.append(self.cond)
+        self.modules = modules
         self.opt = embodied.jax.Optimizer(
             self.modules, self._make_opt(**config.opt), summary_depth=1, name='opt')
         scales = self.config.loss_scales.copy()
@@ -501,6 +526,9 @@ class GraphAgent(UpstreamAgent):
         # Keep the disabled loss graph identical to the pre-BC learner.
         if self.teacher_bc_scale > 0:
             scales['bc'] = self.teacher_bc_scale
+        if self.condition_head_enabled:
+            scales['condition'] = self.condition_effect_scale
+            scales['condition_delta'] = self.condition_delta_scale
         self.scales = scales
 
     @property
@@ -510,6 +538,18 @@ class GraphAgent(UpstreamAgent):
             # Replay-only provenance. It is deliberately absent from obs_space
             # and therefore can never enter GraphEncoder or Habitat policy obs.
             spaces['teacher_mask'] = elements.Space(bool)
+        if self.condition_effect_probe:
+            # Replay-only condition targets.  Target-mode envs deliver them as
+            # observations; probe mode adds dummies only when absent.
+            from graph_scorer.c3.world_model.condition_effect_probe import probe_spaces
+            probe = probe_spaces(
+                candidate_capacity=(self.plans
+                                    if self.condition_candidate_mask else None))
+            # Target-mode envs already deliver these keys as observations.
+            # Only add them as model extras when the env did not emit them.
+            existing = getattr(self, 'obs_space', {})
+            spaces.update({key: value for key, value in probe.items()
+                           if key not in existing})
         return spaces
 
     def init_policy(self, batch_size):
@@ -846,6 +886,13 @@ class GraphAgent(UpstreamAgent):
             dyn_carry, tokens, prevact, reset, training)
         losses.update(dyn_losses)
         metrics.update(dyn_metrics)
+        if self.condition_head_enabled:
+            condition_action = (
+                prevact.get('_semantic') if isinstance(prevact, dict) else None)
+            (losses['condition'], losses['condition_delta'],
+             condition_metrics) = self.cond.loss(
+                repfeat, obs, condition_action)
+            metrics.update(condition_metrics)
         dec_carry, dec_entries, recons = self.dec(
             dec_carry, repfeat, reset, training)
         reward_input = sg(
@@ -1067,12 +1114,43 @@ class SemanticSetAgent(GraphAgent):
             raise ValueError('semantic_set requires semantic_v2 observations')
         if set(act_space) != {'plan'}:
             raise ValueError('semantic_set requires one joint plan action')
+        # The semantic-set path builds its modules directly, so it needs the
+        # same condition-effect configuration as the legacy GraphAgent.
+        self.condition_effect_probe = bool(getattr(
+            config, 'condition_effect_probe', False))
+        self.condition_effect_scale = float(getattr(
+            config, 'condition_effect_scale', 0.0))
+        self.condition_delta_scale = float(getattr(
+            config, 'condition_delta_scale', 0.0))
+        if (not math.isfinite(self.condition_effect_scale)
+                or self.condition_effect_scale < 0
+                or not math.isfinite(self.condition_delta_scale)
+                or self.condition_delta_scale < 0):
+            raise ValueError(
+                'condition scales must be finite non-negative floats')
+        self.condition_head_enabled = (
+            self.condition_effect_probe and
+            (self.condition_effect_scale > 0 or self.condition_delta_scale > 0))
+        self.condition_candidate_mask = bool(getattr(
+            config, 'condition_candidate_mask', False))
+        if self.condition_candidate_mask and not self.condition_head_enabled:
+            raise ValueError(
+                'condition candidate masking requires an enabled condition head')
         state_keys = ('graphnodes', 'graphmask', 'graphtypes', 'graphedges', 'edgemask', 'frameage')
         expected = set(SET_KEYS) | set(state_keys) | {'reward', 'is_first', 'is_last', 'is_terminal'}
-        if set(obs_space) != expected:
+        optional = set()
+        if self.condition_effect_probe:
+            from graph_scorer.c3.world_model.condition_effect_probe import (
+                CANDIDATE_KEYS, PROBE_KEYS)
+            optional.update(PROBE_KEYS)
+            # The target-mode env always emits the candidate sidecar; keep it
+            # optional so probe-only runs keep the original observation ABI.
+            optional.update(CANDIDATE_KEYS)
+        actual = set(obs_space)
+        if not expected <= actual or actual - expected - optional:
             raise ValueError(f'semantic_set r1 observation schema mismatch: '
-                             f'missing={sorted(expected - set(obs_space))}, '
-                             f'extra={sorted(set(obs_space) - expected)}')
+                             f'missing={sorted(expected - actual)}, '
+                             f'extra={sorted(actual - expected - optional)}')
         if config.repval_loss and config.imag_last == 1:
             raise ValueError('semantic_set replay value loss requires imag_last >= 2 (or 0 for all states)')
         self.teacher_bc_scale = float(getattr(config, 'teacher_bc_scale', 0.))
@@ -1113,7 +1191,11 @@ class SemanticSetAgent(GraphAgent):
             dec_space['candidatevalid'] = obs_space['candidate_valid']
         self.dec = GraphDecoder(dec_space, candidate_head=legacy_heads, **config.dec.simple, name='dec')
         self.pol = SemanticSetPolicy(units=int(getattr(config, 'set_units', 128)), name='pol')
-        self.modules = [self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
+        modules = [self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
+        if self.condition_head_enabled:
+            self.cond = ConditionEffectHead(name='cond')
+            modules.append(self.cond)
+        self.modules = modules
         self.opt = embodied.jax.Optimizer(self.modules, self._make_opt(**config.opt),
                                          summary_depth=1, name='opt')
         scales = config.loss_scales.copy()
@@ -1127,11 +1209,32 @@ class SemanticSetAgent(GraphAgent):
             raise ValueError('candidate_td_scale must be finite and nonnegative')
         if self.teacher_bc_scale:
             scales['bc'] = self.teacher_bc_scale
+        if self.condition_head_enabled:
+            scales['condition'] = self.condition_effect_scale
+            scales['condition_delta'] = self.condition_delta_scale
         self.scales = scales
 
     def _set_policy(self, feat, obs):
         result = self.pol(self.feat2tensor(feat), obs)
         return {'plan': embodied.jax.outs.Categorical(result['logits'])}, result
+
+    def _condition_candidate_valid(self, belief, pool):
+        """Replace the old slot-validity head with the [E,R,10,3] forecast."""
+        from types import SimpleNamespace
+        from graph_scorer.c3.world_model.candidate_feasibility import (
+            candidate_channel_probability, candidate_condition_mask)
+        logits = self.cond(belief, pool['condition_entity_id'])
+        mapping = SimpleNamespace(
+            row=pool['condition_candidate_row'],
+            skill=pool['condition_candidate_skill'],
+            required=pool['condition_candidate_required'],
+            hold_slot=pool['condition_hold_slot'])
+        channel_logits = candidate_channel_probability(
+            logits, mapping.row, mapping.skill)
+        return candidate_condition_mask(
+            channel_logits, mapping, pool['candidate_valid'],
+            threshold=float(getattr(
+                self.config, 'condition_candidate_threshold', 0.5)))
 
     def _action_context(self, obs):
         return (semantic_descriptor(obs) if self.action_input == 'semantic_action_v2'
@@ -1215,6 +1318,12 @@ class SemanticSetAgent(GraphAgent):
         batch, length = reset.shape
         enc, enc_entry, tokens = self.enc(enc, obs, reset, training)
         dyn, dyn_entry, losses, feat, metrics = self.dyn.loss(dyn, tokens, prevact, reset, training)
+        if self.condition_head_enabled:
+            condition_action = (
+                prevact.get('_semantic') if isinstance(prevact, dict) else None)
+            (losses['condition'], losses['condition_delta'],
+             condition_metrics) = self.cond.loss(feat, obs, condition_action)
+            metrics.update(condition_metrics)
         dec, dec_entry, recons = self.dec(dec, feat, reset, training)
         belief = self.feat2tensor(feat)
         losses['rew'] = self.rew(sg(belief, skip=self.config.reward_grad), 2).loss(obs['reward'])
@@ -1264,11 +1373,20 @@ class SemanticSetAgent(GraphAgent):
         keep = min(self.config.imag_last or length, length)
         horizon = self.config.imag_length
         starts = self.dyn.starts(dyn_entry, dyn, keep)
+        extra_keys = ()
+        if self.condition_candidate_mask:
+            from graph_scorer.c3.world_model.condition_effect_probe import CANDIDATE_KEYS
+            extra_keys = (*CANDIDATE_KEYS, 'condition_entity_id')
         pool = {key: obs[key][:, -keep:].reshape((batch * keep, *obs[key].shape[2:]))
-                for key in SET_KEYS}
+                for key in (*SET_KEYS, *extra_keys)}
         pool_context = self._action_context(pool)
+        def active_pool(state, source):
+            if not self.condition_candidate_mask:
+                return source
+            valid, _, _ = self._condition_candidate_valid(state, source)
+            return dict(source, candidate_valid=valid)
         def policyfn(state):
-            distribution, _ = self._set_policy(state, pool)
+            distribution, _ = self._set_policy(state, active_pool(state, pool))
             action = sample(distribution)
             action['_semantic'] = self._select_context(pool_context, action['plan'])
             return action
@@ -1279,6 +1397,19 @@ class SemanticSetAgent(GraphAgent):
         imgact = concat([imgprev, last], 1)
         repeated = {key: jnp.broadcast_to(value[:, None],
                     (batch * keep, horizon + 1, *value.shape[1:])) for key, value in pool.items()}
+        if self.condition_candidate_mask:
+            observed_valid = repeated['candidate_valid']
+            masked_valid, empty, fallback = self._condition_candidate_valid(
+                imgfeat, repeated)
+            repeated = dict(repeated, candidate_valid=masked_valid)
+            metrics['imag/condition_empty_mask_rate'] = (
+                empty.astype(jnp.float32).mean())
+            metrics['imag/condition_fallback_hold_rate'] = (
+                fallback.astype(jnp.float32).mean())
+            kept = (masked_valid & observed_valid).astype(jnp.float32).sum()
+            metrics['imag/condition_masked_fraction'] = (
+                1.0 - kept / jnp.maximum(
+                    observed_valid.astype(jnp.float32).sum(), 1.0))
         distribution, _ = self._set_policy(imgfeat, repeated)
         inp = self.feat2tensor(imgfeat)
         imagined, imagined_out, imagined_metrics = imag_loss(

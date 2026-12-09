@@ -1769,10 +1769,13 @@ class HabitatObservedProvider:
 
 def make_env(*, output, scene, navmesh, max_plans=64, max_nodes=32,
              max_frontiers=256, max_edges=4096, max_topology=192,
-             candidate_abi='legacy_v1', **kwargs):
+             candidate_abi='legacy_v1', condition_effect_targets=False,
+             condition_shape=(32, 4, 10, 3), **kwargs):
     torch.set_num_threads(int(os.environ.get('OMP_NUM_THREADS','1')))
     provider = HabitatObservedProvider(scene=scene,navmesh=navmesh,output=output,
         max_plan_actions=max_plans,**kwargs)
     return ObservedPlanEnv(provider, output=Path(output)/'episodes',
         max_plans=max_plans,max_nodes=max_nodes,max_frontiers=max_frontiers,
-        max_edges=max_edges,max_topology=max_topology,candidate_abi=candidate_abi)
+        max_edges=max_edges,max_topology=max_topology,candidate_abi=candidate_abi,
+        condition_effect_targets=condition_effect_targets,
+        condition_shape=condition_shape)

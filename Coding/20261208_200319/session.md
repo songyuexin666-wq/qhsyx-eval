@@ -186,6 +186,95 @@
 - 仍存在：interactable 在跨帧监督中为 0；静态目标位姿尚未进入 compiler receipt 的显式 Fact（来源链待补）；新增事实的 schema/版本 fail-closed 策略待定。
 - 结论：模块/数据层效果已达到可开始下一步的程度；下一步是 `c3_dreamerv3_graph_agent.py` 的 Ninjax head + `L_cond` 烟测，以及 replay 的 `[E,R,10,3]` 目标接入。
 
+## Replay-only 探针（条件目标进入训练数据的第一小步）
+
+- 新模块：`graph_scorer/graph_scorer/c3/world_model/condition_effect_probe.py`
+  - `condition_target`：`[16,4,10,3]` float32；
+  - `condition_mask`：同 shape bool；
+  - 仅作为 Replay 扩展字段，不进入 `obs_space`。
+- `GraphAgent.ext_space` 增加开关 `condition_effect_probe`（默认 False）：
+  - 打开时只追加上述两个 replay-only key；
+  - 不进入 GraphEncoder、Set-Actor、RSSM 的输入。
+- 验证：`test_condition_effect_probe.py` 4 项通过（shape/dtype、与 obs/act 不相交、dummy 数据、Dreamer Replay 存取往返）。
+- 当前状态：探针代码未提交；下一步是短 rollout 写入 dummy 目标，再替换为真实 `[E,R,10,3]` 目标，最后接 Ninjax 条件-效应 head 和 `L_cond=0` 烟测。
+
+### 训练数据行注入 hook
+
+- `condition_effect_probe.inject_probe_row(row)`：复制 transition 并追加 dummy `condition_target/mask`，已有目标时拒绝覆盖。
+- `train_c3_dreamerv3_official.py` 增加 `--condition-effect-probe`（默认关闭）：
+  - `add_replay` 在开关打开时注入 dummy 字段；
+  - agent 配置同步设置 `condition_effect_probe=True`，使 `ext_space` 声明对应 replay-only space；
+  - 不改变 `obs_space`、GraphEncoder、Set-Actor、RSSM。
+- 验证：探针 5 项单测通过；训练脚本 `py_compile` 通过。
+- 当前未提交；下一步是短 rollout 实际写入/采样，再替换为真实 `[E,R,10,3]` 目标。
+
+## 同源条件目标接入 env/replay（两段式烟测）
+
+- 新模块：`condition_effect_targets.py`
+  - `CONDITION_SHAPE=(32,4,10,3)`；把 `TransitionSupervision.labels/mask` pad 到固定形状；
+  - 超出容量直接报错，不静默截断。
+- `ObservedPlanEnv` 增加默认关闭的 `condition_effect_targets`：
+  - 在同一决策边界调用 `delivered_condition_frame` + `tensorize_frame` + `transition_supervision`；
+  - 第一个观测写零目标/零 mask，后续写 t→t+1 的真实目标；
+  - 不进入 `obs_space`，只作为 replay-only 字段。
+- fixture `make_env` 支持该开关；两段式烟测：
+  - c3-habitat 跑 5 步 fixture，`condition_target/mask` 形状 `[32,4,10,3]`，mask_sum=3；
+  - 保存 rows 后在 c3-dreamer 写入 Dreamer Replay，采样形状 `[1,4,32,4,10,3]`，key 完整。
+- 环境说明：c3-habitat 有 torch/yaml，c3-dreamer 有 portal/cloudpickle/elements；因此烟测拆成两段，避免跨 Python 3.10/3.11 导入。
+- 当前未提交；下一步是把训练 spec/CLI 切到真实 `condition_effect_targets`（而不是 dummy），再接 Ninjax 条件-效应 head + `L_cond=0`。
+
+## 训练真实目标接线
+
+- `c3_dreamerv3_habitat_env.make_env` 增加 `condition_effect_targets`，只传给 `ObservedPlanEnv`，不污染 provider。
+- `train_c3_dreamerv3_official.py` 增加 `--condition-effect-targets`：
+  - 写入 worker spec kwargs，让 env 在同一决策边界生成真实目标；
+  - 设置 agent `condition_effect_probe=True` 以声明 replay-only ext_space；
+  - `add_replay` 在真实模式下检查 `condition_target/mask`，缺失直接 fail-closed；dummy 模式只在 row 缺字段时注入。
+- 验证：env/trainer `py_compile` 通过；探针 5 项单测通过；CLI 帮助可见 `--condition-effect-targets`。
+- 当前未提交；下一步是 `GraphAgent` 的 Ninjax 条件-效应 head + `L_cond=0` 的 shape/梯度烟测。
+
+## Ninjax 条件-效应 head 接入
+
+- 新模块：`condition_effect_ninjax.py`
+  - `ConditionEffectHead(nj.Module)`：RSSM `deter+stoch` → base 向量；
+  - entity/robot/skill/channel 低秩 embedding 求和后投影，单次点积输出 `[B,T,32,4,10,3]`；
+  - 掩码 Class-Balanced Focal BCE（γ=2），跃迁单元 4× 加权。
+- `GraphAgent`：
+  - 新增 `condition_effect_scale`（默认 0）；只有 `probe/targets` 打开且 scale>0 时才构造 head；
+  - head 加入 `self.modules`，`scales['condition']` 同步；
+  - `loss` 仅在 head 启用时增加 `condition` 项，旧 loss/graph 不变。
+- 训练脚本：新增 `--condition-effect-scale`（默认 0），与 `--condition-effect-probe/--condition-effect-targets` 联动；scale>0 但未开数据模式会 fail-closed。
+- 验证：Ninjax head 单测 3 项通过（shape、梯度、mask 忽略）；agent/trainer 编译通过；CLI flag 可见。
+- 当前未提交；下一步是 `L_cond=0` 等价性/一步 learner 烟测，以及解码器瘦身与 540/540 回归。
+
+## 条件-效应 head 对齐与真实 Dev Replay
+
+- 主 head 改为从 `z_{t+1}` 预测 `c_{t+1}`；新增 Δp 分支 `[z_t, φ(a_t), z_{t+1}]`；
+- 实体嵌入改用稳定 `condition_entity_id`（context key 哈希），不再用 tensor 行号；
+- `GraphAgent` 增加 `condition_delta_scale`，`L_cond`/`L_delta` 默认 0，head 只在 scale>0 时构造；
+- Ninjax 单测 3 项通过（shape、梯度、mask 忽略）；agent/trainer 编译通过；`--condition-delta-scale` 可见。
+- 真实 Dev Replay：apt_5 回合 4 个观测边界，`condition_target/mask` `[32,4,10,3]`，mask_sum=96，实体 ID 稳定；保存 rows 后在 c3-dreamer 写入 Replay，采样形状 `[1,4,32,4,10,3]`，key 完整。
+
+### 仍缺（按选中的 Layer 2 文字）
+
+1. **540/540 置换回归**：已用旧工作区原始训练池 spec 复跑通过（semantic 540/540、legacy 18/540，详见上节）。
+2. **取代旧 candidatevalid 预测头**：head 目前是新增；替换需要把 F^ent 映射到候选合法掩码，和 Section 2.4 的想象 mask 强耦合，尚未做。
+3. **L_cond 训练/AP/Brier**：loss/掩码/4× 权重已实现，但 scale 默认 0，没有训练、没有开环跃迁评估。
+4. **interactable 通道**：跨帧监督仍为 0，数据缺口。
+
+## 540/540 置换回归复跑（M1 语义不受影响）
+
+- 资产来源：旧工作区 `/home/aslam/sunrh/RSI-Dreamer/experiments/menu_compare_20261206_212701/original_specs/`，三个 spec 均带 `task_origin=original_benchmark_training_pool`。
+- 补齐缺失脚本：`graph_scorer/scripts/compare_menu_permutation.py`、`graph_scorer/scripts/verify_c2_policy.py`（从本地同路径复制到 lift-v2）。
+- 采集：`Coding/20261208_200319/menu_capture`（3 原始任务 × 3 决策步；候选数 38/64/24/64/64/64/19/64/64）。
+- 比对：`Coding/20261208_200319/menu_compare`，3 个初始化种子 × 每 case 20 次置换，共 540 次同模型内比对。
+- 结果（`report.json`，`status=passed`）：
+  - **semantic**：choice 一致 540/540；logit max abs 0；dynamics 输出 0 变化。
+  - **legacy**：choice 一致 18/540（fixed）/17/540（e2e），说明旧编码器确实依赖菜单顺序。
+  - repeat 控制：语义 state token 与 logit 重复误差 ≤ 7.2e-7。
+- 结论：M1 的置换等变 Set-Actor + 纯语义 RSSM 在改动后仍保持 540/540，满足 Layer 2 的前置回归条件。
+- 日志：`Coding/20261208_200319/menu_compare.log`（完整输出，仅本地/服务器保留）。
+
 ## 产物
 
 - spec：`Coding/20261208_200319/door_far_spec.json`、`door_far2_spec.json`、`door_openonly_spec.json`、`door_far3_spec.json`
