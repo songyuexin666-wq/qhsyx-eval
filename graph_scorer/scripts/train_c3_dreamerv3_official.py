@@ -13,10 +13,13 @@ import hashlib
 import json
 import math
 import os
+import signal
+import socket
 from pathlib import Path
 from multiprocessing import Pipe
 import subprocess
 import sys
+import threading
 import time
 
 UPSTREAM_COMMIT = 'e3f02248693a79dc8b0ebd62c93683888ddaccfe'
@@ -36,6 +39,21 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def ensure_menu_contract(logdir, *, require_existing=False):
+    """Fail before loading Replay/checkpoints whose slots predate this menu."""
+    from graph_scorer.c3.planning.action_space import MENU_CONTRACT_VERSION
+    root = Path(logdir)
+    path = root / 'menu_contract.json'
+    contract = dict(menu_contract_version=MENU_CONTRACT_VERSION)
+    if path.exists():
+        if json.loads(path.read_text()) != contract:
+            raise ValueError('menu contract mismatch; start a new run with new Replay')
+    elif require_existing or any(p.is_file() for name in ('replay', 'ckpt') for p in (root / name).rglob('*')):
+        raise ValueError('existing Replay/checkpoint lacks menu contract; legacy slots cannot be reused')
+    else:
+        path.write_text(json.dumps(contract, indent=2) + '\n')
+
+
 def write_or_verify_manifest(path, manifest):
     """Compare the persisted JSON contract, including tuple-to-list conversion."""
     path = Path(path)
@@ -52,11 +70,23 @@ def write_or_verify_manifest(path, manifest):
         # not alter observation/action ABI, Replay alignment, or task labels.
         # Keep those structural fields strict while allowing a continuation to
         # change the strength of valid teacher supervision.
+        if 'teacher_bc' not in saved and 'teacher_bc' in current:
+            saved['teacher_bc'] = dict(current['teacher_bc'])
         if 'teacher_bc' in saved and 'teacher_bc' in current:
-            for key in ('scale', 'target_sample_fraction',
+            saved['teacher_bc'].setdefault('sampling_enabled', saved['teacher_bc'].get('scale', 0) > 0)
+            for key in ('scale', 'sampling_enabled', 'target_sample_fraction',
                         'min_teacher_rows_per_update'):
                 if key in saved['teacher_bc']:
                     current['teacher_bc'][key] = saved['teacher_bc'][key]
+        # The v2 ordering already had this tier; only its description was
+        # incomplete. Permit exactly this wording correction on the same menu.
+        old_priority = 'interaction_coverage_then_target_diversity_then_actual_route_distance'
+        new_priority = 'interaction_coverage_then_bounded_atomic_treatment_then_target_diversity_then_actual_route_distance'
+        if (saved.get('menu_contract_version') == current.get('menu_contract_version')
+                == 'strict_legal_diverse_menu_v2'
+                and saved.get('action_proposal', {}).get('priority') == old_priority
+                and current.get('action_proposal', {}).get('priority') == new_priority):
+            saved['action_proposal']['priority'] = new_priority
         if saved != current:
             raise ValueError('resume experiment contract differs from saved manifest')
         return
@@ -67,6 +97,9 @@ def save_checkpoint_with_record(checkpoint, logdir, step, updates, reason):
     """Persist a checkpoint and an atomic, human-readable cadence record."""
     checkpoint.save()
     logdir = Path(logdir)
+    if (logdir / 'reset_history.jsonl').exists():
+        from c3_training_provenance import publish_reset_identities
+        publish_reset_identities(logdir, checkpoint.replay)
     checkpoint_root = logdir / 'ckpt'
     latest_file = checkpoint_root / 'latest'
     checkpoint_id = latest_file.read_text().strip() if latest_file.exists() else None
@@ -97,7 +130,7 @@ def verify_upstream(path):
     return path
 
 
-def verify_frozen_holdout(path, training_seed, logdir, training_spec):
+def verify_frozen_holdout(path, training_seed, logdir, training_spec, *, required_scope='scene_disjoint'):
     path = Path(path).resolve()
     manifest_path = path / 'manifest.json'
     manifest = json.loads(manifest_path.read_text())
@@ -121,21 +154,21 @@ def verify_frozen_holdout(path, training_seed, logdir, training_spec):
         if (path not in episode_path.parents or not episode_path.is_file()
                 or file_sha256(episode_path) != str(row.get('sha256', ''))):
             raise ValueError(f'frozen holdout episode hash mismatch: {relative}')
+    from c3_holdout_audit import validate_independence
+    manifest['frozen_sha256'] = expected
+    audit = validate_independence(manifest, required_scope=required_scope)
+    if int(training_seed) != audit['training_seed']:
+        raise ValueError('training seed differs from audited training seed')
+    if str(path) != audit['dataset']:
+        raise ValueError('audit belongs to another holdout dataset')
+    if json.loads(Path(audit['training_spec']).read_text()) != training_spec:
+        raise ValueError('training spec differs from audited training spec')
     if int(manifest.get('seed', training_seed)) == int(training_seed):
         raise ValueError('frozen holdout seed must differ from the training seed')
     resolved_logdir = Path(logdir).resolve()
     if (path == resolved_logdir or path in resolved_logdir.parents
             or resolved_logdir in path.parents):
         raise ValueError('training logdir must not contain or replace the frozen holdout')
-    excluded_scenes = set(map(str, training_spec.get('exclude_scene_ids', ())))
-    excluded_variants = set(map(
-        str, training_spec.get('exclude_task_variant_ids', ())))
-    leaked = [row for row in manifest.get('episodes', ())
-              if str(row.get('scene_id', '')) not in excluded_scenes
-              and str(row.get('variant_id', '')) not in excluded_variants]
-    if leaked:
-        raise ValueError(
-            f'frozen holdout conditions are present in training: {leaked[:3]}')
     return dict(path=str(path), frozen_sha256=expected,
                 episodes=len(episodes),files_verified=len(episodes))
 
@@ -145,6 +178,15 @@ def episode_worker_spec(spec, episode_index):
     item=deepcopy(spec)
     kwargs=item['kwargs']
     schedule=tuple(kwargs.pop('scene_schedule',()))
+    if schedule and kwargs.get('schedule_semantics') == 'benchmark_per_scene_v1':
+        # The versioned provider owns the same canonical schedule in direct
+        # capture and in recycled workers. Do not strip its per-reset overrides.
+        absolute = int(kwargs.get('episode_index_offset', 0)) + int(episode_index)
+        kwargs['scene_schedule'] = schedule
+        kwargs['episode_index_offset'] = absolute
+        item['scene_assignment'] = deepcopy(schedule[absolute % len(schedule)])
+        item['worker_episode_index'] = int(episode_index)
+        return item
     if schedule:
         assignment=deepcopy(schedule[int(episode_index)%len(schedule)])
         variants=tuple(assignment.get('task_variants',()))
@@ -208,15 +250,68 @@ class WorkerEnv:
                    OPENBLAS_NUM_THREADS=str(self.threads), MKL_NUM_THREADS=str(self.threads),
                    PYTHONPATH=os.pathsep.join(map(str, [
                        root / 'graph_scorer', root / 'graph_scorer/scripts'])))
+        sender = None
         try:
             self.process = subprocess.Popen([self.python, str(Path(__file__).with_name('c3_dreamerv3_worker.py')),
-                '--fd', str(child.fileno()), '--spec', json.dumps(spec)],
-                pass_fds=(child.fileno(),), env=env)
+                '--fd', str(child.fileno()), '--spec-from-pipe'],
+                pass_fds=(child.fileno(),), env=env, start_new_session=True)
+            # Release the parent's extra reader before writing: an early child
+            # exit must break the pipe even when a large spec fills its buffer.
+            child.close()
+            errors = []
+            def transmit():
+                try:
+                    self.conn.send(spec)
+                except BaseException as error:
+                    errors.append(error)
+            sender = threading.Thread(target=transmit)
+            sender.start()
+            sender.join(self.timeout)
+            if sender.is_alive():
+                raise TimeoutError(
+                    f'Habitat/GNN worker {self.worker_index} spec transfer timed out after {self.timeout}s')
+            if errors:
+                raise errors[0]
         except BaseException:
-            self.conn.close()
+            # The reader may never have received the spec. Sending the normal
+            # close command would itself block behind the unfinished transfer.
+            self._abort_startup()
+            if sender is not None:
+                sender.join()
             raise
         finally:
             child.close()
+
+    def _abort_startup(self):
+        try:
+            if self.conn is not None:
+                # Closing a descriptor cannot cancel another thread's blocked
+                # write. Shutdown the duplex Pipe socket through an owned dup.
+                with socket.socket(fileno=os.dup(self.conn.fileno())) as endpoint:
+                    endpoint.shutdown(socket.SHUT_RDWR)
+        finally:
+            try:
+                if self.process is not None:
+                    # Popen starts a private session. Its forked readers may
+                    # survive the launcher, including readers ignoring TERM.
+                    try:
+                        os.killpg(self.process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        self.process.wait(timeout=min(1., self.timeout))
+                    except subprocess.TimeoutExpired:
+                        pass
+                    finally:
+                        try:
+                            os.killpg(self.process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        self.process.wait()
+            finally:
+                if self.conn is not None:
+                    self.conn.close()
+                self.process = self.conn = None
 
     def _accept_description(self, description, *, initial):
         observations = {k:self.elements.Space(self.np.dtype(dtype),shape)
@@ -743,8 +838,48 @@ def validate_training_progress(report, min_new_updates):
                 f'audited updates; at least {required} required')
 
 
+def resolve_teacher_controls(sampling, scale, minimum=0, fraction=.5, *, actor_type='legacy_actor'):
+    """Sampling controls the selector; BC controls only the auxiliary loss.
+
+    None preserves the legacy CLI's BC-implies-sampling behavior. Explicit
+    booleans support all four combinations, including uniform-sampled BC.
+    """
+    if sampling is not None and not isinstance(sampling, bool):
+        raise ValueError('teacher_sampling_enabled must be a boolean')
+    enabled = scale > 0 if sampling is None else sampling
+    validate_teacher_bc_options(scale, minimum, fraction, sampling=enabled)
+    if actor_type == 'semantic_set' and (enabled or scale > 0):
+        raise ValueError('semantic_set requires a versioned semantic teacher Replay importer; legacy teacher Replay is unsupported')
+    return dict(sampling_enabled=enabled, bc_enabled=scale > 0,
+                requires_teacher_schema=enabled or scale > 0)
+
+
+def teacher_mask_required(replay, required):
+    """Keep the persisted Replay schema even after both controls turn off."""
+    present = [bool('teacher_mask' in chunk.data) for chunk in replay.chunks.values()
+               if chunk.data and chunk.length]
+    if any(present):
+        import numpy as np
+        for chunk in replay.chunks.values():
+            if chunk.data and chunk.length and 'teacher_mask' in chunk.data:
+                mask = np.asarray(chunk.data['teacher_mask'][:chunk.length])
+                if mask.dtype != np.bool_ or mask.shape != (chunk.length,):
+                    raise RuntimeError('Replay teacher_mask must be one scalar bool per transition')
+    if any(present) and not all(present):
+        raise RuntimeError('restored Replay mixes chunks with and without teacher_mask')
+    return bool(required or any(present))
+
+
+def configure_teacher_replay(replay, controls, fraction, context, seed):
+    audit = validate_teacher_replay_schema(replay, controls['requires_teacher_schema'])
+    preserve_mask = teacher_mask_required(replay, controls['requires_teacher_schema'])
+    sampler = (install_teacher_sequence_selector(replay, fraction, context, seed)
+               if controls['sampling_enabled'] else None)
+    return audit, preserve_mask, sampler
+
+
 def validate_teacher_bc_options(
-        scale, min_teacher_rows_per_update, teacher_sample_fraction=0.5):
+        scale, min_teacher_rows_per_update, teacher_sample_fraction=0.5, *, sampling=None):
     """Keep an enabled BC run from silently degrading to ordinary Dreamer."""
     scale = float(scale)
     minimum = int(min_teacher_rows_per_update)
@@ -764,7 +899,7 @@ def validate_teacher_bc_options(
     if scale > 0.0 and minimum < 1:
         raise ValueError(
             'positive teacher BC scale requires at least one teacher row per update')
-    if scale > 0.0 and teacher_sample_fraction <= 0.0:
+    if (scale > 0.0 if sampling is None else sampling) and teacher_sample_fraction <= 0.0:
         raise ValueError(
             'positive teacher BC scale requires a positive teacher sample fraction')
     if scale == 0.0 and minimum:
@@ -977,6 +1112,27 @@ def same_spaces(left, right):
         and np.array_equal(left[k].high, right[k].high) for k in left)
 
 
+def replay_callback(replay, workers, logdir, *, qualification, preserve_teacher_mask):
+    """Use actual reset evidence only for qualified physical workers."""
+    import numpy as np
+    from c3_training_provenance import add_replay_row
+    if qualification not in ('habitat_observed_exploration', 'contract_test_only'):
+        raise ValueError('unknown replay worker qualification')
+    def add_replay(row, worker):
+        if preserve_teacher_mask:
+            row = dict(row, teacher_mask=np.bool_(False))
+        if qualification == 'contract_test_only':
+            replay.add(row, worker)
+            return
+        metadata = dict(workers[worker].worker_info)
+        metadata.update(metadata.get('scene_assignment') or {})
+        # Actual physical positions override any requested assignment pose.
+        metadata.update({key:workers[worker].worker_info.get(key)
+                         for key in ('spawn_center_xyz', 'robot_spawns_xyz')})
+        add_replay_row(replay, row, worker, run=logdir, reset=metadata)
+    return add_replay
+
+
 def train(args):
     # Configure before importing JAX or any upstream module. CUDA cannot silently
     # fall back to CPU, and leave GPU memory available for Habitat renderers.
@@ -984,6 +1140,33 @@ def train(args):
         raise ValueError('--nondeterministic-gpu requires --platform cuda')
     os.environ['JAX_PLATFORMS'] = 'cuda' if args.platform == 'cuda' else 'cpu'
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
+    spec = json.loads(Path(args.worker_spec).read_text())
+    logdir = Path(args.logdir).resolve()
+    logdir.mkdir(parents=True, exist_ok=True)
+    from c3_training_provenance import freeze_worker_spec
+    datasets = getattr(args, 'teacher_dataset', ())
+    semantic_set = getattr(args, 'actor_type', 'legacy_actor') == 'semantic_set'
+    if args.slot_id_ablation and (not semantic_set or args.action_input != 'semantic_action_v2'):
+        raise ValueError('slot_id_ablation requires semantic_set + semantic_action_v2')
+    if semantic_set:
+        if args.semantic_action_units < 1:
+            raise ValueError('semantic_action_units must be positive')
+        if args.teacher_bc_scale > 0:
+            raise ValueError('semantic_set CLI requires a versioned semantic teacher Replay importer; legacy teacher Replay is unsupported')
+        if not math.isfinite(args.candidate_td_scale) or args.candidate_td_scale < 0:
+            raise ValueError('candidate_td_scale must be finite and nonnegative')
+        spec['kwargs'] = dict(spec.get('kwargs', {}), candidate_abi='semantic_v2')
+    if semantic_set and datasets:
+        raise ValueError('semantic teacher Replay importer is unavailable')
+    spec = freeze_worker_spec(args.worker_spec, logdir, resolved=spec)
+    if spec.get('qualification') not in ('habitat_observed_exploration', 'contract_test_only'):
+        raise ValueError('worker spec must explicitly identify its qualification')
+    if spec['qualification'] == 'contract_test_only' and not args.allow_contract_test:
+        raise ValueError('test fixture is not a Habitat experiment; pass --allow-contract-test explicitly')
+    frozen_holdout = (verify_frozen_holdout(
+        args.frozen_holdout, args.seed, logdir, spec,
+        required_scope=args.independence_scope)
+        if args.frozen_holdout else None)
     upstream = verify_upstream(args.upstream)
     sys.path.insert(0, str(upstream))
     import elements
@@ -997,29 +1180,17 @@ def train(args):
         GLOBAL_SKILL_ORDER, ROBOT_PROFILES)
     from dreamerv3.main import make_replay, make_stream
 
-    logdir = Path(args.logdir).resolve()
-    logdir.mkdir(parents=True, exist_ok=True)
-    spec = json.loads(Path(args.worker_spec).read_text())
-    semantic_set = getattr(args, 'actor_type', 'legacy_actor') == 'semantic_set'
-    if args.slot_id_ablation and (not semantic_set or args.action_input != 'semantic_action_v2'):
-        raise ValueError('slot_id_ablation requires semantic_set + semantic_action_v2')
-    if semantic_set:
-        if args.semantic_action_units < 1:
-            raise ValueError('semantic_action_units must be positive')
-        if args.teacher_bc_scale > 0:
-            raise ValueError('semantic_set CLI requires a versioned semantic teacher Replay importer; legacy teacher Replay is unsupported')
-        if not math.isfinite(args.candidate_td_scale) or args.candidate_td_scale < 0:
-            raise ValueError('candidate_td_scale must be finite and nonnegative')
-        spec['kwargs'] = dict(spec.get('kwargs', {}), candidate_abi='semantic_v2')
-    if spec.get('qualification') not in ('habitat_observed_exploration', 'contract_test_only'):
-        raise ValueError('worker spec must explicitly identify its qualification')
-    if spec['qualification'] == 'contract_test_only' and not args.allow_contract_test:
-        raise ValueError('test fixture is not a Habitat experiment; pass --allow-contract-test explicitly')
+    ensure_menu_contract(logdir)
+    from c3_training_provenance import ensure_lineage, import_scratch_teachers
+    resuming = (logdir / 'ckpt' / 'latest').exists()
+    ensure_lineage(logdir, datasets)
     configs = YAML(typ='safe').load((upstream / 'dreamerv3/configs.yaml').read_text())
-    validate_teacher_bc_options(
-        args.teacher_bc_scale, args.min_teacher_rows_per_update,
-        args.teacher_sample_fraction)
-    teacher_bc_enabled = args.teacher_bc_scale > 0.0
+    teacher_controls = resolve_teacher_controls(
+        getattr(args, "teacher_sampling_enabled", None), args.teacher_bc_scale,
+        args.min_teacher_rows_per_update, args.teacher_sample_fraction,
+        actor_type=getattr(args, "actor_type", "legacy_actor"))
+    teacher_bc_enabled = teacher_controls["bc_enabled"]
+    teacher_sampling_enabled = teacher_controls["sampling_enabled"]
     train_ratio, ratio_source = resolve_train_ratio(
         args.train_ratio, args.train_every, args.batch_size, args.batch_length)
     batch_steps = args.batch_size * args.batch_length
@@ -1029,6 +1200,7 @@ def train(args):
     # present in configs.yaml, whose immutable update() rejects unknown keys.
     # Materialize it before applying the rest of the run overrides.
     nested_config = dict(config)
+    nested_config['teacher_sampling_enabled'] = teacher_sampling_enabled
     nested_config['jax'] = dict(config.jax)
     nested_config['jax']['profiler'] = False
     if semantic_set:
@@ -1038,9 +1210,8 @@ def train(args):
                                       action_input=args.action_input,
                                       slot_id_ablation=args.slot_id_ablation,
                                       semantic_action_units=args.semantic_action_units)
-    if teacher_bc_enabled:
-        nested_config['agent'] = dict(config.agent)
-        nested_config['agent']['teacher_bc_scale'] = args.teacher_bc_scale
+    nested_config['agent'] = dict(nested_config.get('agent', config.agent))
+    nested_config['agent']['teacher_bc_scale'] = args.teacher_bc_scale
     if args.nondeterministic_gpu:
         # XLA otherwise lowers graph scatter-add to hundreds of thousands of
         # serialized GPU iterations per update. This changes reduction order;
@@ -1060,9 +1231,6 @@ def train(args):
            'run.envs': args.envs, 'run.train_ratio': train_ratio,
            'agent.imag_length': args.imag_length,
            'agent.imag_last': args.imag_last, 'seed': args.seed})
-    frozen_holdout = (verify_frozen_holdout(
-        args.frozen_holdout, args.seed, logdir, spec)
-        if args.frozen_holdout else None)
     if args.steps >= 100000 and frozen_holdout is None:
         print(
             'Warning: continuing a 100k run without a frozen holdout; '
@@ -1083,7 +1251,8 @@ def train(args):
         semantic_stale_after_segments=8)
     semantic_noise = {name:spec.get('kwargs',{}).get(name,value)
                       for name,value in semantic_defaults.items()}
-    manifest = dict(upstream_commit=UPSTREAM_COMMIT,
+    from graph_scorer.c3.planning.action_space import MENU_CONTRACT_VERSION
+    manifest = dict(menu_contract_version=MENU_CONTRACT_VERSION, upstream_commit=UPSTREAM_COMMIT,
                     encoder='heterograph_with_observed_candidate_context',
                     decoder='bernoulli_masks_with_active_node_reconstruction',
                     action='joint_plan_identity_and_physical_semantics',
@@ -1120,7 +1289,7 @@ def train(args):
                             'frontier_min_cluster_size',2)),
                         rgbd_pixel_stride=int(spec.get('kwargs',{}).get(
                             'rgbd_pixel_stride',4)),
-                        priority='coalition_then_interaction_then_shortest_route',
+                        priority='interaction_coverage_then_bounded_atomic_treatment_then_target_diversity_then_actual_route_distance',
                         hard_legality_authority='PlanningSnapshot',
                         frontier_endpoint_observation='face_patch_and_four_rgbd_views_3p6_seconds',
                         frontier_approach_tolerance_m=.6,
@@ -1133,8 +1302,8 @@ def train(args):
                     coverage='shared_navmesh_support_and_each_floor_threshold',
                     max_unfinished_all_hold_menus=20,
                     temporal_discount='per decision segment, not per physical second')
-    if teacher_bc_enabled:
-        manifest['teacher_bc'] = dict(
+    manifest['teacher_bc'] = dict(
+            sampling_enabled=teacher_sampling_enabled,
             scale=args.teacher_bc_scale,
             min_teacher_rows_per_update=args.min_teacher_rows_per_update,
             target_sample_fraction=args.teacher_sample_fraction,
@@ -1165,8 +1334,10 @@ def train(args):
         # observation/action ABI, world-model shape, seed, and optimizer
         # contract strict while allowing this supervised auxiliary weight to
         # be tuned without creating a fresh experiment directory.
-        saved_config = saved_config.update(
-            **{'agent.teacher_bc_scale': config.agent.teacher_bc_scale})
+        saved_nested = dict(saved_config)
+        saved_nested['teacher_sampling_enabled'] = teacher_sampling_enabled
+        saved_nested['agent'] = dict(saved_config.agent, teacher_bc_scale=args.teacher_bc_scale)
+        saved_config = elements.Config(saved_nested)
         if saved_config != config:
             raise ValueError('resume config differs; use a new output directory')
     config.save(str(logdir / 'config.yaml'))
@@ -1234,15 +1405,17 @@ def train(args):
                 raise ValueError('checkpoint action-input contract mismatch')
             contract_path.write_text(json.dumps(action_contract, indent=2) + '\n')
         replay = make_replay(config, 'replay')
+        replay.save_wait = True
         step, updates = elements.Counter(), elements.Counter()
         cp = elements.Checkpoint(elements.Path(str(logdir / 'ckpt')))
         cp.agent, cp.replay, cp.step, cp.updates = agent, replay, step, updates
         cp.load_or_save()
-        teacher_replay_start = validate_teacher_replay_schema(
-            replay, teacher_bc_enabled)
-        teacher_sampler_start = (install_teacher_sequence_selector(
-            replay, args.teacher_sample_fraction, config.replay_context, args.seed)
-            if teacher_bc_enabled else None)
+        if resuming and datasets and not (logdir / 'teacher_imports.json').exists():
+            raise ValueError('resume lacks completed teacher import evidence')
+        if datasets and not resuming:
+            import_scratch_teachers(replay, datasets, obs_space, agent.ext_space, logdir)
+        teacher_replay_start, preserve_teacher_mask, teacher_sampler_start = configure_teacher_replay(
+            replay, teacher_controls, args.teacher_sample_fraction, config.replay_context, args.seed)
         learner_devices = parameter_devices(agent, expected)
         (logdir/'runtime.json').write_text(json.dumps(dict(
             learner_devices=learner_devices, workers=[w.worker_info for w in workers],
@@ -1253,6 +1426,7 @@ def train(args):
             target_updates_per_env_step=target_updates_per_env_step,
             teacher_bc=dict(
                 enabled=teacher_bc_enabled,
+                sampling_enabled=teacher_sampling_enabled,
                 scale=args.teacher_bc_scale,
                 min_teacher_rows_per_update=args.min_teacher_rows_per_update,
                 target_sample_fraction=args.teacher_sample_fraction,
@@ -1272,13 +1446,8 @@ def train(args):
                 raise
         driver.on_step(check_data)
         driver.on_step(lambda row, worker: step.increment())
-        def add_replay(row, worker):
-            if teacher_bc_enabled:
-                # This is training-only metadata. Copy the transition so the
-                # environment observation and the actor policy ABI stay fixed.
-                row = dict(row, teacher_mask=np.bool_(False))
-            replay.add(row, worker)
-        driver.on_step(add_replay)
+        driver.on_step(replay_callback(replay, workers, logdir,
+            qualification=spec['qualification'], preserve_teacher_mask=preserve_teacher_mask))
         stream = iter(agent.stream(make_stream(config, replay, 'train')))
         carry = [agent.init_train(config.batch_size)]
         scheduler = TrainRatioScheduler(train_ratio, batch_steps)
@@ -1385,6 +1554,10 @@ def train(args):
         if not args.no_final_save:
             save_checkpoint_with_record(
                 cp, logdir, step, updates, reason='final')
+        if args.no_final_save and (logdir / 'reset_history.jsonl').exists():
+            # Preserve all consumed inputs even when weights/Replay save is deferred.
+            from c3_training_provenance import publish_reset_identities
+            publish_reset_identities(logdir)
         new_steps = int(step) - start_step
         new_updates = int(updates) - start_updates
         actual_updates_per_env_step = new_updates/new_steps if new_steps else None
@@ -1408,6 +1581,7 @@ def train(args):
             if teacher_rows else None)
         teacher_bc_report = dict(
             enabled=teacher_bc_enabled,
+            sampling_enabled=teacher_sampling_enabled,
             scale=args.teacher_bc_scale,
             min_teacher_rows_per_update=args.min_teacher_rows_per_update,
             replay_start=teacher_replay_start,
@@ -1485,6 +1659,10 @@ def main():
     p.add_argument('--train-every', type=int, help=argparse.SUPPRESS)
     p.add_argument('--prefill-steps', type=int, default=256)
     p.add_argument('--min-new-updates', type=int, default=1)
+    p.add_argument('--teacher-dataset', type=Path, action='append', default=[],
+                   help='immutable teacher dataset imported only into a new scratch Replay')
+    p.add_argument('--teacher-sampling-enabled', action=argparse.BooleanOptionalAction, default=None,
+                   help='independent teacher sequence selector; omitted preserves legacy BC-implies-sampling')
     p.add_argument('--teacher-bc-scale', type=float, default=0.0,
                    help='weight of teacher-only actor cross-entropy; 0 disables BC')
     p.add_argument('--min-teacher-rows-per-update', type=int, default=0,
@@ -1503,6 +1681,8 @@ def main():
     p.add_argument('--worker-gpu-offset', type=int, default=0)
     p.add_argument('--allow-contract-test', action='store_true')
     p.add_argument('--frozen-holdout', type=Path)
+    p.add_argument('--independence-scope', choices=('scene_disjoint', 'task_disjoint'),
+                   default='scene_disjoint')
     args = p.parse_args()
     if min(args.steps, args.batch_size, args.batch_length, args.imag_length,
            args.save_every,
@@ -1520,9 +1700,9 @@ def main():
     if args.min_new_updates < 0:
         p.error('minimum new updates must be nonnegative')
     try:
-        validate_teacher_bc_options(
+        resolve_teacher_controls(args.teacher_sampling_enabled,
             args.teacher_bc_scale, args.min_teacher_rows_per_update,
-            args.teacher_sample_fraction)
+            args.teacher_sample_fraction, actor_type=args.actor_type)
     except ValueError as error:
         p.error(str(error))
     if args.worker_gpu_offset < 0:

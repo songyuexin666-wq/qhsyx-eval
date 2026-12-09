@@ -18,6 +18,7 @@ def worker_metadata(env, spec):
     assignment = dict(spec.get('scene_assignment') or {})
     assignment.update(dict(
         getattr(provider, 'current_scene_assignment', None) or {}))
+    semantic_noise = getattr(provider, 'semantic_noise', None)
     semantic_batch = getattr(getattr(env, 'encoder', None), 'last_semantic_batch', None)
     return dict(
         candidate_schema=(semantic_batch.manifest if semantic_batch is not None else None),
@@ -25,6 +26,12 @@ def worker_metadata(env, spec):
         index=spec.get('worker_index', 0), pid=os.getpid(),
         seed=spec['kwargs'].get('seed', 20260909),
         episode_seed=getattr(provider, 'episode_seed', None),
+        semantic_seed=getattr(provider, 'semantic_seed', None),
+        interaction_failure_seed=getattr(provider, 'interaction_failure_seed', None),
+        semantic_noise=semantic_noise.canonical() if semantic_noise is not None else None,
+        interaction_failure_probability=getattr(provider, 'interaction_failure_probability', None),
+        spawn_center_xyz=getattr(provider, 'actual_spawn_center_xyz', None),
+        robot_spawns_xyz=getattr(provider, 'robot_spawns_xyz', None),
         output=spec['kwargs']['output'],
         scene=str(getattr(provider, 'scene', spec['kwargs'].get('scene'))),
         spawn_resolution_distance_m=getattr(
@@ -35,12 +42,14 @@ def worker_metadata(env, spec):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--fd', type=int, required=True)
-    parser.add_argument('--spec', required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--spec')
+    source.add_argument('--spec-from-pipe', action='store_true')
     args = parser.parse_args()
     conn = Connection(args.fd)
     env = None
     try:
-        spec = json.loads(args.spec)
+        spec = conn.recv() if args.spec_from_pipe else json.loads(args.spec)
         module, name = spec['factory'].split(':')
         env = getattr(importlib.import_module(module), name)(**spec['kwargs'])
         first = env.reset()

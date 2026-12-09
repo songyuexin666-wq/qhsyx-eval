@@ -259,3 +259,53 @@ def test_openloop_report_injects_false_teacher_mask_only_when_required():
     assert result['teacher_mask'].dtype == np.bool_
     assert result['teacher_mask'].shape == batch['plan'].shape
     assert not result['teacher_mask'].any()
+
+
+@pytest.mark.parametrize('sampling', [False, True])
+@pytest.mark.parametrize('scale', [0.0, 0.1])
+def test_independent_sampling_and_bc(sampling, scale):
+    from train_c3_dreamerv3_official import resolve_teacher_controls
+    controls = resolve_teacher_controls(sampling, scale, 1 if scale else 0, .5)
+    assert controls['sampling_enabled'] is sampling
+    assert controls['bc_enabled'] == bool(scale)
+    assert controls['requires_teacher_schema'] == (sampling or bool(scale))
+
+
+def test_bc_to_zero_resume_keeps_contract_and_mask(tmp_path):
+    from train_c3_dreamerv3_official import write_or_verify_manifest, teacher_mask_required
+    path = tmp_path / 'integration.json'
+    saved = dict(worker_spec={}, teacher_bc=dict(scale=.1, sampling_enabled=True,
+        min_teacher_rows_per_update=1, target_sample_fraction=.5, source_key='teacher_mask'))
+    write_or_verify_manifest(path, saved)
+    current = dict(worker_spec={}, teacher_bc=dict(scale=0., sampling_enabled=False,
+        min_teacher_rows_per_update=0, target_sample_fraction=.5, source_key='teacher_mask'))
+    write_or_verify_manifest(path, current)
+    replay = SimpleNamespace(chunks={1: SimpleNamespace(length=2,
+        data=dict(teacher_mask=np.array([True, False])))})
+    assert teacher_mask_required(replay, False)
+
+
+def test_semantic_teacher_controls_fail_explicitly():
+    from train_c3_dreamerv3_official import resolve_teacher_controls
+    with pytest.raises(ValueError, match='semantic teacher Replay importer'):
+        resolve_teacher_controls(True, 0., 0, .5, actor_type='semantic_set')
+
+
+
+@pytest.mark.parametrize('sampling', [False, True])
+@pytest.mark.parametrize('scale', [0., .1])
+def test_four_controls_on_actual_upstream_replay(tmp_path, sampling, scale):
+    import embodied
+    from train_c3_dreamerv3_official import resolve_teacher_controls, configure_teacher_replay, TeacherSequenceSelector
+    replay=embodied.Replay(length=2,capacity=8,chunksize=2,directory=str(tmp_path/'replay'))
+    for index in range(4):
+        replay.add(dict(teacher_mask=np.bool_(index < 2),is_first=np.bool_(index%2==0),
+                        is_last=np.bool_(index%2==1), plan=np.int32(0),
+                        candidatevalid=np.ones(1,np.float32)))
+    controls=resolve_teacher_controls(sampling,scale,1 if scale else 0,.5)
+    audit,mask,stats=configure_teacher_replay(replay,controls,.5,0,9)
+    assert isinstance(replay.sampler,TeacherSequenceSelector) is sampling
+    assert mask  # Persisted schema remains even when BC/sampling are both off.
+    assert (stats is not None) is sampling
+    if sampling or scale: assert audit['teacher_actionable_rows']==1
+    replay.workers.shutdown(wait=True)

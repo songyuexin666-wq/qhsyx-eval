@@ -16,19 +16,13 @@ from pathlib import Path
 import sys
 
 import numpy as np
+from c3_evaluation_contract import (file_sha256, pin_checkpoint, verify_checkpoint, load_checkpoint,
+    validate_checkpoint_audit, horizon_valid_counts, aggregate_openloop_metrics, code_identity)
 
 
 def canonical_bytes(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'),
                       ensure_ascii=False).encode()
-
-
-def file_sha256(path):
-    digest = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def choose_observed_plan(observation, step, burnin, seed):
@@ -74,6 +68,7 @@ def choose_observed_plan(observation, step, burnin, seed):
 
 def collect(args):
     from train_c3_dreamerv3_official import WorkerEnv, worker_specs
+    from c3_evaluation_contract import observation_sha256
 
     output = args.output.resolve()
     if output.exists() and any(output.iterdir()):
@@ -93,6 +88,7 @@ def collect(args):
         for episode in range(args.episodes):
             observation = worker.step({'reset': np.asarray(True),
                                        'plan': np.asarray(0, np.int32)})
+            initial_observation_sha256 = observation_sha256(observation, space_rows)
             observations = {key: [np.asarray(observation[key]).copy()]
                             for key in space_rows}
             actions = []
@@ -120,6 +116,15 @@ def collect(args):
                 variant_id=assignment.get('variant_id'),
                 worker_seed=worker.worker_info.get('seed'),
                 episode_seed=worker.worker_info.get('episode_seed'),
+                spawn_center_xyz=worker.worker_info.get('spawn_center_xyz'),
+                robot_spawns_xyz=worker.worker_info.get('robot_spawns_xyz'),
+                protocol_episode_id=assignment.get('protocol_episode_id'),
+                condition_id=assignment.get('condition_id'),
+                semantic_seed=worker.worker_info.get('semantic_seed'),
+                interaction_failure_seed=worker.worker_info.get('interaction_failure_seed'),
+                semantic_noise=worker.worker_info.get('semantic_noise'),
+                interaction_failure_probability=worker.worker_info.get('interaction_failure_probability'),
+                initial_observation_sha256=initial_observation_sha256,
                 spawn_resolution_distance_m=worker.worker_info.get(
                     'spawn_resolution_distance_m')))
     finally:
@@ -146,13 +151,22 @@ def collect(args):
 def verify_dataset(directory):
     directory = Path(directory).resolve()
     manifest = json.loads((directory / 'manifest.json').read_text())
+    if not isinstance(manifest, dict) or 'frozen_sha256' not in manifest:
+        raise ValueError('invalid frozen holdout manifest')
     expected = manifest.pop('frozen_sha256')
     actual = hashlib.sha256(canonical_bytes(manifest)).hexdigest()
     manifest['frozen_sha256'] = expected
     if actual != expected:
         raise ValueError('frozen holdout manifest hash mismatch')
-    for row in manifest['episodes']:
-        if file_sha256(directory / row['file']) != row['sha256']:
+    episodes = manifest.get('episodes')
+    if not isinstance(episodes, list) or not episodes:
+        raise ValueError('invalid frozen holdout episodes')
+    for row in episodes:
+        if not isinstance(row, dict) or not isinstance(row.get('file'), str):
+            raise ValueError('invalid frozen episode entry')
+        episode = (directory / row['file']).resolve()
+        if (directory not in episode.parents or not episode.is_file()
+                or file_sha256(episode) != row.get('sha256')):
             raise ValueError(f"frozen episode hash mismatch: {row['file']}")
     return directory, manifest
 
@@ -189,11 +203,26 @@ def score(args):
     os.environ['JAX_PLATFORMS'] = args.platform
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
     dataset, manifest = verify_dataset(args.dataset)
+    audit = None
+    if args.require_independent:
+        from c3_holdout_audit import validate_independence
+        audit = validate_independence(manifest, required_scope=args.independence_scope)
+        if str(dataset) != audit['dataset']:
+            raise ValueError('audit belongs to another holdout dataset')
+        if str(args.run.resolve()) not in audit['source_runs']:
+            raise ValueError('evaluated run is not covered by the independence audit')
+    output = args.output.resolve()
+    if output.exists() and any(output.iterdir()):
+        raise FileExistsError(f'evaluation output must be new and empty: {output}')
+    output.mkdir(parents=True, exist_ok=True)
+    pinned = pin_checkpoint(args.run, output, getattr(args, 'checkpoint_id', None))
+    if audit is not None:
+        validate_checkpoint_audit(pinned, audit)
     from train_c3_dreamerv3_official import verify_upstream
     upstream = verify_upstream(args.upstream)
     sys.path.insert(0, str(upstream))
     import elements
-    from c3_dreamerv3_graph_agent import GraphAgent
+    from c3_dreamerv3_graph_agent import create_graph_agent
 
     spaces = {key: elements.Space(np.dtype(row['dtype']), tuple(row['shape']))
               for key, row in manifest['observation_spaces'].items()}
@@ -204,23 +233,22 @@ def score(args):
     length = (max(row['observations'] for row in manifest['episodes'])
               if args.audit_full_episode else
               manifest['burnin'] + manifest['max_horizon'])
-    config = elements.Config.load(str(args.run / 'config.yaml')).update(
+    config = elements.Config.load(pinned['config_path']).update(
         logdir=str(args.output.resolve()), replay_context=0,
         batch_size=args.batch_size,
         batch_length=length,
         report_length=length,
         **{'jax.platform': args.platform, 'jax.prealloc': False})
-    agent = GraphAgent(spaces, act_space, elements.Config(
+    actor_type = getattr(config.agent, 'actor_type', 'legacy_actor')
+    if actor_type == 'legacy_actor' and manifest['burnin'] != min(8, length - 1):
+        raise ValueError('legacy forecast prefix is fixed at min(8, length - 1); dataset burnin differs')
+    agent = create_graph_agent(spaces, act_space, elements.Config(
         **config.agent, logdir=config.logdir, seed=config.seed, jax=config.jax,
         batch_size=config.batch_size, batch_length=config.batch_length,
         replay_context=config.replay_context, report_length=config.report_length,
         replica=0, replicas=1,
         audit_select_recall=args.audit_full_episode))
-    checkpoint = elements.Checkpoint(elements.Path(str(args.run / 'ckpt')))
-    checkpoint.agent = agent
-    if not checkpoint.exists():
-        raise FileNotFoundError(f'checkpoint missing: {args.run / "ckpt"}')
-    checkpoint.load(keys=['agent'])
+    load_checkpoint(elements, agent, pinned)
 
     episodes = [padded_episode(dataset / row['file'], spaces, length)
                 for row in manifest['episodes']]
@@ -244,36 +272,40 @@ def score(args):
                         for key, value in metrics.items()
                         if (np.asarray(value).shape == ()
                             and np.issubdtype(np.asarray(value).dtype, np.number))})
-    keys = sorted(set.intersection(*(set(row) for row in reports)))
-    aggregate = {}
-    count_suffixes = ('valid_count', 'facility_node_count', '/tp', '/fp', '/fn',
-                      'posterior_select_valid/count')
-    for key in keys:
-        if key.endswith(count_suffixes):
-            aggregate[key] = float(sum(row[key] for row in reports))
-            continue
-        horizon = '/'.join(key.split('/')[:2])
-        weight_name = (f'{horizon}/facility_node_count'
-                       if '/facility_' in key else f'{horizon}/valid_count')
-        weights = [row.get(weight_name, 0.) for row in reports]
-        aggregate[key] = float(
-            sum(row[key] * weight for row, weight in zip(reports, weights))
-            / max(sum(weights), 1.))
-    for horizon in (1, 5, 10, 20):
-        for field in ('graphmask', 'candidatevalid'):
-            prefix = f'openloop/h{horizon}/{field}'
-            if f'{prefix}/tp' not in aggregate:
+    aggregate = aggregate_openloop_metrics(reports)
+    eligible = horizon_valid_counts(episodes, manifest['burnin'])
+    evaluated = {str(h): aggregate.get(f'openloop/h{h}/valid_count')
+                 for h in (1, 5, 10, 20)}
+    availability = {str(h): ('available' if evaluated[str(h)] else
+        'no_valid_windows' if evaluated[str(h)] == 0 else
+        'configured_actor_has_no_forecast_interface') for h in (1, 5, 10, 20)}
+    for h in (1, 5, 10, 20):
+        if evaluated[str(h)] is None:
+            aggregate[f'openloop/h{h}/valid_count'] = None
+            for field in ('reward_mae', 'continue_accuracy', 'active_base_symlog_rmse',
+                          'candidatecontext_rmse', 'graphmask/f1', 'candidatevalid/f1'):
+                aggregate[f'openloop/h{h}/{field}'] = None
+    for batch_report in reports:
+        for key in batch_report:
+            if not key.startswith('openloop/') or key.endswith(('valid_count', 'facility_node_count', '/tp', '/fp', '/fn')):
                 continue
-            tp, fp, fn = (aggregate[f'{prefix}/{name}']
-                          for name in ('tp', 'fp', 'fn'))
-            aggregate[f'{prefix}/f1'] = float(
-                2 * tp / max(2 * tp + fp + fn, 1.))
+            horizon = '/'.join(key.split('/')[:2])
+            weight = 'facility_node_count' if '/facility_' in key else 'valid_count'
+            if not batch_report.get(f'{horizon}/{weight}', 0):
+                batch_report[key] = None
+    verify_checkpoint(pinned)
     result = dict(
         schema='c3_frozen_openloop_report',
         frozen_sha256=manifest['frozen_sha256'],
         independence=manifest.get('independence'),
-        checkpoint=str(args.run / 'ckpt'),
-        checkpoint_latest=(args.run / 'ckpt/latest').read_text().strip(),
+        checkpoint=pinned, checkpoint_id=pinned['id'],
+        checkpoint_agent_sha256=pinned['agent_sha256'],
+        checkpoint_latest=pinned['id'], actor_type=actor_type,
+        eligible_window_counts=eligible, evaluated_window_counts=evaluated,
+        eligible_prefix_length=manifest['burnin'],
+        forecast_prefix_length=(manifest['burnin'] if any(
+            value is not None for value in evaluated.values()) else None),
+        forecast_availability=availability, **code_identity(),
         episode_count=len(episodes), batch_size=args.batch_size,
         metrics=aggregate, batches=reports)
     args.output.mkdir(parents=True, exist_ok=True)
@@ -299,12 +331,15 @@ def main():
         '--upstream', type=Path,
         default=Path(__file__).resolve().parents[2] / 'third_party' / 'dreamerv3')
     score_parser.add_argument('--run', type=Path, required=True)
+    score_parser.add_argument('--checkpoint-id', help='completed save id; defaults to latest selected once')
     score_parser.add_argument('--dataset', type=Path, required=True)
     score_parser.add_argument('--output', type=Path, required=True)
     score_parser.add_argument('--batch-size', type=int, default=4)
     score_parser.add_argument('--platform', choices=('cpu', 'cuda'), default='cuda')
     score_parser.add_argument('--audit-full-episode', action='store_true',
                               help='Include later observed states in posterior-only audits')
+    score_parser.add_argument('--independence-scope', choices=('scene_disjoint', 'task_disjoint'),
+                              default='scene_disjoint')
     score_parser.add_argument('--require-independent', action='store_true',
                               help='reject a holdout without the SHA-256 independence audit')
     args = parser.parse_args()

@@ -69,4 +69,9 @@ class ObservedDecisionBuilder:
                                      max_atoms_per_robot=self.max_atoms_per_robot))
         if not menu:
             raise ValueError('empty observed action menu')
+        result['model_history_rows'] = {robot: [dict(row) for row in ledger.rows
+            if int(row['decision_tick_id']) <= int(delivered_watermarks.get(robot, -1))
+            and float(row['capture_time']) <= float(information_cutoff)
+            and float(row['local_commit_time']) <= float(information_cutoff)]
+            for robot, ledger in self.cycle.ledgers.items()}
         return ObservedDecision(result,snapshot,menu,explicit_plan_menu_digest(menu),graph.to_payload())

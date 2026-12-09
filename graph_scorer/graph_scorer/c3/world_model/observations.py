@@ -5,6 +5,7 @@ route memory and real PlanAction identities can feed the upstream learner withou
 pretending the privileged 16-fact prototype has the same observation contract.
 """
 from __future__ import annotations
+from ..planning.action_space import MENU_CONTRACT_VERSION
 from copy import deepcopy
 from dataclasses import dataclass
 import json
@@ -204,6 +205,7 @@ def build_observed_boundary(policy_input, decision, delivered_rgbd, *, episode_i
               'hetero_graph':graph.to_payload(),
               'plan_menu':[json.loads(canonical_bytes(p)) for p in decision.plan_menu],
               'action_table_sha256':decision.action_table_sha256,
+              'menu_contract_version':MENU_CONTRACT_VERSION,
               'tensor_sha256':{k:_array_sha256(v) for k,v in tensors.items()},
               'scope':('delivered observations plus noisy simulator semantic proxy; '
                        'no direct annotation pose or predicted outcomes'

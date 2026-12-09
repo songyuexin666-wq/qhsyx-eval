@@ -18,6 +18,8 @@ import numpy as np
 from graph_scorer.c3.world_model.crossfloor_data import (
     directional_targets_reached, floor_transitions)
 from evaluate_c3_policy import make_agent
+from c3_evaluation_contract import pin_checkpoint
+from c3_training_provenance import freeze_worker_spec, teacher_generator, actual_reset
 from evaluate_c3_world_model import file_sha256
 from train_c3_dreamerv3_official import (
     WorkerEnv, _scene_pool, verify_upstream, worker_specs)
@@ -158,6 +160,8 @@ def collect(args):
     original = json.loads(args.worker_spec.read_text())
     if original.get('qualification') != 'habitat_observed_exploration':
         raise ValueError('collector requires the formal Habitat training spec')
+    if original.get('kwargs', {}).get('candidate_abi', 'legacy_v1') != 'legacy_v1':
+        raise ValueError('semantic teacher Replay collector/importer is unavailable')
     matches = [row for row in _scene_pool(original)
                if row['scene_id'] == args.scene_id
                and row.get('scene_category') == args.scene_category]
@@ -184,6 +188,7 @@ def collect(args):
     spec.pop('exclude_task_variant_ids', None)
     spec['worker_scenes'] = [assignment]
     spec['kwargs']['seed'] = args.seed
+    spec = freeze_worker_spec(args.worker_spec, output, resolved=spec)
     worker_spec = worker_specs(spec, 1, 1, 0,
                                output_root=output / 'habitat')[0]
     worker = WorkerEnv(str(args.worker_python), worker_spec,
@@ -197,8 +202,13 @@ def collect(args):
         upstream = verify_upstream(args.upstream)
         import sys
         sys.path.insert(0, str(upstream))
-        agent, obs_space, agent_sha = make_agent(
-            args.run.resolve(), output, worker, 'greedy', 'cpu')
+        if getattr(args, 'model_free', False):
+            pinned = agent = agent_sha = None
+            obs_space = {key:value for key,value in worker.obs_space.items() if not key.startswith('log/')}
+        else:
+            pinned = pin_checkpoint(args.run.resolve(), output)
+            agent, obs_space, agent_sha = make_agent(
+                args.run.resolve(), output, worker, 'greedy', 'cpu', pinned=pinned)
         spaces = {key:dict(dtype=value.dtype.str, shape=list(value.shape))
                   for key, value in obs_space.items()}
         action_space = worker.act_space['plan']
@@ -208,12 +218,11 @@ def collect(args):
             source='training_scene_only', scene_id=args.scene_id,
             scene_category=args.scene_category,
             selected_variant_id=args.variant_id,
-            worker_spec_sha256=file_sha256(args.worker_spec),
+            worker_spec_path=str(output / 'worker_spec.json'),
+            worker_spec_sha256=file_sha256(output / 'worker_spec.json'),
+            worker_spec_inputs_path=str(output / 'worker_spec_inputs.json'),
             environment_source_sha256=file_sha256(environment_source),
-            source_checkpoint_config_sha256=file_sha256(args.run / 'config.yaml'),
-            source_checkpoint_agent_sha256=file_sha256(
-                args.run / 'ckpt' / (args.run / 'ckpt/latest').read_text().strip()
-                / 'agent.pkl'),
+            **teacher_generator(pinned),
             policy_impl_sha256=agent_sha,
             behavior='observed_task_progress_teacher_v1',
             seed=args.seed,
@@ -224,7 +233,7 @@ def collect(args):
             action_space=dict(dtype=action_space.dtype.str,
                               shape=list(action_space.shape),
                               low=int(action_space.low), high=int(action_space.high)),
-            replay_extras=['dyn/deter', 'dyn/stoch'])
+            replay_extras=(['dyn/deter', 'dyn/stoch'] if agent is not None else []))
         reward_path = output / 'habitat' / 'worker_000' / 'segment_rewards.jsonl'
         skill_path = output / 'habitat' / 'worker_000' / 'skill_receipts.jsonl'
         for index in range(args.max_episodes):
@@ -232,14 +241,15 @@ def collect(args):
             assignment_info = worker.worker_info.get('scene_assignment') or {}
             if assignment_info.get('scene_id') != args.scene_id:
                 raise ValueError('worker rotated into a scene outside the training target')
-            carry = agent.init_policy(1)
+            carry = agent.init_policy(1) if agent is not None else None
             observations = {key:[] for key in obs_space}
-            extras = {'dyn/deter':[], 'dyn/stoch':[]}
+            extras = {'dyn/deter':[], 'dyn/stoch':[]} if agent is not None else {}
             actions = []
             for step in range(args.max_segments + 1):
                 batch = {key:np.asarray(observation[key])[None] for key in obs_space}
-                carry, _, policy_out = agent.policy(carry, batch, mode='eval')
-                state = _model_state(policy_out)
+                if agent is not None:
+                    carry, _, policy_out = agent.policy(carry, batch, mode='eval')
+                    state = _model_state(policy_out)
                 for key in obs_space:
                     observations[key].append(np.asarray(observation[key]).copy())
                 for key in extras:
@@ -254,7 +264,8 @@ def collect(args):
                 if np.asarray(observation['candidatevalid'])[slot] <= .5:
                     raise ValueError('behavior chose a padded plan')
                 actions.append(slot)
-                carry = _force_previous_action(carry, observation, slot)
+                if agent is not None:
+                    carry = _force_previous_action(carry, observation, slot)
                 observation = worker.step({'reset': False,
                                            'plan': np.int32(slot)})
             arrays = {f'obs__{key}':np.stack(values)
@@ -287,6 +298,8 @@ def collect(args):
                 floor_transitions=transitions,
                 final_floor_coverage=selected_rewards[-1]['floor_coverage_fraction'],
                 failure_reason=selected_rewards[-1]['failure_reason'])
+            row.update(actual_reset(dict(worker.worker_info,
+                scene_id=args.scene_id, variant_id=assignment_info.get('variant_id'))))
             episodes.append(row)
             _write_manifest(output, metadata, episodes, skill_stats, requirements)
             progress = dict(
@@ -327,7 +340,10 @@ def collect(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run', type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--run', type=Path)
+    source.add_argument('--model-free', action='store_true',
+                        help='collect observed rule actions without a model or inherited cache')
     parser.add_argument('--worker-spec', type=Path, required=True)
     parser.add_argument('--worker-python', type=Path, required=True)
     parser.add_argument('--upstream', type=Path, required=True)

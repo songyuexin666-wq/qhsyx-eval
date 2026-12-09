@@ -87,10 +87,10 @@ def _elevator_task_variants(root, scene_id):
             inspect = destination in goals and (
                 scene_id != 'habitat_three_floor_asset' or destination not in inspected)
             subtasks.extend([
-                {'id':call_id,'type':'manipulate','priority':4,'floor':current,
+                {'id':call_id,'type':'manipulate','priority':3,'floor':current,
                  'semantic_goal':{'target_kind':'structure_class','operation':'press',
                                   'quantifier':'any','label':call_label}},
-                {'id':select_id,'type':'manipulate','priority':4,'floor':current,
+                {'id':select_id,'type':'manipulate','priority':3,'floor':current,
                  'semantic_goal':{'target_kind':'structure_class','operation':'press',
                                   'quantifier':'any','label':select_label}}])
             if previous_task:
@@ -156,7 +156,7 @@ def _replicacad_door_task(scene_id):
         'risk_attitude':'mean','subtasks':[
             {'id':'cover_building','type':'coverage','priority':2,
              'coverage_target_pct':95},
-            {'id':'open_shared_door','type':'manipulate','priority':4,
+            {'id':'open_shared_door','type':'manipulate','priority':3,
              'semantic_goal':{'target_kind':'structure_class','operation':'open',
                               'quantifier':'any','label':door_label}},
             {'id':'inspect_behind_door','type':'semantic_search','priority':3,
@@ -257,9 +257,9 @@ def _mp3d_pick_place(root, scene_id, *, screening_path=None):
         'risk_attitude':'mean','subtasks':[
             {'id':'cover_building','type':'coverage','priority':2,
              'coverage_target_pct':95},
-            {'id':'pick_cup','type':'manipulate','priority':4,'semantic_goal':{
+            {'id':'pick_cup','type':'manipulate','priority':3,'semantic_goal':{
                 'target_kind':'object_instance','operation':'pick','quantifier':'any','label':'杯子'}},
-            {'id':'place_cup','type':'manipulate','priority':4,'semantic_goal':{
+            {'id':'place_cup','type':'manipulate','priority':3,'semantic_goal':{
                 'target_kind':'object_instance','operation':'place','quantifier':'any',
                 'label':receptacle_label}},
             {'id':'maintain_team_link','type':'comm_relay','priority':2}],
@@ -368,6 +368,9 @@ def load_scene_pool(manifest_path):
                 row['task_variants'] = list(variants)
             if name == 'general_physical':
                 row.update(_autonomous_exploration_task())
+            row['program_contract_version'] = 'c3_generated_task_program_v2'
+            for variant in row.get('task_variants', ()):
+                variant['program_contract_version'] = 'c3_generated_task_program_v2'
             rows.append(row)
         resolved.append(rows)
     if int(manifest.get('total_scenes', -1)) != declared_total:
