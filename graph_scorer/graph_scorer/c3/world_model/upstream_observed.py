@@ -25,7 +25,15 @@ Padding is an explicit failed proposal: execute actual all-HOLD for one
 segment and penalize it. Replay retains the requested slot, never a remapped
 policy action. No future true menu is provided during imagination.
 """
-    def __init__(self, provider, *, output, invalid_penalty=1., **capacities):
+    def __init__(self, provider, *, output, invalid_penalty=1.,
+                 nsr_enabled=False,nsr_entity_capacity=128, **capacities):
+        if type(nsr_enabled) is not bool:
+            raise ValueError('nsr_enabled must be a boolean')
+        if type(nsr_entity_capacity) is not int or nsr_entity_capacity < 1:
+            raise ValueError('positive NSR entity capacity required')
+        self.nsr_enabled = provider.nsr_enabled = nsr_enabled
+        self.nsr_entity_capacity = nsr_entity_capacity
+        self.nsr_batch = None
         self.provider = provider
         self.encoder = RawGraphFeatures(**capacities)
         self.output = Path(output)
@@ -48,6 +56,7 @@ policy action. No future true menu is provided during imagination.
         self.writer = ObservedEpisodeWriter(self.output / uuid.uuid4().hex,
                                             self.boundary.metadata['episode_id'])
         self.writer.start(self.boundary)
+        self.nsr_batch = None
         self.candidate_manifest = None
         self.done = False
         return self._observation(0., True, False, False, False)
@@ -88,11 +97,68 @@ policy action. No future true menu is provided during imagination.
                         observation_sha256=self.boundary.identity,
                         information_cutoff=self.boundary.metadata['information_cutoff'],
                         **row), ensure_ascii=False) + '\n')
+        if self.nsr_enabled:
+            obs.update(self._nsr_observation())
         obs.update(reward=np.asarray(reward, np.float32),
                    is_first=np.asarray(first, bool), is_last=np.asarray(last, bool),
                    is_terminal=np.asarray(terminal, bool),
                    **{'log/invalid_proposal': np.asarray(invalid, np.float32)})
         return obs
+
+
+    def _nsr_observation(self):
+        from ..planning.feasibility_tensor import tensorize_frame, write_record
+        from .nsr_delivered import NSR_SCHEMA, candidate_mapping, frame_coverage
+        frame = self.provider.nsr_frame
+        snapshot = self.decision.planning_snapshot
+        if (frame.boundary.episode_id != self.boundary.metadata['episode_id']
+                or frame.boundary.step != self.writer.count
+                or (frame.boundary.snapshot_id,frame.boundary.revision) !=
+                   (snapshot.snapshot_id,snapshot.revision)
+                or frame.robot_ids != self.robot_ids):
+            raise ValueError('NSR producer does not match current boundary')
+        if len(self.robot_ids) != 3:
+            raise ValueError('NSR v1 requires the declared three-robot roster')
+        batch = tensorize_frame(frame,entity_capacity=self.nsr_entity_capacity,robot_capacity=3)
+        output = {'nsr_'+key:value for key,value in batch.current_inputs().items()}
+        output.update(candidate_mapping(frame,self.decision.plan_menu,
+                                        max_plans=self.encoder.max_plans))
+        graph = self.encoder.last_graph
+        def node(reference):
+            found = [(kind,list(graph.node_sets[kind].ids).index(reference))
+                     for kind in self.encoder.offsets
+                     if reference in graph.node_sets[kind].ids]
+            if len(found)>1:
+                raise ValueError('ambiguous NSR graph node reference')
+            return self.encoder.offsets[found[0][0]]+found[0][1] if found else -1
+        e = self.nsr_entity_capacity
+        from ..planning.feasibility_contract import SKILLS
+        for key,refs in (
+                ('nsr_context_node',[c.target_id for c in frame.contexts]),
+                ('nsr_context_task_node',[c.task_id for c in frame.contexts])):
+            values = np.full(e,-1,np.int32)
+            values[:len(refs)] = [node(ref) if ref else -1 for ref in refs]
+            output[key],output[key+'_valid'] = values,values>=0
+        output['nsr_context_skill'] = np.full(e,-1,np.int32)
+        output['nsr_context_skill'][:len(frame.contexts)] = [SKILLS.index(c.skill) for c in frame.contexts]
+        output['nsr_robot_node'] = np.asarray([node(r) for r in frame.robot_ids],np.int32)
+        directory = self.writer.directory/'nsr'
+        directory.mkdir(exist_ok=True)
+        self.nsr_directory = directory
+        manifest = dict(schema=NSR_SCHEMA,**batch.manifest,
+                        current_fields={k:dict(shape=list(v.shape),dtype=v.dtype.str)
+                                        for k,v in output.items()})
+        path = directory/'manifest.json'
+        if not path.exists():
+            path.write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
+        elif json.loads(path.read_text()) != manifest:
+            raise ValueError('NSR observation schema changed within episode')
+        write_record(directory/f'frame_{frame.boundary.step:06d}.npz',batch)
+        with (directory/'coverage.jsonl').open('a') as stream:
+            stream.write(json.dumps(dict(step=frame.boundary.step,
+                **frame_coverage(batch,self.nsr_batch)))+'\n')
+        self.nsr_batch = batch
+        return output
 
     def step(self, action):
         if bool(action['reset']) or self.done:

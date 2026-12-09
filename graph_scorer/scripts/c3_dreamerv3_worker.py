@@ -21,6 +21,9 @@ def worker_metadata(env, spec):
     semantic_noise = getattr(provider, 'semantic_noise', None)
     semantic_batch = getattr(getattr(env, 'encoder', None), 'last_semantic_batch', None)
     return dict(
+        nsr_directory=str(env.nsr_directory) if getattr(env,'nsr_enabled',False) else None,
+        nsr_schema=(json.loads((env.nsr_directory/'manifest.json').read_text())
+                    if getattr(env,'nsr_enabled',False) else None),
         candidate_schema=(semantic_batch.manifest if semantic_batch is not None else None),
         candidate_abi=getattr(getattr(env, 'encoder', None), 'candidate_abi', None),
         index=spec.get('worker_index', 0), pid=os.getpid(),

@@ -56,6 +56,9 @@ class NoisySimulatorSemanticSensor:
             [int(episode_seed),0xC353E6A]))
         self.pending = {}
         self.tracks = {}
+        # Annotation instances are fixed for one episode; only reset replaces
+        # their lifecycle. Refreshing a noisy measurement is not a new entity.
+        self.identity_generations = {}
 
     @staticmethod
     def _visible_observers(target, robot_positions):
@@ -72,6 +75,9 @@ class NoisySimulatorSemanticSensor:
             self.config.confidence_mean,self.config.confidence_std),.05,1.))
         return dict(
             global_track_id=str(target['target_id']),
+            persistent_identity=str(target['target_id']),
+            identity_generation=self.identity_generations.setdefault(str(target['target_id']),0),
+            kind=str(target['kind']),
             canonical_label=str(target['label']),
             pose_xy=(float(point[0]+noise[0]),float(point[2]+noise[1])),
             confidence=confidence,

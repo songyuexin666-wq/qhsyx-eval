@@ -628,6 +628,7 @@ class HabitatObservedProvider:
             robot:PerceptionCapability(True,robot=='g1',robot=='g1',
                 manip_reach=ROBOT_PROFILES[robot]['continuous_capability'][4],
                 skill_profile=executor_skill_profile(robot),
+                roles=frozenset({'executor'}),
                 continuous_capability=ROBOT_PROFILES[robot]['continuous_capability'],
                 sensor_profile=(128.,96.,90.,float(1./self.dt)))
             for robot in self.robots},task_ir_pipeline=task_ir_pipeline,
@@ -926,6 +927,39 @@ class HabitatObservedProvider:
         self.boundary = build_observed_boundary(policy, self.decision,
             self.producer.delivered_rgbd(information_cutoff=cutoff), episode_id=self.episode_id,
             skill_state=self.skills.policy_state())
+        if getattr(self, 'nsr_enabled', False):
+            from graph_scorer.c3.planning.feasibility_contract import Boundary
+            from graph_scorer.c3.world_model.nsr_delivered import delivered_frame
+            snapshot = self.decision.planning_snapshot
+            nsr_boundary = Boundary(self.episode_id,self.segment,
+                                    snapshot.snapshot_id,snapshot.revision)
+            declarations = {}
+            for robot,capability in self.runtime.perception_capabilities.items():
+                declarations[robot] = dict(
+                    navigation_supported=True,
+                    skill_profile=sorted(capability.skill_profile),
+                    capability_values=dict(roles=sorted(capability.roles),
+                        supports_open_vocab_instance=capability.supports_open_vocab_instance,
+                        supports_dual_arm_grasp=capability.supports_dual_arm_grasp,
+                        manip_reach=capability.manip_reach))
+            # All three agents were initialized in reset and are alive in the
+            # delivered telemetry rows. No dataclass default is used as proof.
+            self.nsr_frame = delivered_frame(snapshot,nsr_boundary,
+                robot_ids=self.robots,
+                telemetry={row[0]:dict(alive=row[5]) for row in rows},
+                robot_manifest=declarations,
+                compiler_receipt=dict(boundary=nsr_boundary,
+                    mission=self.runtime.parse_result.mission,
+                    completed_task_ids=sorted(self.task_order.completed_task_ids)),
+                delivered_tracks=[row for row in semantic_rows
+                                  if row['global_track_id'] in self.delivered_track_xy],
+                skill_state=self.boundary.metadata['skill_state'],
+                information_cutoff=cutoff,
+                route_receipt=dict(boundary=nsr_boundary,
+                    contract_version=snapshot.route_contract_version,
+                    routes=snapshot.robot_binding_routes,
+                    map_evidence_id=self.decision.cycle_result['map_evidence'].map_evidence_id,
+                    map_revision=self.decision.cycle_result['map_evidence'].revision))
         return self.boundary, self.decision
 
     def observed_teacher_plan(self, *, seed, step):
@@ -1799,7 +1833,7 @@ class HabitatObservedProvider:
 
 def make_env(*, output, scene, navmesh, max_plans=64, max_nodes=32,
              max_frontiers=256, max_edges=4096, max_topology=192,
-             candidate_abi='legacy_v1', memory_ablation=None,
+             candidate_abi='legacy_v1', nsr_enabled=False, nsr_entity_capacity=128, memory_ablation=None,
              include_history=None, include_topology=None,
              adaptive_history_enabled=None, adaptive_history=None,
              history_budget_min=8, history_budget_max=32, **kwargs):
@@ -1810,6 +1844,7 @@ def make_env(*, output, scene, navmesh, max_plans=64, max_nodes=32,
     provider = HabitatObservedProvider(scene=scene,navmesh=navmesh,output=output,
         max_plan_actions=max_plans,**kwargs)
     return ObservedPlanEnv(provider, output=Path(output)/'episodes',
+        nsr_enabled=nsr_enabled,nsr_entity_capacity=nsr_entity_capacity,
         max_plans=max_plans,max_nodes=max_nodes,max_frontiers=max_frontiers,
         max_edges=max_edges,max_topology=max_topology,candidate_abi=candidate_abi,
         memory_ablation=memory_ablation, include_history=include_history,

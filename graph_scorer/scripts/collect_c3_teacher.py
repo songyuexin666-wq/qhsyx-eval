@@ -229,6 +229,7 @@ def collect(args):
             behavior_seed=(args.seed if args.behavior_seed is None
                            else args.behavior_seed),
             max_segments=args.max_segments,
+            nsr_schema=worker.worker_info.get('nsr_schema'),
             observation_spaces=spaces,
             action_space=dict(dtype=action_space.dtype.str,
                               shape=list(action_space.shape),
@@ -273,6 +274,11 @@ def collect(args):
             arrays.update({f'extra__{key}':np.stack(values)
                            for key,values in extras.items()})
             arrays['plan'] = np.asarray(actions,np.int32)
+            nsr_directory = worker.worker_info.get('nsr_directory')
+            if nsr_directory:
+                from graph_scorer.c3.world_model.nsr_delivered import teacher_supervision
+                arrays.update({'extra__'+key:value for key,value in
+                    teacher_supervision(nsr_directory,len(actions)).items()})
             path = output / f'episode_{index:03d}.npz'
             np.savez_compressed(path, **arrays)
             reward_rows = [json.loads(line) for line in reward_path.open()]

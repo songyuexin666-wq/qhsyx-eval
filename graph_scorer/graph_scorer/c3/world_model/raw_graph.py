@@ -132,6 +132,7 @@ class RawGraphFeatures:
                                            mission=result.get('mission'))
         if tuple(graph.node_sets['robot'].ids) != tuple(boundary.metadata['robot_ids']):
             raise ValueError('robot identity mismatch')
+        self.last_graph = graph
         nodes = np.zeros((self.count, RAW_NODE_WIDTH), np.float32)
         mask = np.zeros(self.count, np.float32)
         types = np.zeros(self.count, np.float32)
