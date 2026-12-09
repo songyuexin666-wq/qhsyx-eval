@@ -366,6 +366,12 @@ def audit_view(dataset, output, protocol):
     if output.exists() or dataset==output or dataset in output.parents:
         raise ValueError('audit view must be a new independent directory')
     manifest=_load_manifest(dataset)
+    projection=manifest
+    if manifest.get('nsr_derivation'):
+        from evaluate_c3_world_model import verify_dataset
+        from c3_nsr_evaluation import verify_derivation
+        _,manifest=verify_dataset(dataset)
+        projection=verify_derivation(dataset,manifest)
     rows,_=_episode_rows(dataset,manifest)
     protocol=Path(protocol).resolve()
     if not {'suite_A.json','suite_B.json'} <= seal['files'].keys():
@@ -379,7 +385,7 @@ def audit_view(dataset, output, protocol):
         # Match the exact bytes emitted by export_conditions/write_json.
         spec_hash=hashlib.sha256((json.dumps(spec,indent=2,ensure_ascii=False)+'\n').encode()).hexdigest()
         candidates.append(('B',condition,spec,spec_hash,30))
-    matches=[item for item in candidates if item[3]==manifest.get('worker_spec_sha256')]
+    matches=[item for item in candidates if item[3]==projection.get('worker_spec_sha256')]
     if len(matches)!=1:
         raise ValueError('dataset worker spec is not a protocol A or B condition spec')
     suite,condition,spec,spec_hash,quota=matches[0]
@@ -400,11 +406,18 @@ def audit_view(dataset, output, protocol):
     for row in rows:
         target=output/row['file']; target.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(dataset/row['file'],target)
+        if row.get('nsr_sidecars'):
+            from c3_nsr_evaluation import verify_sidecars
+            verify_sidecars(dataset,row)
+            for relative in row['nsr_sidecars']:
+                dest=output/relative;dest.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copy2(dataset/relative,dest)
     shutil.copy2(dataset/'manifest.json',output/'manifest.json')
     write_json(output/'common_identity.json',dict(protocol_sha256=seal['protocol_sha256'],
         common_manifest_sha256=file_hash(dataset/'manifest.json'),
         common_dataset=str(dataset),episode_files={r['file']:r['sha256'] for r in rows},
-        suite=suite,condition=condition,worker_spec_sha256=spec_hash,episode_count=quota,
+        suite=suite,condition=condition,worker_spec_sha256=manifest['worker_spec_sha256'],
+        parent_worker_spec_sha256=spec_hash,nsr_derivation=manifest.get('nsr_derivation'),episode_count=quota,
         status='pending_per_run_finalize'))
     return dict(dataset=str(output),status='pending_per_run_finalize')
 

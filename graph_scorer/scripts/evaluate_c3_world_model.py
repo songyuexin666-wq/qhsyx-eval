@@ -107,9 +107,17 @@ def collect(args):
             arrays['plan'] = np.asarray(actions + [0], np.int32)
             path = output / f'episode_{episode:03d}.npz'
             np.savez_compressed(path, **arrays)
+            sidecars={}
+            if worker.worker_info.get('nsr_directory'):
+                import shutil
+                source=Path(worker.worker_info['nsr_directory'])
+                destination=output/f'nsr_episode_{episode:03d}'
+                shutil.copytree(source,destination)
+                sidecars=dict(nsr_directory=destination.name,nsr_sidecars={
+                    str(p.relative_to(output)):file_sha256(p) for p in destination.iterdir() if p.is_file()})
             assignment = deepcopy(worker.worker_info.get('scene_assignment') or {})
             episode_rows.append(dict(
-                file=path.name, sha256=file_sha256(path),
+                file=path.name, sha256=file_sha256(path), **sidecars,
                 observations=len(actions) + 1, transitions=len(actions),
                 terminal=bool(observation['is_terminal']),
                 scene_id=assignment.get('scene_id', worker.current_scene),
@@ -168,6 +176,9 @@ def verify_dataset(directory):
         if (directory not in episode.parents or not episode.is_file()
                 or file_sha256(episode) != row.get('sha256')):
             raise ValueError(f"frozen episode hash mismatch: {row['file']}")
+    if manifest.get('nsr_derivation'):
+        from c3_nsr_evaluation import verify_derivation
+        verify_derivation(directory,manifest)
     return directory, manifest
 
 
@@ -196,6 +207,10 @@ def add_training_only_report_fields(batch, agent_spaces):
     """Satisfy checkpoint training extras without changing frozen observations."""
     if 'teacher_mask' in agent_spaces:
         batch['teacher_mask'] = np.zeros_like(batch['plan'], dtype=np.bool_)
+    for key,space in agent_spaces.items():
+        if key.startswith('nsr_next_') or key in ('nsr_execution_label','nsr_execution_mask'):
+            fill=0 if np.dtype(space.dtype).kind=='b' or key=='nsr_execution_label' else -1
+            batch[key]=np.full((*batch['plan'].shape,*space.shape),fill,dtype=space.dtype)
     return batch
 
 
@@ -248,7 +263,20 @@ def score(args):
         replay_context=config.replay_context, report_length=config.report_length,
         replica=0, replicas=1,
         audit_select_recall=args.audit_full_episode))
+    nsr_audit=None
+    if bool(getattr(config.agent,'nsr_schema','')):
+        from c3_nsr_evaluation import validate_binding
+        nsr_audit=validate_binding(args.run,pinned,getattr(args,'nsr_experiment',None),manifest,dict(config.agent))
     load_checkpoint(elements, agent, pinned)
+    if nsr_audit is not None:
+        from c3_nsr_evaluation import evaluate_dataset
+        metrics=evaluate_dataset(agent,dataset,manifest,seed=int(config.seed))
+        verify_checkpoint(pinned)
+        result=dict(schema='c3_nsr_openloop_report_v1',checkpoint=pinned,nsr_audit=nsr_audit,
+            frozen_sha256=manifest['frozen_sha256'],metrics=metrics,**code_identity())
+        (output/'report.json').write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
+        print(json.dumps(result,allow_nan=False))
+        return
 
     episodes = [padded_episode(dataset / row['file'], spaces, length)
                 for row in manifest['episodes']]
@@ -331,6 +359,7 @@ def main():
         '--upstream', type=Path,
         default=Path(__file__).resolve().parents[2] / 'third_party' / 'dreamerv3')
     score_parser.add_argument('--run', type=Path, required=True)
+    score_parser.add_argument('--nsr-experiment',type=Path,help='Required immutable NSR checkpoint/rule/KB experiment binding')
     score_parser.add_argument('--checkpoint-id', help='completed save id; defaults to latest selected once')
     score_parser.add_argument('--dataset', type=Path, required=True)
     score_parser.add_argument('--output', type=Path, required=True)

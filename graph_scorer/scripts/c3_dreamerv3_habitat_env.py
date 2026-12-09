@@ -351,7 +351,7 @@ class HabitatObservedProvider:
                  instruction='探索当前楼层', taskir=None, skill_targets=(),
                  spawn_center_xyz=None, task_variants=(), scene_schedule=(),
                  episode_index_offset=0, schedule_semantics="legacy_global_v1",
-                 interaction_failure_probability=0.,
+                 interaction_failure_probability=0., nsr_stress_protocol=None,
                  gpu_device_id=0,
                  max_plan_actions=64, max_atoms_per_robot=8,
                  episode_segments=128, segment_ticks=60, control_hz=10,
@@ -384,6 +384,15 @@ class HabitatObservedProvider:
         if schedule_semantics not in ("legacy_global_v1", "benchmark_per_scene_v1"):
             raise ValueError("unknown scene schedule semantics")
         self.schedule_semantics = schedule_semantics
+        self.nsr_stress=None
+        if nsr_stress_protocol is not None:
+            from c3_nsr_stress import PostAdmissionFault
+            from c3_evaluation_contract import file_sha256
+            self.nsr_stress=PostAdmissionFault(nsr_stress_protocol)
+            if nsr_stress_protocol['scene_sha256']!=file_sha256(scene):
+                raise ValueError('stress scene asset mismatch')
+            if scene_schedule or task_variants or interaction_failure_probability:
+                raise ValueError('stress requires fixed scene and its own exclusive fault stream')
         self.base_interaction_failure_probability = float(interaction_failure_probability)
         if not 0 <= self.base_interaction_failure_probability <= 1:
             raise ValueError("interaction failure probability must be in [0,1]")
@@ -558,6 +567,7 @@ class HabitatObservedProvider:
         self.episode_seed = episode_seed
         self.episode_id = f'habitat-observed:{uuid.uuid4().hex}'
         self.tick = self.segment = 0
+        if getattr(self,'nsr_stress',None) is not None: self.nsr_stress.reset()
         self.only_hold_streak = 0
         self.agents = {r: self.sim.initialize_agent(i) for i,r in enumerate(self.robots)}
         spawn_clearance = _navmesh_extra_clearance(
@@ -1629,6 +1639,11 @@ class HabitatObservedProvider:
                 execution_checks.extend(endpoint_checks)
                 if not all(row['passed'] for row in endpoint_checks):
                     raise ValueError('navigation_endpoint_outside_skill_precondition')
+                if getattr(self,'nsr_stress',None) is not None:
+                    injected=self.nsr_stress.decide(control.robot_id,control.arm.value,control.target_id,self.segment-1)
+                    (self.output/'nsr_stress_faults.json').write_text(json.dumps(dict(
+                        protocol=self.nsr_stress.protocol,events=self.nsr_stress.rows))+'\n')
+                    if injected: raise ValueError('injected_interaction_failure')
                 if (self.interaction_failure_probability > 0 and
                         self.interaction_failure_rng.random() < self.interaction_failure_probability):
                     raise ValueError('injected_interaction_failure')

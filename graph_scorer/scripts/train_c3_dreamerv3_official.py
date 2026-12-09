@@ -1158,6 +1158,9 @@ def train(args):
     semantic_set = getattr(args, 'actor_type', 'legacy_actor') == 'semantic_set'
     nsr_enabled = bool(getattr(args,'nsr_enabled',False))
     kb_enabled=bool(getattr(args,'nsr_kb_enabled',False))
+    feasibility_mode=getattr(args,'feasibility_mode','nsr')
+    if feasibility_mode!='nsr' and (not nsr_enabled or kb_enabled or spec.get('kwargs',{}).get('kb_enabled')):
+        raise ValueError('ablation requires NSR ABI with KB off')
     if kb_enabled and not nsr_enabled: raise ValueError('KB requires --nsr-enabled')
     lambda_res=float(getattr(args,'nsr_lambda_res',1.))
     if not math.isfinite(lambda_res) or lambda_res<0: raise ValueError('invalid NSR residual scale')
@@ -1246,6 +1249,7 @@ def train(args):
         nested_config['agent'].update({k:v for k,v in optional.items() if v})
         if nsr_enabled:
             nested_config['agent']['nsr_schema']='c3_condition_effect_single_control_v1'
+            if feasibility_mode!='nsr': nested_config['agent']['feasibility_mode']=feasibility_mode
             if kb_enabled:
                 nested_config['agent'].update(kb_schema='c3_empirical_execution_v1',lambda_res=lambda_res)
     nested_config['agent'] = dict(nested_config.get('agent', config.agent))
@@ -1310,6 +1314,7 @@ def train(args):
                     platform=args.platform,
                     jax_profiler=False,
                     checkpoint_every_env_steps=args.save_every,
+                    training_environment_steps=args.steps,
                     prefill_steps=args.prefill_steps,
                     min_new_updates=args.min_new_updates,
                     replay_length=replay_length,
@@ -1377,13 +1382,16 @@ def train(args):
         if nsr_enabled:
             manifest['imagination_candidate_source']='current_delivered_binding_robot_single_control_templates'
             manifest['nsr']=dict(model_schema='c3_condition_effect_single_control_v1',
-                condition_schema='entity_skill_feasibility_v3',entity_capacity=128,robot_capacity=3,
+                feasibility_mode=feasibility_mode,condition_schema='entity_skill_feasibility_v3',entity_capacity=128,robot_capacity=3,
                 template_capacity=385,template_scope='one_active_control_plus_hold',
                 condition_focal_gamma=2.,transition_weight=4.,
                 reachable_scope='delivered_single_robot_path_reachability',
                 joint_resource_authority='original_hard_execution_gate')
             if kb_enabled: manifest['nsr'].update(kb_schema='c3_empirical_execution_v1',lambda_res=lambda_res,
                 prototype_enabled=False,kb_prior=dict(alpha0=2.,beta0=.5,decay=.95,failure_weight=1.5))
+    if nsr_enabled:
+        from c3_nsr_evaluation import runtime_binding
+        manifest['nsr_evaluation_binding']=runtime_binding(dict(config.agent),manifest)
     write_or_verify_manifest(manifest_path, manifest)
     if (logdir / 'config.yaml').exists():
         saved_config = elements.Config.load(str(logdir / 'config.yaml'))
@@ -1486,6 +1494,10 @@ def train(args):
             if contract_path.exists() and json.loads(contract_path.read_text()) != action_contract:
                 raise ValueError('checkpoint action-input contract mismatch')
             contract_path.write_text(json.dumps(action_contract, indent=2) + '\n')
+        if nsr_enabled:
+            from c3_nsr_baselines import parameter_counts
+            (logdir/'nsr_parameter_counts.json').write_text(json.dumps(dict(
+                feasibility_mode=feasibility_mode,**parameter_counts(agent.params)),indent=2)+'\n')
         replay = make_replay(config, 'replay')
         replay.save_wait = True
         step, updates = elements.Counter(), elements.Counter()
@@ -1716,7 +1728,7 @@ def train(args):
             worker.close()
 
 
-def main():
+def argument_parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         '--upstream', default=DEFAULT_UPSTREAM,
@@ -1737,6 +1749,7 @@ def main():
     p.add_argument('--teacher-bc-filter-margin',type=float,default=0.)
     p.add_argument('--nsr-kb-enabled',action='store_true',help='Episode-local delivered KB and execution residual; requires NSR')
     p.add_argument('--nsr-lambda-res',type=float,default=1.,help='Empirical residual log-odds scale')
+    p.add_argument('--feasibility-mode',choices=('nsr','blackbox','no_feas'),default='nsr')
     p.add_argument('--nsr-enabled', action='store_true',
                    help='enable versioned causal condition forecasts and current-binding future templates')
     p.add_argument('--action-input', choices=('legacy_identity_semantic', 'semantic_action_v2'),
@@ -1786,6 +1799,11 @@ def main():
     p.add_argument('--frozen-holdout', type=Path)
     p.add_argument('--independence-scope', choices=('scene_disjoint', 'task_disjoint'),
                    default='scene_disjoint')
+    return p
+
+
+def main():
+    p=argument_parser()
     args = p.parse_args()
     if min(args.steps, args.batch_size, args.batch_length, args.imag_length,
            args.save_every,

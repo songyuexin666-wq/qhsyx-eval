@@ -1,0 +1,300 @@
+"""Fail-closed NSR provenance and pooled identity-matched metrics."""
+from collections import Counter
+import json
+from pathlib import Path
+import numpy as np
+from c3_evaluation_contract import file_sha256, verify_checkpoint
+from graph_scorer.c3.planning.canonical import sha256_hex
+from graph_scorer.c3.planning.feasibility_contract import schema_manifest, CHANNELS
+
+HORIZONS=(1,5,10,20)
+
+
+def runtime_binding(config, integration):
+    """Persist at training time; evaluation compares instead of refreshing hashes."""
+    root=Path(__file__).resolve().parents[1]
+    files=['scripts/c3_condition_effect.py','scripts/c3_feasibility_reasoner.py',
+           'scripts/c3_empirical.py','scripts/c3_nsr_baselines.py','scripts/c3_dreamerv3_graph_agent.py',
+           'graph_scorer/c3/planning/feasibility_adapter.py',
+           'graph_scorer/c3/planning/feasibility_contract.py',
+           'graph_scorer/c3/world_model/dynamic_semantic_kb.py']
+    return dict(schema='c3_nsr_evaluation_binding_v1',condition=schema_manifest(),
+        sources={p:file_sha256(root/p) for p in files},
+        agent=dict(config),nsr=integration['nsr'],
+        inputs=integration.get('observation_spaces',integration.get('obs_space')),
+        teacher=integration.get('teacher_bc'),
+        kb_initialization='episode_reset_prior_only',kb_prototype=None)
+
+
+def validate_binding(run, pinned, experiment_path, manifest, agent_config=None):
+    verify_checkpoint(pinned)
+    integration_path=Path(run)/'integration.json'
+    integration=json.loads(integration_path.read_text())
+    saved=integration.get('nsr_evaluation_binding')
+    if not saved: raise ValueError('NSR checkpoint lacks training-time evaluation binding')
+    if agent_config is not None and dict(agent_config)!=saved['agent']:
+        raise ValueError('NSR checkpoint agent configuration differs from training binding')
+    if saved != runtime_binding(saved['agent'],integration):
+        raise ValueError('NSR rule/condition/KB/model source or prior mismatch')
+    experiment=json.loads(Path(experiment_path).read_text()) if experiment_path else None
+    abi_paths={name:Path(run)/name for name in ('nsr_schema.json','worker_spec.json','lineage.json','action_input_schema.json')}
+    abi_hashes={name:file_sha256(path) for name,path in abi_paths.items()}
+    model_abi=json.loads(abi_paths['nsr_schema.json'].read_text())
+    fields=model_abi['current_fields']
+    spaces=manifest['observation_spaces']
+    if any(spaces.get(k)!=v for k,v in fields.items()):
+        raise ValueError('NSR dataset differs from trained observation ABI')
+    if any(k.startswith(('nsr_','kb_')) and k not in fields for k in spaces):
+        raise ValueError('unexpected NSR observation extension')
+    expected=dict(schema='c3_nsr_experiment_v1',abi_sha256=abi_hashes,checkpoint_agent_sha256=pinned['agent_sha256'],
+        config_sha256=pinned['config_sha256'],integration_sha256=file_sha256(integration_path),
+        binding_sha256=sha256_hex(saved),frozen_sha256=manifest['frozen_sha256'])
+    if not experiment or any(experiment.get(k)!=v for k,v in expected.items()):
+        raise ValueError('NSR experiment checkpoint/config/dataset binding mismatch')
+    if experiment.get('scope') not in ('dev_engineering_smoke','formal_independent'):
+        raise ValueError('explicit NSR experiment scope required')
+    if experiment['scope']=='formal_independent':
+        from c3_holdout_audit import validate_independence
+        from c3_evaluation_contract import validate_checkpoint_audit
+        audit=validate_independence(manifest,required_scope=experiment.get('independence_scope','scene_disjoint'))
+        if str(Path(run).resolve()) not in audit['source_runs']: raise ValueError('NSR run outside C5 source ancestry')
+        validate_checkpoint_audit(pinned,audit)
+    if saved['kb_prototype'] is not None or saved['kb_initialization']!='episode_reset_prior_only':
+        raise ValueError('prototype evaluation requires audited training-source importer; unavailable')
+    return dict(experiment=experiment,binding=saved,experiment_sha256=file_sha256(experiment_path))
+
+
+def audit_kb_reset(directory, observation):
+    """Worker evidence is necessary: prior-looking arrays alone prove nothing."""
+    directory=Path(directory)
+    reset=json.loads((directory/'kb_reset.json').read_text())
+    if reset['observed_updates']!=0 or reset['events'] or reset['rows'] or reset['training_source_sha256'] is not None:
+        raise ValueError('KB reset contains episode carry-over/prototype evidence')
+    from graph_scorer.c3.world_model.dynamic_semantic_kb import DynamicSemanticKB
+    expected={k:getattr(DynamicSemanticKB,k) for k in ('alpha0','beta0','decay','failure_weight')}
+    if reset['prior']!=expected: raise ValueError('KB reset prior mismatch')
+    valid=np.asarray(observation['kb_reliability_valid'],bool)
+    values=np.asarray(observation['kb_reliability'])
+    if (not np.allclose(values[...,0][valid],.8,rtol=0,atol=1e-7)
+            or np.any(values[...,1:][valid])):
+        raise ValueError('KB reset numeric observation disagrees with prior')
+    return dict(episode_id=reset['episode_id'],sha256=file_sha256(directory/'kb_reset.json'),observed_updates=0)
+
+
+class PredictionPairs:
+    """Exact pooled AP (threshold ties grouped), Brier and valid counts."""
+    def __init__(self): self.rows=[]; self.eligible=0
+    def add(self, probability, label, mask):
+        label=np.asarray(label); mask=np.asarray(mask,bool)
+        if label.shape!=mask.shape: raise ValueError('label/mask shape mismatch')
+        self.eligible+=int(mask.sum())
+        if probability is None: return
+        p=np.asarray(probability)
+        if p.shape!=label.shape: raise ValueError('forecast shape mismatch')
+        good=mask & np.isfinite(p)
+        if np.any((p[good]<0)|(p[good]>1)) or np.any(~np.isin(label[good],[0,1])):
+            raise ValueError('probability/binary label outside range')
+        self.rows.extend(zip(p[good].astype(float).tolist(),label[good].astype(int).tolist()))
+    def result(self):
+        n=len(self.rows)
+        if not n: return dict(status='unavailable',eligible_count=self.eligible,evaluated_count=0,ap=None,brier=None,positive_count=0)
+        pairs=np.asarray(self.rows); p,y=pairs[:,0],pairs[:,1]
+        order=np.argsort(-p,kind='stable'); p,y=p[order],y[order]
+        ends=np.r_[np.flatnonzero(p[1:]!=p[:-1]),n-1]
+        tp=np.cumsum(y)[ends]; positive=int(y.sum())
+        ap=float(np.sum(np.diff(np.r_[0,tp])*tp/(ends+1))/positive) if positive else None
+        return dict(status='available',eligible_count=self.eligible,evaluated_count=n,
+            ap=ap,ap_status='available' if positive else 'no_positive_labels',
+            brier=float(np.mean((p-y)**2)),positive_count=positive)
+
+
+def aligned_labels(origin, target):
+    """Delivered target labels in origin axes, including nonadjacent endpoints."""
+    from graph_scorer.c3.planning.feasibility_tensor import validate_batch
+    validate_batch(origin);validate_batch(target)
+    b,n=origin.audit['boundary'],target.audit['boundary']
+    if b['episode_id']!=n['episode_id'] or n['step']<b['step']:
+        raise ValueError('target outside origin episode/future boundary')
+    labels=np.full_like(origin.arrays['entity_feasibility'],-1)
+    mask=np.zeros_like(origin.arrays['entity_feasibility_known'])
+    future={c['key']:i for i,c in enumerate(target.audit['contexts']) if c['matchable']}
+    for e,c in enumerate(origin.audit['contexts']):
+        if not c['matchable'] or c['key'] not in future: continue
+        for r,robot in enumerate(origin.audit['robot_ids']):
+            if robot not in target.audit['robot_ids']: continue
+            rr=target.audit['robot_ids'].index(robot);j=future[c['key']]
+            labels[e,r]=target.arrays['entity_feasibility'][j,rr]
+            mask[e,r]=target.arrays['entity_feasibility_known'][j,rr]
+    return labels,mask
+
+
+def score_episode(observations, plans, records, menus, predictor, *, burnin=1):
+    """Predictor sees only prefix; future frames supply action identities and labels."""
+    from c3_nsr_diagnostics import map_origin_template_actions
+    from graph_scorer.c3.world_model.symbolic_feasibility_explainer import frame_from_audit
+    pairs={(h,event,c):PredictionPairs() for h in HORIZONS for event in ('condition','unlock','block') for c in range(3)}
+    counts={h:Counter() for h in HORIZONS}
+    length=len(plans)
+    if len(records)!=length or len(menus)!=length: raise ValueError('record/menu/observation length mismatch')
+    for t in range(burnin-1,length-1):
+        if observations['is_last'][t]: continue
+        for h in HORIZONS:
+            if t+h>=length or np.any(observations['is_last'][t:t+h]): continue
+            counts[h]['eligible_windows']+=1
+            origin_obs={k:v[t] for k,v in observations.items()}
+            frame=frame_from_audit(records[t].audit)
+            interventions=[(frame_from_audit(records[i].audit),menus[i][int(plans[i])]) for i in range(t+1,t+h)]
+            mapped=map_origin_template_actions(frame,origin_obs,interventions)
+            matched=bool(mapped['valid'].all())
+            counts[h]['identity_matched_windows']+=matched
+            for reason in mapped['reasons']:
+                if reason: counts[h][reason]+=1
+            prediction=None
+            if matched and predictor is not None:
+                prefix={k:v[:t+1] for k,v in observations.items()}
+                prediction=predictor(prefix,np.asarray(plans[:t+1]),h,mapped['actions'],mapped['valid'])
+                if not bool(np.asarray(prediction['matched']).all()): prediction=None
+            counts[h]['predicted_windows']+=prediction is not None
+            y,mask=aligned_labels(records[t],records[t+h])
+            old,old_mask=aligned_labels(records[t],records[t+h-1])
+            targets={'condition':(y,mask),'unlock':(((old==0)&(y==1)).astype(np.int8),mask&old_mask),
+                     'block':(((old==1)&(y==0)).astype(np.int8),mask&old_mask)}
+            for event,(label,valid) in targets.items():
+                p=None if prediction is None else np.asarray(prediction[event])[0]
+                for c in range(3): pairs[h,event,c].add(None if p is None else p[...,c],label[...,c],valid[...,c])
+    return pairs,counts
+
+
+def pooled_result(episodes):
+    pooled={};counts={h:Counter() for h in HORIZONS}
+    for pairs,windows in episodes:
+        for key,value in pairs.items():
+            dest=pooled.setdefault(key,PredictionPairs());dest.rows.extend(value.rows);dest.eligible+=value.eligible
+        for h,row in windows.items(): counts[h].update(row)
+    return dict(schema='c3_nsr_forecast_metrics_v1',conditioning='recorded_identity_in_origin_templates',
+        event_scope='final_step_H_minus_1_to_H',
+        horizons={str(h):dict(windows=dict(counts[h]),metrics={event:{CHANNELS[c]:pooled.get((h,event,c),PredictionPairs()).result()
+            for c in range(3)} for event in ('condition','unlock','block')}) for h in HORIZONS})
+
+
+def make_predictor(agent, *, seed):
+    """Read-only pure model execution using recorded controls in posterior prefix."""
+    import jax
+    import jax.numpy as jnp
+    import ninjax as nj
+    from profile_c3_latency_and_menu import measure
+    model=agent.model; timings=[]; cache={}
+    def predict(prefix,plans,horizon,actions,valid):
+        length=len(plans);key=(length,horizon)
+        if key not in cache:
+            def call(inputs,recorded,slots,mask):
+                carry=model.init_policy(1)
+                for t in range(length):
+                    obs={k:v[t:t+1] for k,v in inputs.items()}
+                    carry,_,out=model.policy(carry,obs,mode='eval')
+                    action=recorded[t:t+1]
+                    carry=(*carry[:-1],dict(plan=action,_semantic=model._select_context(model._action_context(obs),action)))
+                origin={k:out['log/belief_'+k] for k in ('deter','stoch')}
+                return model.forecast_conditions(origin,obs,recorded[-1:],horizon,slots[None],mask[None])
+            cache[key]=jax.jit(nj.pure(call))
+        fn=lambda:cache[key](agent.params,{k:jnp.asarray(v) for k,v in prefix.items()},jnp.asarray(plans),
+            jnp.asarray(actions),jnp.asarray(valid),seed=seed)[1]
+        result=fn();jax.block_until_ready(result)
+        timings.append(dict(prefix=length,horizon=horizon,**measure(fn,repeats=1)))
+        return result
+    predict.timings=timings
+    return predict
+
+
+def verify_sidecars(dataset, row):
+    """Every delivered frame/menu/reset byte is bound into the frozen manifest."""
+    files=row.get('nsr_sidecars')
+    if not isinstance(files,dict) or not files: raise ValueError('missing frozen NSR frame/menu/reset provenance')
+    root=Path(dataset).resolve()
+    for relative,digest in files.items():
+        path=(root/relative).resolve()
+        if root not in path.parents or file_sha256(path)!=digest: raise ValueError('NSR sidecar hash mismatch')
+    directory=(root/row['nsr_directory']).resolve()
+    if root not in directory.parents: raise ValueError('NSR directory escapes dataset')
+    required=[directory/f'{kind}_{t:06d}.{suffix}' for t in range(row['observations'])
+              for kind,suffix in (('frame','npz'),('frame','json'),('menu','json'))]
+    if not all(str(p.relative_to(root)) in files for p in required):
+        raise ValueError('incomplete NSR frame/menu sidecar binding')
+    return directory
+
+
+def evaluate_dataset(agent, dataset, manifest, *, seed):
+    from graph_scorer.c3.planning.feasibility_tensor import read_record
+    from explain_c3_feasibility import plan_from_dict
+    predictor=make_predictor(agent,seed=seed) if agent.model.feasibility_mode=='nsr' else None
+    results=[];resets=[]
+    for row in manifest['episodes']:
+        directory=verify_sidecars(dataset,row)
+        with np.load(Path(dataset)/row['file'],allow_pickle=False) as data:
+            observations={k:np.array(data['obs__'+k]) for k in manifest['observation_spaces']}
+            plans=np.array(data['plan'])
+        records=[read_record(directory/f'frame_{t:06d}.npz') for t in range(len(plans))]
+        menus=[[plan_from_dict(p) for p in json.loads((directory/f'menu_{t:06d}.json').read_text())] for t in range(len(plans))]
+        for t,record in enumerate(records):
+            if record.audit['boundary']['step']!=t or record.audit['boundary']['episode_id']!=records[0].audit['boundary']['episode_id']:
+                raise ValueError('NSR frame sequence/episode mismatch')
+            for key,value in record.current_inputs().items():
+                if not np.array_equal(observations['nsr_'+key][t],value):
+                    raise ValueError('frozen observation differs from delivered frame')
+        if 'kb_reliability' in observations:
+            relative=str((directory/'kb_reset.json').relative_to(Path(dataset)))
+            if relative not in row['nsr_sidecars']: raise ValueError('unbound KB reset')
+            if json.loads((directory/'kb_reset.json').read_text())['episode_id']!=records[0].audit['boundary']['episode_id']:
+                raise ValueError('KB reset belongs to another episode')
+            resets.append(audit_kb_reset(directory,{k:v[0] for k,v in observations.items()}))
+        results.append(score_episode(observations,plans,records,menus,predictor,burnin=manifest['burnin']))
+    return dict(pooled_result(results),kb_resets=resets,stage_latency=predictor.timings if predictor else [])
+
+
+def verify_derivation(directory, manifest):
+    from evaluate_c3_world_model import verify_dataset
+    derived=manifest['nsr_derivation']
+    parent_path=Path(derived['parent_directory']).resolve()
+    if parent_path==Path(directory).resolve() or json.loads((parent_path/'manifest.json').read_text()).get('nsr_derivation'):
+        raise ValueError('NSR extension must reference original sealed parent, not derived cycle/chain')
+    parent_dir,parent=verify_dataset(parent_path)
+    if parent['frozen_sha256']!=derived['parent_frozen_sha256']:
+        raise ValueError('derived NSR parent hash mismatch')
+    if len(parent['episodes'])!=len(manifest['episodes']): raise ValueError('derived episode quota mismatch')
+    base=parent['observation_spaces'];extended=manifest['observation_spaces']
+    if derived.get('parent_worker_spec_sha256')!=parent['worker_spec_sha256'] or derived.get('base_observation_spaces')!=base:
+        raise ValueError('derived NSR parent spec/base ABI declaration mismatch')
+    if any(extended.get(k)!=v for k,v in base.items()): raise ValueError('NSR derivation changed base ABI')
+    for old,new in zip(parent['episodes'],manifest['episodes']):
+        for key in ('scene_id','variant_id','episode_seed','protocol_episode_id','condition_id','semantic_seed','interaction_failure_seed','transitions','observations'):
+            if old.get(key)!=new.get(key): raise ValueError('NSR derivation changed parent task/seed/quota')
+        with np.load(parent_dir/old['file'],allow_pickle=False) as a,np.load(Path(directory)/new['file'],allow_pickle=False) as b:
+            for key in [*('obs__'+k for k in base),'plan']:
+                if a[key].dtype!=b[key].dtype or not np.array_equal(a[key],b[key],equal_nan=True):
+                    raise ValueError('NSR derivation changed parent/base trajectory projection')
+    return parent
+
+
+def derive_dataset(parent_directory, extended_directory, parent_spec, extended_spec):
+    """Seal an independently collected extension, never mutate the sealed parent."""
+    from evaluate_c3_world_model import verify_dataset,canonical_bytes
+    import hashlib
+    parent_dir,parent=verify_dataset(parent_directory)
+    directory,manifest=verify_dataset(extended_directory)
+    if directory==parent_dir or manifest.get('nsr_derivation'): raise ValueError('new extension dataset required')
+    old=json.loads(Path(parent_spec).read_text());new=json.loads(Path(extended_spec).read_text())
+    for key in ('nsr_enabled','nsr_entity_capacity','kb_enabled'):
+        new['kwargs'].pop(key,None);old['kwargs'].pop(key,None)
+    if new!=old: raise ValueError('NSR worker spec changed frozen base configuration')
+    if file_sha256(parent_spec)!=parent['worker_spec_sha256'] or file_sha256(extended_spec)!=manifest['worker_spec_sha256']:
+        raise ValueError('derivation worker spec identity mismatch')
+    manifest['nsr_derivation']=dict(schema='c3_nsr_sealed_extension_v1',
+        parent_directory=str(parent_dir),parent_frozen_sha256=parent['frozen_sha256'],
+        parent_worker_spec_sha256=parent['worker_spec_sha256'],
+        base_observation_spaces=parent['observation_spaces'],
+        semantics='exact full parent trajectory/base projection; NSR-only observation extension')
+    verify_derivation(directory,manifest)
+    manifest.pop('frozen_sha256')
+    manifest['frozen_sha256']=hashlib.sha256(canonical_bytes(manifest)).hexdigest()
+    (directory/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+    return manifest

@@ -156,6 +156,12 @@ policy action. No future true menu is provided during imagination.
         directory = self.writer.directory/'nsr'
         directory.mkdir(exist_ok=True)
         self.nsr_directory = directory
+        stress=getattr(self.provider,'nsr_stress',None)
+        if stress is not None:
+            (directory/'stress_faults.json').write_text(json.dumps(dict(
+                protocol=stress.protocol,events=stress.rows))+'\n')
+        if frame.boundary.step == 0 and self.kb is not None:
+            (directory/'kb_reset.json').write_text(json.dumps(self.kb.state_dict())+'\n')
         from .dynamic_semantic_kb import KB_INPUT_SCHEMA
         manifest = dict(schema=KB_INPUT_SCHEMA if self.kb_enabled else NSR_SCHEMA,**batch.manifest,
                         current_fields={k:dict(shape=list(v.shape),dtype=v.dtype.str)

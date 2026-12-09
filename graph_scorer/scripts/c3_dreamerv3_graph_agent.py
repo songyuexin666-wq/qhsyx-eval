@@ -29,6 +29,7 @@ from c3_condition_effect import (
     imagined_template_pool)
 from c3_feasibility_reasoner import DifferentiableFeasibilityReasoner
 from c3_nsr_policy import condition_summary, legal_shortlist, COOPERATION_SCHEMA
+from c3_nsr_baselines import BlackBoxFeasibilityHead, covered_future_target
 from c3_empirical import (KB_MODEL_SCHEMA,KB_KEYS,EXEC_KEYS,ExecutionResidualHead,
     candidate_kb,execution_success_loss,empirical_training_mask)
 
@@ -1102,6 +1103,12 @@ class SemanticSetAgent(GraphAgent):
         if not math.isfinite(self.lambda_res) or self.lambda_res<0: raise ValueError('invalid lambda_res')
         self.nsr_schema = getattr(config, 'nsr_schema', '')
         self.nsr_enabled = bool(self.nsr_schema)
+        self.feasibility_mode=getattr(config,'feasibility_mode','nsr')
+        if self.feasibility_mode not in ('nsr','blackbox','no_feas'):
+            raise ValueError('unknown feasibility ablation')
+        if self.feasibility_mode!='nsr' and (not self.nsr_enabled or self.kb_enabled
+                or getattr(config,'cooperation_schema','') or getattr(config,'rerank_enabled',False)):
+            raise ValueError('shared-backbone ablations require NSR ABI, KB/critic-summary/rerank off')
         if self.kb_enabled and not self.nsr_enabled: raise ValueError('KB requires NSR')
         if self.nsr_enabled:
             if self.nsr_schema != NSR_MODEL_SCHEMA:
@@ -1205,8 +1212,12 @@ class SemanticSetAgent(GraphAgent):
                 dtype=bool if key in ('hold','mapped') else np.int32
                 if field.shape!=shape or field.dtype!=np.dtype(dtype):
                     raise ValueError('NSR template mapping shape/dtype mismatch: '+key)
-            self.condition = ConditionEffectHead(units=int(getattr(config,'set_units',128)), name='condition')
-            self.modules.append(self.condition)
+            if self.feasibility_mode=='nsr':
+                self.condition = ConditionEffectHead(units=int(getattr(config,'set_units',128)), name='condition')
+                self.modules.append(self.condition)
+            elif self.feasibility_mode=='blackbox':
+                self.blackbox=BlackBoxFeasibilityHead(units=int(getattr(config,'set_units',128)),name='blackbox')
+                self.modules.append(self.blackbox)
         if self.kb_enabled:
             for key,shape,dtype in (('kb_reliability',(128,3,10,7),np.float32),
                                     ('kb_reliability_valid',(128,3,10),bool)):
@@ -1223,8 +1234,9 @@ class SemanticSetAgent(GraphAgent):
                       candidate_td=float(getattr(config, 'candidate_td_scale', .1)))
         if legacy_heads:
             scales.update(candidatevalid=rec, actsem=.25 * rec)
-        if self.nsr_enabled:
+        if self.nsr_enabled and self.feasibility_mode=='nsr':
             scales.update(nsr_condition=1.,nsr_unlock=1.,nsr_block=1.)
+        if self.nsr_enabled and self.feasibility_mode=='blackbox': scales['blackbox']=1.
         if self.kb_enabled: scales['nsr_execution']=1.
         if not math.isfinite(scales['candidate_td']) or scales['candidate_td'] < 0:
             raise ValueError('candidate_td_scale must be finite and nonnegative')
@@ -1275,7 +1287,7 @@ class SemanticSetAgent(GraphAgent):
         future-menu slots. Without them continuation uses the predicted pool.
         rollout_mode: 0=prior_policy, 1=origin_action_sequence.
         """
-        if not self.nsr_enabled or type(horizon) is not int or horizon<1:
+        if not self.nsr_enabled or self.feasibility_mode!='nsr' or type(horizon) is not int or horizon<1:
             raise ValueError('positive NSR forecast horizon required')
         if (origin_template_actions is None) != (action_valid is None):
             raise ValueError('explicit action sequence and validity mask required together')
@@ -1347,6 +1359,18 @@ class SemanticSetAgent(GraphAgent):
             condition=conditions,fallback=empty,shortlist_ambiguous=ambiguous)
 
     def _future_pool(self, feat, obs):
+        if self.feasibility_mode!='nsr':
+            pool={key:obs['nsr_template_'+key] for key in SET_KEYS}
+            structural=pool['candidate_valid']
+            probability=(jax.nn.sigmoid(self.blackbox(self.feat2tensor(feat),pool))
+                if self.feasibility_mode=='blackbox' else jnp.ones_like(structural,jnp.float32))
+            valid=structural & (probability>=.5)
+            hold=obs['nsr_template_hold'] & structural
+            empty=~jnp.any(valid & ~hold,-1)
+            if self.feasibility_mode=='blackbox': valid=jnp.where(empty[...,None],hold,valid)
+            return dict(pool,candidate_valid=valid,_nsr_rule_prob=probability,
+                _nsr_success_prob=probability,_nsr_condition=jnp.full_like(obs['nsr_entity_feasibility'],.5),
+                _nsr_empty_mask=empty,_nsr_fallback_hold=empty if self.feasibility_mode=='blackbox' else jnp.zeros_like(empty))
         logits = self._condition_logits(feat,obs)
         pool,result = imagined_template_pool(obs,jax.nn.sigmoid(logits['condition']))
         if self.kb_enabled:
@@ -1421,7 +1445,7 @@ class SemanticSetAgent(GraphAgent):
             out['log/nsr_plan_horizon']=jnp.full_like(obs['is_first'],self.plan_horizon,dtype=jnp.int32)
         if self.cooperation_schema:
             out['log/nsr_critic_summary']=condition_summary(obs)
-        if self.nsr_enabled:
+        if self.nsr_enabled and self.feasibility_mode=='nsr':
             p=jnp.where(obs['nsr_entity_feasibility_known'],obs['nsr_entity_feasibility'],.5)
             rules=DifferentiableFeasibilityReasoner()(p,
                 obs['nsr_entity_feasibility_applicable'],obs['nsr_entity_feasibility_applicability_known'],
@@ -1514,7 +1538,7 @@ class SemanticSetAgent(GraphAgent):
             error = jnp.square(self.dyn.predict_action_contexts(feat) - sg(context)).mean(-1)
             losses['actsem'] = (error * valid).sum(-1) / jnp.maximum(valid.sum(-1), 1.)
 
-        if self.nsr_enabled:
+        if self.nsr_enabled and self.feasibility_mode=='nsr':
             # One-step PRIOR from posterior(t) + actual action(t). The target
             # observation(t+1) never enters this forecast or its physical inputs.
             predicted=self._causal_condition_logits(feat,obs,training)
@@ -1526,6 +1550,19 @@ class SemanticSetAgent(GraphAgent):
             metrics.update(audit)
             metrics['nsr/next_skill_supervised']=obs['nsr_next_skill_mask'].sum().astype(jnp.float32)
             metrics['nsr/forecast_mean']=jax.nn.sigmoid(predicted['condition']).mean()
+
+        if self.nsr_enabled and self.feasibility_mode=='blackbox':
+            flatten=lambda x:x.reshape((batch*length,*x.shape[2:]))
+            origin={key:flatten(feat[key]) for key in ('deter','stoch')}
+            action=dict(plan=flatten(obs['_action_plan']),
+                _semantic=flatten(self._select_context(self._action_context(obs),obs['_action_plan'])))
+            _,(prior,_) = self.dyn.imagine(origin,action,1,training,single=True)
+            physical={key:flatten(obs[key]) for key in SET_KEYS}
+            logits=self.blackbox(self.feat2tensor(prior),physical).reshape((batch,length,self.plans))
+            target,mask=covered_future_target(obs)
+            clean=jnp.where(mask,logits,0.)
+            losses['blackbox']=jnp.where(mask,jax.nn.softplus(clean)-jnp.where(mask,target,0.)*clean,0.).sum()/jnp.maximum(mask.sum(),1)
+            metrics['blackbox/covered_supervised']=mask.sum().astype(jnp.float32)
 
         if self.kb_enabled:
             # Pre-action posterior(t), descriptors(t), KB(t) predict actual receipt(t+1).
