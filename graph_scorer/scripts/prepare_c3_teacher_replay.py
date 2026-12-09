@@ -224,9 +224,10 @@ def _validate_teacher_rows(rows, expected_schema, episode):
             or is_first[1:].any() or is_last[:-1].any()
             or is_terminal[:-1].any() or plan[-1] != 0):
         raise ValueError('episode action/reward boundary alignment is invalid')
-    if 'candidatevalid' not in rows:
-        raise ValueError('semantic teacher Replay importer is unavailable; legacy candidate fields required')
-    valid = np.asarray(rows['candidatevalid']).reshape(length, -1)
+    mask_key='candidate_valid' if 'candidate_valid' in rows else 'candidatevalid'
+    if mask_key not in rows:
+        raise ValueError('teacher candidate validity required')
+    valid = np.asarray(rows[mask_key]).reshape(length, -1)
     plans = plan[:-1]
     if (not np.isfinite(rows['reward']).all()
             or (plans < 0).any() or (plans >= valid.shape[1]).any()

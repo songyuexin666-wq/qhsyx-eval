@@ -252,18 +252,23 @@ def teacher_generator(record=None):
                 source_datasets=deepcopy(lineage['source_datasets']))
 
 
-def import_scratch_teachers(replay, datasets, obs_space, ext_space, run):
+def import_scratch_teachers(replay, datasets, obs_space, ext_space, run, *,
+                            semantic_worker_spec=None, semantic_train_pool=None):
     """Import exact immutable episode rows into a NEW scratch agent's Replay."""
     from prepare_c3_teacher_replay import _validate_teacher_rows
     expected = {k:(v.dtype, v.shape) for spaces in (obs_space, ext_space)
                 for k,v in spaces.items() if k not in ('stepid', 'teacher_mask', 'consec')}
     expected['plan'] = (np.dtype('int32'), ())
-    if 'candidatevalid' not in expected:
-        raise ValueError('semantic teacher Replay importer is unavailable')
+    semantic='candidate_valid' in expected
+    if semantic and (semantic_worker_spec is None or semantic_train_pool is None):
+        raise ValueError('semantic teacher importer requires declared train-only scene/task/source pool')
     records = []
     for dataset in datasets:
         dataset = Path(dataset).resolve()
         manifest = json.loads((dataset / 'manifest.json').read_text())
+        if semantic:
+            from c3_semantic_teacher import validate_semantic_dataset
+            validate_semantic_dataset(manifest,dataset,semantic_worker_spec,semantic_train_pool)
         if manifest.get('generator', {}).get('kind') not in ('model', 'model_free'):
             raise ValueError('teacher generator provenance missing')
         if not isinstance(manifest.get('source_datasets'), list):
@@ -285,6 +290,9 @@ def import_scratch_teachers(replay, datasets, obs_space, ext_space, run):
                         dtype, shape = expected[key]
                         rows[key] = np.zeros((len(rows['plan']), *shape), dtype=dtype)
             _validate_teacher_rows(rows, expected, episode)
+            if semantic:
+                from c3_semantic_teacher import validate_semantic_bindings
+                validate_semantic_bindings(rows,episode,dataset)
             for index in range(len(rows['plan'])):
                 row = {k:v[index] for k,v in rows.items()}
                 row['teacher_mask'] = np.bool_(True)

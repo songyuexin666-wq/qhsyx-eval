@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Collect a separate declared train-only semantic teacher pool from policy obs.
+
+No TaskIR completion-state queries, simulator state or success-based selection.
+"""
+import argparse
+from copy import deepcopy
+import json
+from pathlib import Path
+import shutil
+import numpy as np
+from c3_semantic_teacher import (SEMANTIC_TEACHER_SCHEMA,OBSERVATION_CONTRACT,
+    descriptor_sha256,validate_train_pool)
+from c3_semantic_set import semantic_descriptor_numpy
+from c3_training_provenance import freeze_worker_spec,actual_reset
+from evaluate_c3_world_model import choose_observed_plan
+from train_c3_dreamerv3_official import WorkerEnv,worker_specs,file_sha256
+from graph_scorer.c3.planning.feasibility_tensor import read_record
+from graph_scorer.c3.world_model.nsr_delivered import teacher_supervision
+from graph_scorer.c3.world_model.symbolic_feasibility_explainer import (
+    frame_from_audit,frame_identity,action_identity)
+from explain_c3_feasibility import plan_from_dict
+
+
+def collect(args):
+    output=args.output.resolve()
+    if output.exists() and any(output.iterdir()):
+        raise FileExistsError('semantic teacher output must be new and empty')
+    spec=json.loads(args.worker_spec.read_text())
+    pool=validate_train_pool(json.loads(args.train_pool.read_text()),spec)
+    declared={r['scene_id']:r['variant_ids'] for r in pool['scenes']}
+    from train_c3_dreamerv3_official import _scene_pool
+    scenes=[]
+    for scene in _scene_pool(spec):
+        if scene['scene_id'] not in declared:continue
+        scene=deepcopy(scene)
+        if scene.get('task_variants'):
+            scene['task_variants']=[v for v in scene['task_variants'] if v['variant_id'] in declared[scene['scene_id']]]
+        scenes.append(scene)
+    if spec.get('qualification')!='habitat_observed_exploration':
+        raise ValueError('semantic teacher collector requires observed Habitat source')
+    output.mkdir(parents=True,exist_ok=True)
+    spec=deepcopy(spec)
+    spec['kwargs']=dict(spec.get('kwargs',{}),candidate_abi='semantic_v2',nsr_enabled=True,
+                        seed=args.seed,nsr_entity_capacity=128)
+    spec=freeze_worker_spec(args.worker_spec,output,resolved=spec)
+    # The existing freezer applies and validates every original exclusion first.
+    # Select only a subset of that resolved allowed pool; never alter exclusions.
+    allowed={row['scene_id'] for row in _scene_pool(spec)}
+    if not {row['scene_id'] for row in scenes}<=allowed:
+        raise ValueError('teacher selection outside resolved allowed training pool')
+    selected=deepcopy(spec);selected['worker_scenes']=scenes
+    resolved=worker_specs(selected,1,1,args.worker_gpu_offset,output_root=output/'habitat')[0]
+    (output/'collector_selected_worker.json').write_text(json.dumps(resolved,indent=2)+'\n')
+    worker=WorkerEnv(str(args.worker_python),resolved,timeout=args.worker_timeout,threads=1)
+    episodes=[]
+    try:
+        obs_space={k:v for k,v in worker.obs_space.items() if not k.startswith('log/')}
+        for episode in range(args.episodes):
+            obs=worker.step(dict(reset=True,plan=np.int32(0)))
+            collected={k:[] for k in obs_space};actions=[];bindings=[]
+            for step in range(args.max_segments+1):
+                for key in collected:collected[key].append(np.asarray(obs[key]).copy())
+                directory=Path(worker.worker_info['nsr_directory'])
+                frame_path=directory/f'frame_{step:06d}.npz'
+                frame=frame_from_audit(read_record(frame_path).audit)
+                terminal=bool(obs['is_last']) or step==args.max_segments
+                slot=0 if terminal else choose_observed_plan(obs,step,1,args.seed+episode)
+                actions.append(slot)
+                record=dict(frame_file=f'context_{episode:03d}/'+frame_path.name,
+                    frame_sha256=file_sha256(frame_path),frame_identity=frame_identity(frame),plan=None)
+                if not terminal:
+                    menu=json.loads((directory/f'menu_{step:06d}.json').read_text())
+                    plan=plan_from_dict(menu[slot])
+                    record.update(plan=menu[slot],action_id=action_identity(plan),
+                        descriptor_sha256=descriptor_sha256(semantic_descriptor_numpy(obs)[slot]))
+                bindings.append(record)
+                if terminal:break
+                obs=worker.step(dict(reset=False,plan=np.int32(slot)))
+            arrays={'obs__'+k:np.stack(v) for k,v in collected.items()}
+            # A collector cutoff is an explicit truncated boundary, never an
+            # extra teacher action; labels at that boundary stay unsupervised.
+            arrays['obs__is_last'][-1]=True
+            arrays['plan']=np.asarray(actions,np.int32)
+            arrays.update({'extra__'+k:v for k,v in teacher_supervision(directory,len(actions)).items()})
+            if 'kb_reliability' in obs_space:
+                labels=[];masks=[]
+                for step in range(len(actions)-1):
+                    target=json.loads((directory/f'execution_{step:06d}.json').read_text())
+                    labels.append(target['label']);masks.append(target['mask'])
+                arrays['extra__nsr_execution_label']=np.asarray(labels+[0.],np.float32)
+                arrays['extra__nsr_execution_mask']=np.asarray(masks+[False],bool)
+            filename=f'episode_{episode:03d}.npz';np.savez_compressed(output/filename,**arrays)
+            shutil.copytree(directory,output/f'context_{episode:03d}')
+            binding_file=f'bindings_{episode:03d}.json'
+            (output/binding_file).write_text(json.dumps(bindings,ensure_ascii=False)+'\n')
+            assignment=worker.worker_info.get('scene_assignment') or {}
+            row=dict(file=filename,sha256=file_sha256(output/filename),
+                scene_id=assignment.get('scene_id',worker.current_scene),variant_id=assignment.get('variant_id'),
+                episode_id=frame.boundary.episode_id,observations=len(actions),transitions=len(actions)-1,
+                bindings_file=binding_file,bindings_sha256=file_sha256(output/binding_file))
+            row.update(actual_reset(dict(worker.worker_info,scene_id=row['scene_id'],variant_id=row['variant_id'])))
+            episodes.append(row)
+            manifest=dict(schema=SEMANTIC_TEACHER_SCHEMA,source='declared_train_scene_task_source_only',
+                train_pool=pool,train_pool_sha256=file_sha256(args.train_pool),
+                observation_contract=OBSERVATION_CONTRACT,
+                selection_policy='all_collected_episodes_no_success_filter',
+                generator=dict(kind='model_free',actor='choose_observed_plan',
+                    actor_source_sha256=file_sha256(Path(__file__).with_name('evaluate_c3_world_model.py')),
+                    collector_source_sha256=file_sha256(__file__),seed=args.seed),source_datasets=[],
+                worker_spec_sha256=file_sha256(output/'worker_spec.json'),
+                selected_worker_sha256=file_sha256(output/'collector_selected_worker.json'),
+                episodes=episodes)
+            (output/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
+        return dict(episodes=len(episodes),output=str(output),schema=SEMANTIC_TEACHER_SCHEMA)
+    finally:worker.close()
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--worker-spec',type=Path,required=True)
+    p.add_argument('--train-pool',type=Path,required=True)
+    p.add_argument('--worker-python',type=Path,required=True)
+    p.add_argument('--worker-gpu-offset',type=int,required=True)
+    p.add_argument('--worker-timeout',type=int,default=900)
+    p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--episodes',type=int,default=1)
+    p.add_argument('--max-segments',type=int,default=8)
+    p.add_argument('--seed',type=int,default=3)
+    args=p.parse_args()
+    if min(args.episodes,args.max_segments)<1 or args.worker_gpu_offset<0:p.error('invalid collection bounds')
+    print(json.dumps(collect(args)))
+
+
+if __name__=='__main__':main()

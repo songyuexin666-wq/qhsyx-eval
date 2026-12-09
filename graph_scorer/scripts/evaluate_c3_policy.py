@@ -105,6 +105,8 @@ def make_agent(run, output, worker, action_selection, policy_platform, pinned=No
 
 
 def evaluate(args):
+    if getattr(args,'nsr_explanations',False) and (args.method!='actor' or args.action_selection!='greedy'):
+        raise ValueError('NSR explanations require greedy actor evaluation with origin belief logs')
     os.environ['JAX_PLATFORMS'] = args.policy_platform
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
     output = args.output.resolve()
@@ -152,6 +154,7 @@ def evaluate(args):
         for _ in range(args.start_index):
             worker.step({'reset': True, 'plan': np.int32(0)})
         agent = obs_space = agent_source_sha256 = None
+        nsr_model_identity=None
         reward_path = output / 'habitat' / 'worker_000' / 'segment_rewards.jsonl'
         reward_rows_seen = 0
         episodes = []
@@ -176,6 +179,15 @@ def evaluate(args):
                 agent, obs_space, agent_source_sha256 = make_agent(
                     run, output, worker, args.action_selection,
                     args.policy_platform, pinned=pinned)
+                if getattr(args,'nsr_explanations',False):
+                    from c3_nsr_diagnostics import model_snapshot_identity
+                    if not getattr(agent.model,'nsr_enabled',False):
+                        raise ValueError('NSR explanations require an NSR checkpoint')
+                    nsr_model_identity=model_snapshot_identity(agent.params,dict(agent.model.config),
+                        training_state=('trained' if int(agent.n_updates)>0 else 'untrained'),
+                        source_files=[Path(__file__).with_name(name) for name in
+                            ('c3_dreamerv3_graph_agent.py','c3_nsr_policy.py','c3_condition_effect.py')])
+
             with (output / 'episode_starts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(index=index, scene_id=actual[0],
                     episode_seed=actual[2], observation_sha256=start_hash)) + '\n')
@@ -198,6 +210,11 @@ def evaluate(args):
                 mask_key = 'candidate_valid' if 'candidate_valid' in observation else 'candidatevalid'
                 if not np.asarray(observation[mask_key])[slot]:
                     raise ValueError(f'policy selected invalid plan {slot}')
+                if nsr_model_identity is not None:
+                    from c3_nsr_diagnostics import export_policy_explanation
+                    export_policy_explanation(worker.worker_info['nsr_directory'],step,slot,policy_out,
+                        output/'explanations'/f'episode_{index:03d}_step_{step:06d}.json',
+                        model_identity=nsr_model_identity)
                 candidate_audit = observed_candidate_audit(observation)
                 ranking = None
                 if agent is not None and args.action_selection == 'greedy':
@@ -342,6 +359,7 @@ def main():
                         default='scene_disjoint')
     parser.add_argument('--require-independent', action='store_true',
                         help='reject a holdout without the SHA-256 independence audit')
+    parser.add_argument('--nsr-explanations',action='store_true',help='Persist bound model/check attribution per decision')
     args = parser.parse_args()
     if (min(args.episodes, args.max_segments, args.worker_timeout) < 1
             or min(args.start_index, args.worker_gpu_offset) < 0):

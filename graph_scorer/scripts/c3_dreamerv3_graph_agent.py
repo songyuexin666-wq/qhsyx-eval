@@ -28,6 +28,7 @@ from c3_condition_effect import (
     condition_effect_loss, graph_condition_inputs,
     imagined_template_pool)
 from c3_feasibility_reasoner import DifferentiableFeasibilityReasoner
+from c3_nsr_policy import condition_summary, legal_shortlist, COOPERATION_SCHEMA
 from c3_empirical import (KB_MODEL_SCHEMA,KB_KEYS,EXEC_KEYS,ExecutionResidualHead,
     candidate_kb,execution_success_loss,empirical_training_mask)
 
@@ -106,7 +107,7 @@ def teacher_plan_distribution(candidates, observed_valid, target_plan):
 
 def teacher_behavior_cloning(
         logits, observed_valid, target_plan, teacher_mask, is_last,
-        candidates=None):
+        candidates=None, target_distribution=None):
     """Masked teacher cross entropy, normalized over usable teacher rows.
 
     The inputs are all aligned to the same observation time step. Invalid or
@@ -137,7 +138,11 @@ def teacher_behavior_cloning(
 
     masked_logits = jnp.where(observed_valid, logits, -1e30)
     log_probability = jax.nn.log_softmax(masked_logits, axis=-1)
-    if candidates is None:
+    if target_distribution is not None:
+        target_distribution=jnp.asarray(target_distribution,jnp.float32)
+        if target_distribution.shape!=logits.shape:
+            raise ValueError('teacher target distribution shape mismatch')
+    elif candidates is None:
         target_distribution = jax.nn.one_hot(
             safe_target, plans, dtype=jnp.float32)
     else:
@@ -166,6 +171,7 @@ def teacher_behavior_cloning(
     metrics = {
         'bc/loss': loss.mean(),
         'bc/teacher_count': teacher_count,
+        'bc/usable_count': usable_count,
         'bc/accuracy': accuracy,
         'bc/class_accuracy': class_accuracy,
         'bc/target_entropy': target_entropy,
@@ -1075,7 +1081,10 @@ class SemanticSetAgent(GraphAgent):
     @property
     def policy_keys(self):
         base=super().policy_keys
-        return f'(?:{base})|^execution_residual/' if self.kb_enabled else base
+        extra=[]
+        if self.kb_enabled: extra.append('execution_residual')
+        if self.rerank_enabled: extra.extend(('condition','rew','con','val','slowval','valnorm'))
+        return base+('|^('+ '|'.join(extra) +')/' if extra else '')
 
     def __init__(self, obs_space, act_space, config):
         if 'candidate_semantics' not in obs_space or 'candidatevalid' in obs_space:
@@ -1108,9 +1117,29 @@ class SemanticSetAgent(GraphAgent):
                              f'extra={sorted(set(obs_space) - expected)}')
         if config.repval_loss and config.imag_last == 1:
             raise ValueError('semantic_set replay value loss requires imag_last >= 2 (or 0 for all states)')
+        self.cooperation_schema=getattr(config,'cooperation_schema','')
+        if self.cooperation_schema and (self.cooperation_schema != COOPERATION_SCHEMA or not self.nsr_enabled):
+            raise ValueError('cooperation Critic requires versioned NSR summary')
+        self.plan_horizon=int(getattr(config,'plan_horizon',0))
+        self.rerank_enabled=bool(getattr(config,'rerank_enabled',False))
+        if self.plan_horizon not in (0,1,3,5) or (self.rerank_enabled and not self.nsr_enabled):
+            raise ValueError('NSR rerank requires H_plan 0/1/3/5')
+        self.lightweight_decoder_units=int(getattr(config,'lightweight_decoder_units',0))
+        if self.lightweight_decoder_units<0:
+            raise ValueError('invalid lightweight decoder units')
         self.teacher_bc_scale = float(getattr(config, 'teacher_bc_scale', 0.))
         if not math.isfinite(self.teacher_bc_scale) or self.teacher_bc_scale < 0:
             raise ValueError('invalid teacher BC scale')
+        self.teacher_bc_anneal_updates=int(getattr(config,'teacher_bc_anneal_updates',0))
+        self.teacher_bc_final_scale=float(getattr(config,'teacher_bc_final_scale',0.))
+        self.teacher_bc_soft_targets=bool(getattr(config,'teacher_bc_soft_targets',False))
+        self.teacher_bc_filter_enabled=bool(getattr(config,'teacher_bc_filter_enabled',False))
+        self.teacher_bc_filter_margin=float(getattr(config,'teacher_bc_filter_margin',0.))
+        if (self.teacher_bc_anneal_updates<0 or not math.isfinite(self.teacher_bc_final_scale)
+                or not 0<=self.teacher_bc_final_scale<=self.teacher_bc_scale
+                or not math.isfinite(self.teacher_bc_filter_margin) or self.teacher_bc_filter_margin<0):
+            raise ValueError('invalid semantic BC anneal/filter configuration')
+
         # Upstream's generic image encoder rejects rank-4 resource tensors.
         # Initialize common heads with state spaces, then install explicit
         # state/set encoders and restore the full Replay observation contract.
@@ -1144,7 +1173,10 @@ class SemanticSetAgent(GraphAgent):
         legacy_heads = self.action_input == 'legacy_identity_semantic'
         if legacy_heads:
             dec_space['candidatevalid'] = obs_space['candidate_valid']
-        self.dec = GraphDecoder(dec_space, candidate_head=legacy_heads, **config.dec.simple, name='dec')
+        decoder_config=dict(config.dec.simple)
+        if self.lightweight_decoder_units:
+            decoder_config.update(units=self.lightweight_decoder_units,layers=1)
+        self.dec = GraphDecoder(dec_space, candidate_head=legacy_heads, **decoder_config, name='dec')
         self.pol = SemanticSetPolicy(units=int(getattr(config, 'set_units', 128)), name='pol')
         self.modules = [self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
         if self.nsr_enabled:
@@ -1229,6 +1261,91 @@ class SemanticSetAgent(GraphAgent):
         predicted=self._condition_logits(prior,physical)
         return {key:value.reshape((batch,length,*value.shape[1:])) for key,value in predicted.items()}
 
+    def _value_input(self, feat, obs, probability=None):
+        belief=self.feat2tensor(feat)
+        if self.cooperation_schema:
+            belief=jnp.concatenate((belief,condition_summary(obs,probability)),-1)
+        return belief
+
+    def forecast_conditions(self, origin_feat, origin_obs, first_plan, horizon,
+                            origin_template_actions=None, action_valid=None):
+        """Open-loop PRIOR from origin only; masks identify unmatched interventions.
+
+        Subsequent explicit actions are origin-template slots [B,H-1], never
+        future-menu slots. Without them continuation uses the predicted pool.
+        rollout_mode: 0=prior_policy, 1=origin_action_sequence.
+        """
+        if not self.nsr_enabled or type(horizon) is not int or horizon<1:
+            raise ValueError('positive NSR forecast horizon required')
+        if (origin_template_actions is None) != (action_valid is None):
+            raise ValueError('explicit action sequence and validity mask required together')
+        first_plan=jnp.asarray(first_plan,jnp.int32)
+        if first_plan.shape!=origin_obs['candidate_valid'].shape[:-1]:
+            raise ValueError('first action shape mismatch')
+        if origin_template_actions is not None:
+            expected=(*first_plan.shape,horizon-1)
+            if origin_template_actions.shape!=expected or action_valid.shape!=expected:
+                raise ValueError('origin action sequence shape mismatch')
+        state={key:origin_feat[key] for key in ('deter','stoch')}
+        matched=jnp.ones_like(first_plan,bool)
+        reward=jnp.zeros_like(first_plan,jnp.float32)
+        discount=jnp.ones_like(reward)
+        template={key:origin_obs['nsr_template_'+key] for key in SET_KEYS}
+        for step in range(horizon):
+            if step==0:
+                pool=origin_obs;plan=first_plan
+            elif origin_template_actions is not None:
+                pool=template;plan=jnp.asarray(origin_template_actions[...,step-1],jnp.int32)
+                matched=matched & jnp.asarray(action_valid[...,step-1],bool)
+            else:
+                pool=self._future_pool(state,origin_obs)
+                _,scores=self._set_policy(state,pool)
+                plan,unresolved=semantic_argmax(scores['logits'],pool)
+                matched=matched & ~unresolved
+            valid=jnp.asarray(pool['candidate_valid'],bool)
+            safe=jnp.clip(plan,0,valid.shape[-1]-1)
+            matched=matched & (plan>=0) & (plan<valid.shape[-1]) & jnp.take_along_axis(
+                valid,safe[...,None],-1)[...,0]
+            action=dict(plan=safe,_semantic=self._select_context(self._action_context(pool),safe))
+            _,(state,_) = self.dyn.imagine(state,action,1,False,single=True)
+            inp=self.feat2tensor(state)
+            reward=reward+discount*self.rew(inp,1).pred()
+            discount=discount*(1 if self.config.contdisc else 1-1/self.config.horizon)*self.con(inp,1).prob(1)
+        logits=self._condition_logits(state,origin_obs)
+        probabilities={key:jax.nn.sigmoid(value) for key,value in logits.items()}
+        # Safe dummy transitions preserve JIT shapes; unavailable rows are never
+        # exposed as forecasts or silently reinterpreted as HOLD interventions.
+        probabilities={key:jnp.where(matched[...,None,None,None,None],value,jnp.nan)
+                       for key,value in probabilities.items()}
+        return dict(probabilities,state=state,matched=matched,reward=reward,discount=discount,
+                    rollout_mode=jnp.asarray(int(origin_template_actions is not None),jnp.int32))
+
+    def _rerank_policy(self, feat, obs, scores):
+        slots,mask,ambiguous=legal_shortlist(scores['logits'],obs)
+        if self.plan_horizon:
+            batch=slots.shape[0]
+            repeated={key:jnp.repeat(value,8,axis=0) for key,value in obs.items()}
+            origin={key:jnp.repeat(feat[key],8,axis=0) for key in ('deter','stoch')}
+            predicted=self.forecast_conditions(origin,repeated,slots.reshape(-1),self.plan_horizon)
+            offset,scale=self.valnorm.stats()
+            values=(predicted['reward']+predicted['discount']*(
+                self.slowval(self._value_input(predicted['state'],repeated,predicted['condition']),1).pred()*scale+offset)).reshape(batch,8)
+            conditions=predicted['condition'].reshape((batch,8,*predicted['condition'].shape[1:]))
+            matched=predicted['matched'].reshape(batch,8)
+        else:
+            values=jnp.take_along_axis(scores['value'],slots,-1)
+            conditions=jnp.full((slots.shape[0],8,*obs['nsr_entity_feasibility'].shape[1:]),jnp.nan)
+            matched=jnp.ones_like(mask)
+        mask=mask & matched & jnp.isfinite(values)
+        # No new action can enter: scatter only into originally legal slots.
+        selected=jnp.arange(obs['candidate_valid'].shape[-1])==slots[...,None]
+        ranked=jnp.max(jnp.where(selected & mask[...,None],values[...,None],-1e30),-2)
+        eligible=obs['candidate_valid'] & jnp.any(selected & mask[...,None],-2)
+        empty=~jnp.any(eligible,-1) | ambiguous
+        ranked=jnp.where(empty[...,None],scores['logits'],ranked)
+        return ranked,dict(slots=slots,valid=mask,value=values,
+            condition=conditions,fallback=empty,shortlist_ambiguous=ambiguous)
+
     def _future_pool(self, feat, obs):
         logits = self._condition_logits(feat,obs)
         pool,result = imagined_template_pool(obs,jax.nn.sigmoid(logits['condition']))
@@ -1237,7 +1354,7 @@ class SemanticSetAgent(GraphAgent):
             residual=self.execution_residual(self.feat2tensor(feat),pool,features)
             odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
             result['success_prob']=result['rule_prob']*(kappa*odds/(1-kappa+kappa*odds))
-        return dict(pool,_nsr_rule_prob=result['rule_prob'],
+        return dict(pool,_nsr_condition=jax.nn.sigmoid(logits['condition']),_nsr_rule_prob=result['rule_prob'],
                     _nsr_success_prob=result['success_prob'],
                     _nsr_empty_mask=result['empty_mask'],_nsr_fallback_hold=result['fallback_hold'])
 
@@ -1283,6 +1400,11 @@ class SemanticSetAgent(GraphAgent):
         dyn_carry, dyn_entry, feat = self.dyn.observe(dyn_carry, tokens, prevact,
             obs['is_first'], training=False, single=True)
         policy, scores = self._set_policy(feat, obs)
+        rerank=None
+        if self.rerank_enabled:
+            logits,rerank=self._rerank_policy(feat,obs,scores)
+            scores=dict(scores,logits=logits)
+            policy={'plan':embodied.jax.outs.Categorical(logits)}
         if mode == 'eval':
             plan, unresolved = semantic_argmax(scores['logits'], obs)
             act = {'plan': plan}
@@ -1294,6 +1416,11 @@ class SemanticSetAgent(GraphAgent):
                'log/candidate_td_std': scores['uncertainty'],
                'log/empty_candidates': ~scores['has_valid'],
                'log/unresolved_semantic_tie': unresolved}
+        if rerank is not None:
+            out.update({'log/nsr_rerank_'+key:value for key,value in rerank.items()})
+            out['log/nsr_plan_horizon']=jnp.full_like(obs['is_first'],self.plan_horizon,dtype=jnp.int32)
+        if self.cooperation_schema:
+            out['log/nsr_critic_summary']=condition_summary(obs)
         if self.nsr_enabled:
             p=jnp.where(obs['nsr_entity_feasibility_known'],obs['nsr_entity_feasibility'],.5)
             rules=DifferentiableFeasibilityReasoner()(p,
@@ -1353,7 +1480,8 @@ class SemanticSetAgent(GraphAgent):
         # The legacy report assumes packed slot candidates. Do not silently
         # reinterpret semantic tensors or label old reports as new results.
         base, obs, prevact, _ = self._apply_replay_context(carry, data)
-        _, (new_carry, _, _, metrics) = self.loss(base, obs, prevact, False)
+        teacher_plan,teacher_mask=self._teacher_supervision(data,obs)
+        _, (new_carry, _, _, metrics) = self.loss(base, obs, prevact, False,teacher_plan,teacher_mask)
         last = {key: data[key][:, -1] for key in self.act_space}
         last['_semantic'] = self._select_context(self._action_context(data), data['plan'])[:, -1]
         return (*new_carry, last), metrics
@@ -1422,7 +1550,7 @@ class SemanticSetAgent(GraphAgent):
         mean = chosen(real['value'])
         std = jnp.maximum(chosen(real['uncertainty']), 1e-3)
         offset, scale = self.valnorm.stats()
-        nextval = self.val(sg(belief), 2).pred() * scale + offset
+        nextval = self.val(sg(self._value_input(feat,obs)), 2).pred() * scale + offset
         target = sg(obs['reward'][:, 1:] + (1 - 1 / self.config.horizon) *
                     (~obs['is_terminal'][:, 1:]) * nextval[:, 1:])
         usable = (~obs['is_last'][:, :-1] & ~obs['is_first'][:, 1:] &
@@ -1434,9 +1562,22 @@ class SemanticSetAgent(GraphAgent):
             if teacher_plan is None or teacher_mask is None:
                 raise ValueError('semantic_set BC requires explicit teacher provenance')
             bc_scores = self.pol(sg(belief), obs)['logits']
+            from c3_semantic_teacher import semantic_bc_policy
+            keep,distribution,policy_metrics=semantic_bc_policy(
+                bc_scores,sg(real['value']),obs,teacher_plan,teacher_mask,
+                self.teacher_bc_filter_enabled,self.teacher_bc_filter_margin,
+                self.teacher_bc_soft_targets)
             losses['bc'], bc_metrics = teacher_behavior_cloning(
-                bc_scores, obs['candidate_valid'], teacher_plan, teacher_mask, obs['is_last'])
+                bc_scores, obs['candidate_valid'], teacher_plan, keep, obs['is_last'],
+                target_distribution=distribution)
+            step=self.opt.step.read().astype(jnp.float32)
+            fraction=(jnp.minimum(step/self.teacher_bc_anneal_updates,1.)
+                      if self.teacher_bc_anneal_updates else jnp.asarray(0.))
+            effective=self.teacher_bc_scale+fraction*(self.teacher_bc_final_scale-self.teacher_bc_scale)
+            losses['bc']=losses['bc']*(effective/self.teacher_bc_scale)
             metrics.update(bc_metrics)
+            metrics.update(policy_metrics)
+            metrics.update({'bc/effective_scale':effective,'bc/anneal_update':step})
 
         keep = min(self.config.imag_last or length, length)
         horizon = self.config.imag_length
@@ -1473,9 +1614,11 @@ class SemanticSetAgent(GraphAgent):
                         (batch * keep, horizon + 1, *value.shape[1:])) for key, value in pool.items()}
         distribution, _ = self._set_policy(imgfeat, repeated)
         inp = self.feat2tensor(imgfeat)
+        value_inp=(self._value_input(imgfeat,repeated_obs,repeated['_nsr_condition'])
+                   if self.nsr_enabled else inp)
         imagined, imagined_out, imagined_metrics = imag_loss(
             {'plan': imgact['plan']}, self.rew(inp, 2).pred(), self.con(inp, 2).prob(1),
-            distribution, self.val(inp, 2), self.slowval(inp, 2), self.retnorm,
+            distribution, self.val(value_inp, 2), self.slowval(value_inp, 2), self.retnorm,
             self.valnorm, self.advnorm, update=training, contdisc=self.config.contdisc,
             horizon=self.config.horizon, **self.config.imag_loss)
         losses.update({key: value.mean(1).reshape(batch, keep) for key, value in imagined.items()})
@@ -1495,8 +1638,8 @@ class SemanticSetAgent(GraphAgent):
             rep_losses, _, rep_metrics = repl_loss(
                 sliced(obs['is_last']), sliced(obs['is_terminal']), sliced(obs['reward']),
                 imagined_out['ret'][:, 0].reshape(batch, keep),
-                self.val(self.feat2tensor(jax.tree.map(sliced, state)), 2),
-                self.slowval(self.feat2tensor(jax.tree.map(sliced, state)), 2),
+                self.val(self._value_input(jax.tree.map(sliced,state),jax.tree.map(sliced,obs)), 2),
+                self.slowval(self._value_input(jax.tree.map(sliced,state),jax.tree.map(sliced,obs)), 2),
                 self.valnorm, update=training, horizon=self.config.horizon, **self.config.repl_loss)
             losses.update(rep_losses)
             metrics.update(prefix(rep_metrics, 'reploss'))

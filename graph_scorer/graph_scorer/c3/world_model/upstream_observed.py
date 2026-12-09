@@ -170,6 +170,19 @@ policy action. No future true menu is provided during imagination.
         elif json.loads(path.read_text()) != manifest:
             raise ValueError('NSR observation schema changed within episode')
         write_record(directory/f'frame_{frame.boundary.step:06d}.npz',batch)
+        from .symbolic_feasibility_explainer import SymbolicFeasibilityExplainer
+        from dataclasses import asdict
+        plans=[dict(plan_id=p.plan_id,controls=[asdict(c) for c in p.controls])
+               for p in self.decision.plan_menu]
+        (directory/f'menu_{frame.boundary.step:06d}.json').write_text(
+            json.dumps(plans,ensure_ascii=False)+'\n')
+        explainer=SymbolicFeasibilityExplainer()
+        kb_facts=self.kb.facts(frame.boundary) if self.kb is not None else ()
+        with (directory/f'explanations_{frame.boundary.step:06d}.jsonl').open('w') as stream:
+            for plan in self.decision.plan_menu:
+                stream.write(json.dumps(explainer.explain(frame,plan,kb_facts=kb_facts),
+                                        ensure_ascii=False)+'\n')
+
         with (directory/'coverage.jsonl').open('a') as stream:
             stream.write(json.dumps(dict(step=frame.boundary.step,
                 **frame_coverage(batch,self.nsr_batch)))+'\n')

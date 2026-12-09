@@ -654,6 +654,14 @@ class TeacherSequenceSelector:
     @staticmethod
     def _plan_events(data, index):
         import numpy as np
+        if {'plan','candidate_valid','candidate_semantics'}<=set(data):
+            valid=np.asarray(data['candidate_valid'][index],bool)
+            slot=int(np.asarray(data['plan'][index]).reshape(()))
+            if slot<0 or slot>=len(valid) or not valid[slot]:return set()
+            semantics=np.asarray(data['candidate_semantics'][index,slot])[...,:10]
+            skill=semantics.argmax(-1);present=semantics.sum(-1)>.5
+            names=('GOTO','GOTO','OTHER','HOLD','PRESS_BUTTON','PICK','PLACE','OPEN','CLOSE','CLIMB_STAIRS')
+            return {names[int(k)] for k in skill[present]}
         required = {'plan', 'candidatevalid', 'candidates'}
         if not required.issubset(data):
             return set()
@@ -838,7 +846,8 @@ def validate_training_progress(report, min_new_updates):
                 f'audited updates; at least {required} required')
 
 
-def resolve_teacher_controls(sampling, scale, minimum=0, fraction=.5, *, actor_type='legacy_actor'):
+def resolve_teacher_controls(sampling, scale, minimum=0, fraction=.5, *, actor_type='legacy_actor',
+                             semantic_teacher_schema=''):
     """Sampling controls the selector; BC controls only the auxiliary loss.
 
     None preserves the legacy CLI's BC-implies-sampling behavior. Explicit
@@ -848,7 +857,7 @@ def resolve_teacher_controls(sampling, scale, minimum=0, fraction=.5, *, actor_t
         raise ValueError('teacher_sampling_enabled must be a boolean')
     enabled = scale > 0 if sampling is None else sampling
     validate_teacher_bc_options(scale, minimum, fraction, sampling=enabled)
-    if actor_type == 'semantic_set' and (enabled or scale > 0):
+    if actor_type == 'semantic_set' and (enabled or scale > 0) and semantic_teacher_schema!='c3_semantic_teacher_replay_v1':
         raise ValueError('semantic_set requires a versioned semantic teacher Replay importer; legacy teacher Replay is unsupported')
     return dict(sampling_enabled=enabled, bc_enabled=scale > 0,
                 requires_teacher_schema=enabled or scale > 0)
@@ -928,14 +937,15 @@ def validate_teacher_replay_schema(replay, enabled):
         if mask.shape != (chunk.length,) or mask.dtype != np.bool_:
             raise RuntimeError(
                 'Replay teacher_mask must be one scalar bool per transition')
-        required = ('is_last', 'plan', 'candidatevalid')
+        valid_key='candidate_valid' if 'candidate_valid' in chunk.data else 'candidatevalid'
+        required = ('is_last', 'plan', valid_key)
         missing = [key for key in required if key not in chunk.data]
         if missing:
             raise RuntimeError(
                 f'teacher Replay chunk is missing alignment fields: {missing}')
         is_last = np.asarray(chunk.data['is_last'][:chunk.length])
         plan = np.asarray(chunk.data['plan'][:chunk.length])
-        valid = np.asarray(chunk.data['candidatevalid'][:chunk.length])
+        valid = np.asarray(chunk.data[valid_key][:chunk.length])
         if is_last.shape != (chunk.length,) or plan.shape != (chunk.length,):
             raise RuntimeError(
                 'teacher Replay boundary flags and plans must be scalar per row')
@@ -1158,13 +1168,17 @@ def train(args):
     if semantic_set:
         if args.semantic_action_units < 1:
             raise ValueError('semantic_action_units must be positive')
-        if args.teacher_bc_scale > 0:
-            raise ValueError('semantic_set CLI requires a versioned semantic teacher Replay importer; legacy teacher Replay is unsupported')
         if not math.isfinite(args.candidate_td_scale) or args.candidate_td_scale < 0:
             raise ValueError('candidate_td_scale must be finite and nonnegative')
         spec['kwargs'] = dict(spec.get('kwargs', {}), candidate_abi='semantic_v2')
-    if semantic_set and datasets:
-        raise ValueError('semantic teacher Replay importer is unavailable')
+    semantic_train_pool=None
+    semantic_teacher_schema=''
+    if semantic_set and (datasets or args.teacher_bc_scale>0 or getattr(args,'teacher_sampling_enabled',False)):
+        from c3_semantic_teacher import validate_train_pool,SEMANTIC_TEACHER_SCHEMA
+        if not nsr_enabled or not getattr(args,'semantic_teacher_train_pool',None):
+            raise ValueError('semantic teachers require NSR and --semantic-teacher-train-pool')
+        semantic_train_pool=validate_train_pool(json.loads(Path(args.semantic_teacher_train_pool).read_text()),spec)
+        semantic_teacher_schema=SEMANTIC_TEACHER_SCHEMA
     if nsr_enabled:
         spec['kwargs'] = dict(spec.get('kwargs',{}),nsr_enabled=True,nsr_entity_capacity=128)
         if kb_enabled: spec['kwargs']['kb_enabled']=True
@@ -1198,7 +1212,7 @@ def train(args):
     teacher_controls = resolve_teacher_controls(
         getattr(args, "teacher_sampling_enabled", None), args.teacher_bc_scale,
         args.min_teacher_rows_per_update, args.teacher_sample_fraction,
-        actor_type=getattr(args, "actor_type", "legacy_actor"))
+        actor_type=getattr(args, "actor_type", "legacy_actor"),semantic_teacher_schema=semantic_teacher_schema)
     teacher_bc_enabled = teacher_controls["bc_enabled"]
     teacher_sampling_enabled = teacher_controls["sampling_enabled"]
     train_ratio, ratio_source = resolve_train_ratio(
@@ -1220,6 +1234,16 @@ def train(args):
                                       action_input=args.action_input,
                                       slot_id_ablation=args.slot_id_ablation,
                                       semantic_action_units=args.semantic_action_units)
+        optional=dict(cooperation_schema=('robot_condition_critic_summary_v1' if args.nsr_critic_summary else ''),
+            rerank_enabled=args.nsr_rerank_enabled,plan_horizon=args.nsr_plan_horizon,
+            lightweight_decoder_units=args.lightweight_decoder_units,
+            teacher_bc_anneal_updates=args.teacher_bc_anneal_updates,
+            teacher_bc_final_scale=args.teacher_bc_final_scale,
+            teacher_bc_soft_targets=args.teacher_bc_soft_targets,
+            teacher_bc_filter_enabled=args.teacher_bc_filter_enabled,
+            teacher_bc_filter_margin=args.teacher_bc_filter_margin)
+        # Absent defaults preserve existing disabled checkpoint/config identity.
+        nested_config['agent'].update({k:v for k,v in optional.items() if v})
         if nsr_enabled:
             nested_config['agent']['nsr_schema']='c3_condition_effect_single_control_v1'
             if kb_enabled:
@@ -1325,6 +1349,13 @@ def train(args):
             source_key='teacher_mask',
             online_rows_are_teacher=False,
             audit='cumulative_rows_per_completed_metric_update')
+    if semantic_teacher_schema:
+        manifest['teacher_bc'].update(schema=semantic_teacher_schema,train_pool=semantic_train_pool,
+            anneal_updates=args.teacher_bc_anneal_updates,final_scale=args.teacher_bc_final_scale,
+            soft_targets=args.teacher_bc_soft_targets,filter_enabled=args.teacher_bc_filter_enabled,
+            filter_margin=args.teacher_bc_filter_margin,
+            filter_policy='Q_teacher >= Q_actor_argmax - margin',
+            denominator='valid aligned nonterminal teacher rows after optional Q filter')
     manifest['frozen_holdout'] = frozen_holdout
     if args.nondeterministic_gpu:
         manifest['jax_deterministic'] = False
@@ -1341,6 +1372,8 @@ def train(args):
                         imagination_candidate_source='frozen_current_delivered_pool',
                         candidate_uncertainty='uncalibrated_one_step_TD_residual_scale')
         manifest['candidate_td_scale'] = args.candidate_td_scale
+        if any(optional.values()):
+            manifest['cooperation_policy']=dict(schema='nsr_cooperation_policy_v1',**optional)
         if nsr_enabled:
             manifest['imagination_candidate_source']='current_delivered_binding_robot_single_control_templates'
             manifest['nsr']=dict(model_schema='c3_condition_effect_single_control_v1',
@@ -1447,6 +1480,8 @@ def train(args):
                 semantic_action_units=args.semantic_action_units,
                 descriptor_width=agent.model.context_width,
                 candidate_schema_sha256=expected_schema['schema_sha256'])
+            if any(optional.values()):
+                action_contract['cooperation_policy']=dict(schema='nsr_cooperation_policy_v1',**optional)
             contract_path = logdir / 'action_input_schema.json'
             if contract_path.exists() and json.loads(contract_path.read_text()) != action_contract:
                 raise ValueError('checkpoint action-input contract mismatch')
@@ -1460,7 +1495,9 @@ def train(args):
         if resuming and datasets and not (logdir / 'teacher_imports.json').exists():
             raise ValueError('resume lacks completed teacher import evidence')
         if datasets and not resuming:
-            import_scratch_teachers(replay, datasets, obs_space, agent.ext_space, logdir)
+            import_scratch_teachers(replay, datasets, obs_space, agent.model.ext_space, logdir,
+                semantic_worker_spec=spec if semantic_set else None,
+                semantic_train_pool=semantic_train_pool)
         teacher_replay_start, preserve_teacher_mask, teacher_sampler_start = configure_teacher_replay(
             replay, teacher_controls, args.teacher_sample_fraction, config.replay_context, args.seed)
         learner_devices = parameter_devices(agent, expected)
@@ -1687,6 +1724,17 @@ def main():
     p.add_argument('--worker-python', required=True)
     p.add_argument('--worker-spec', required=True)
     p.add_argument('--actor-type', choices=('legacy_actor', 'semantic_set'), default='legacy_actor')
+    p.add_argument('--nsr-critic-summary',action='store_true')
+    p.add_argument('--nsr-rerank-enabled',action='store_true')
+    p.add_argument('--nsr-plan-horizon',type=int,choices=(0,1,3,5),default=0)
+    p.add_argument('--lightweight-decoder-units',type=int,default=0,
+                   help='0 preserves decoder; positive uses this width and one hidden layer')
+    p.add_argument('--semantic-teacher-train-pool',type=Path)
+    p.add_argument('--teacher-bc-anneal-updates',type=int,default=0)
+    p.add_argument('--teacher-bc-final-scale',type=float,default=0.)
+    p.add_argument('--teacher-bc-soft-targets',action='store_true')
+    p.add_argument('--teacher-bc-filter-enabled',action='store_true')
+    p.add_argument('--teacher-bc-filter-margin',type=float,default=0.)
     p.add_argument('--nsr-kb-enabled',action='store_true',help='Episode-local delivered KB and execution residual; requires NSR')
     p.add_argument('--nsr-lambda-res',type=float,default=1.,help='Empirical residual log-odds scale')
     p.add_argument('--nsr-enabled', action='store_true',
@@ -1757,7 +1805,8 @@ def main():
     try:
         resolve_teacher_controls(args.teacher_sampling_enabled,
             args.teacher_bc_scale, args.min_teacher_rows_per_update,
-            args.teacher_sample_fraction, actor_type=args.actor_type)
+            args.teacher_sample_fraction, actor_type=args.actor_type,
+            semantic_teacher_schema=('c3_semantic_teacher_replay_v1' if args.semantic_teacher_train_pool else ''))
     except ValueError as error:
         p.error(str(error))
     if args.worker_gpu_offset < 0:
