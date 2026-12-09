@@ -164,6 +164,28 @@
 - 数据入口：需要在训练 replay 的 observation 中增加持久条件目标（或按 episode/step 的 sidecar 对齐）；采集器已经写 `persistent_*.json`，但 Dreamer replay 目前没有这些字段。
 - 损失：在 `GraphAgent.loss` 中加入 `λ_persist * L_persist`，与 `L_total` 的其它项并列；建议先做接口/单测，再打开训练。
 
+## M2 条件-效应 head（独立模块）
+
+- 新模块：`graph_scorer/graph_scorer/c3/world_model/condition_effect_head.py`
+  - 目标构造直接复用 `TransitionSupervision` 的 `known & applicable & applicability_known` 掩码；
+  - 主 head 预测下一帧条件，Δp head 预测条件变化；Class-Balanced Focal BCE（γ=2），跃迁单元 4× 加权；
+  - 未知/未监督单元严格不参与；单类通道的 alpha 用 0.5，避免把 loss 清零。
+- 测试：`test_condition_effect_head.py` 10 项，服务器通过（目标构造、未知排除、非法 target、类平衡、主/Δp 梯度、掩码忽略、未用实体零梯度、30 步下降、实体置换等变）。
+- 真实 Dev 证据复算：`outputs/nsr_evidence_165429/final` 共 **156 个监督单元 / 27 个跃迁**；分通道 reachable 33、interactable **0**、task_ready 123（door 36、elevator 42、cups 78）。
+- 数据缺口：interactable 在相邻帧监督里仍为 0；M2 head 目前只能有效学习 reachable/task_ready，interactable 需要更多多步交互数据或稳定 binding。
+- 当前状态：独立模块与测试，未接入 `c3_dreamerv3_graph_agent.py`，未训练；下一步是 Ninjax head + `L_cond`（默认 0）+ shape/梯度烟测，再处理 replay 目标与解码器瘦身/540 回归。
+
+### 综合验收（20261208 晚）
+
+- 单测：门闸 19、静态目标 5、条件-效应 10、持久 head 11、replay 10、条件契约 56，共 **111 项全部通过**。
+- 真实数据目标复算：165429 为 156 单元/27 跃迁；静态目标运行 258/16；门闸运行 131/17。
+- 目标里已包含门闸因果链：
+  - 静态目标运行 step1：`track:apt_5:behind_door` 三个机器人 reachable `1→0`（门关）；
+  - step2：g1 reachable `0→1`（门开），三个机器人 task_ready `0→1`；
+  - 门闸运行 step1：6 个 `closed_door_clear=false` 对应 6 个 `known_false`。
+- 仍存在：interactable 在跨帧监督中为 0；静态目标位姿尚未进入 compiler receipt 的显式 Fact（来源链待补）；新增事实的 schema/版本 fail-closed 策略待定。
+- 结论：模块/数据层效果已达到可开始下一步的程度；下一步是 `c3_dreamerv3_graph_agent.py` 的 Ninjax head + `L_cond` 烟测，以及 replay 的 `[E,R,10,3]` 目标接入。
+
 ## 产物
 
 - spec：`Coding/20261208_200319/door_far_spec.json`、`door_far2_spec.json`、`door_openonly_spec.json`、`door_far3_spec.json`
