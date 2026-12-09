@@ -161,7 +161,7 @@ def _skill_support(robot, arm, snapshot, book):
 
 
 def _reachable(snapshot, binding, robot, book):
-    scope = 'delivered_robot_route_admission'
+    scope = 'delivered_single_robot_path_reachability'
     if snapshot.route_contract_version == 'legacy_binding_route_probe_v1':
         return Condition('unknown_value', scope, reason='legacy_route_not_robot_specific')
     route = snapshot.route_for(robot.robot_id, binding.binding_id)
@@ -196,12 +196,7 @@ def _reachable(snapshot, binding, robot, book):
         book.check(prefix + ('quarantine',), lambda v: not _is_true(v),
                    expected=route.quarantine, scope='route_admission'),
     ])
-    def reservation_clear(rows):
-        return not any(route.corridor_id and row['corridor_id'] == route.corridor_id
-                       and route.direction and row['direction']
-                       and route.direction != row['direction'] for row in rows)
-    checks.append(book.check(('snapshot', 'reservations'), reservation_clear,
-                              expected=snapshot.reservations, scope='reservations_complete'))
+    # Joint reservations remain exclusively in the original execution gate.
     if binding.request_arm == RequestArm.TRAVERSE_STAIR:
         portal = binding.stair_portal
         if portal is None:

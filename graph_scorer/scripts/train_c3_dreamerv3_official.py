@@ -1146,6 +1146,9 @@ def train(args):
     from c3_training_provenance import freeze_worker_spec
     datasets = getattr(args, 'teacher_dataset', ())
     semantic_set = getattr(args, 'actor_type', 'legacy_actor') == 'semantic_set'
+    nsr_enabled = bool(getattr(args,'nsr_enabled',False))
+    if nsr_enabled and (not semantic_set or args.action_input != 'semantic_action_v2' or args.slot_id_ablation):
+        raise ValueError('NSR requires semantic_set + semantic_action_v2 without slot IDs')
     if args.slot_id_ablation and (not semantic_set or args.action_input != 'semantic_action_v2'):
         raise ValueError('slot_id_ablation requires semantic_set + semantic_action_v2')
     if semantic_set:
@@ -1158,6 +1161,8 @@ def train(args):
         spec['kwargs'] = dict(spec.get('kwargs', {}), candidate_abi='semantic_v2')
     if semantic_set and datasets:
         raise ValueError('semantic teacher Replay importer is unavailable')
+    if nsr_enabled:
+        spec['kwargs'] = dict(spec.get('kwargs',{}),nsr_enabled=True,nsr_entity_capacity=128)
     spec = freeze_worker_spec(args.worker_spec, logdir, resolved=spec)
     if spec.get('qualification') not in ('habitat_observed_exploration', 'contract_test_only'):
         raise ValueError('worker spec must explicitly identify its qualification')
@@ -1210,6 +1215,8 @@ def train(args):
                                       action_input=args.action_input,
                                       slot_id_ablation=args.slot_id_ablation,
                                       semantic_action_units=args.semantic_action_units)
+        if nsr_enabled:
+            nested_config['agent']['nsr_schema']='c3_condition_effect_single_control_v1'
     nested_config['agent'] = dict(nested_config.get('agent', config.agent))
     nested_config['agent']['teacher_bc_scale'] = args.teacher_bc_scale
     if args.nondeterministic_gpu:
@@ -1327,6 +1334,14 @@ def train(args):
                         imagination_candidate_source='frozen_current_delivered_pool',
                         candidate_uncertainty='uncalibrated_one_step_TD_residual_scale')
         manifest['candidate_td_scale'] = args.candidate_td_scale
+        if nsr_enabled:
+            manifest['imagination_candidate_source']='current_delivered_binding_robot_single_control_templates'
+            manifest['nsr']=dict(model_schema='c3_condition_effect_single_control_v1',
+                condition_schema='entity_skill_feasibility_v3',entity_capacity=128,robot_capacity=3,
+                template_capacity=385,template_scope='one_active_control_plus_hold',
+                condition_focal_gamma=2.,transition_weight=4.,
+                reachable_scope='delivered_single_robot_path_reachability',
+                joint_resource_authority='original_hard_execution_gate')
     write_or_verify_manifest(manifest_path, manifest)
     if (logdir / 'config.yaml').exists():
         saved_config = elements.Config.load(str(logdir / 'config.yaml'))
@@ -1387,6 +1402,23 @@ def train(args):
                 if any(path.is_file() for name in ('replay', 'ckpt') for path in (logdir / name).rglob('*')):
                     raise ValueError('existing Replay/checkpoint lacks semantic schema provenance')
                 schema_path.write_text(json.dumps(expected_schema, indent=2) + '\n')
+        if nsr_enabled:
+            from graph_scorer.c3.planning.feasibility_contract import schema_manifest as nsr_contract
+            from graph_scorer.c3.world_model.nsr_delivered import NSR_SCHEMA
+            actual_fields={k:dict(shape=list(v.shape),dtype=v.dtype.str)
+                           for k,v in obs_space.items() if k.startswith('nsr_')}
+            expected_nsr=dict(schema=NSR_SCHEMA,contract=nsr_contract(),entity_capacity=128,
+                              robot_capacity=3,current_fields=actual_fields)
+            if any(w.worker_info.get('nsr_schema') != expected_nsr for w in workers):
+                raise ValueError('NSR worker schema differs from learner schema')
+            nsr_path=logdir/'nsr_schema.json'
+            if nsr_path.exists():
+                if json.loads(nsr_path.read_text()) != expected_nsr:
+                    raise ValueError('NSR Replay/checkpoint schema mismatch')
+            else:
+                if any(p.is_file() for name in ('replay','ckpt') for p in (logdir/name).rglob('*')):
+                    raise ValueError('existing Replay/checkpoint lacks NSR schema provenance')
+                nsr_path.write_text(json.dumps(expected_nsr,indent=2)+'\n')
         validate_frozen_observation_spaces(frozen_holdout,obs_space)
         act_space = {k: v for k, v in env.act_space.items() if k != 'reset'}
         agent = Agent(obs_space, act_space, elements.Config(**config.agent,
@@ -1446,8 +1478,12 @@ def train(args):
                 raise
         driver.on_step(check_data)
         driver.on_step(lambda row, worker: step.increment())
-        driver.on_step(replay_callback(replay, workers, logdir,
-            qualification=spec['qualification'], preserve_teacher_mask=preserve_teacher_mask))
+        replay_add=replay_callback(replay, workers, logdir,
+            qualification=spec['qualification'], preserve_teacher_mask=preserve_teacher_mask)
+        if nsr_enabled:
+            from c3_nsr_replay import online_nsr_callback
+            replay_add=online_nsr_callback(replay_add,workers)
+        driver.on_step(replay_add)
         stream = iter(agent.stream(make_stream(config, replay, 'train')))
         carry = [agent.init_train(config.batch_size)]
         scheduler = TrainRatioScheduler(train_ratio, batch_steps)
@@ -1636,6 +1672,8 @@ def main():
     p.add_argument('--worker-python', required=True)
     p.add_argument('--worker-spec', required=True)
     p.add_argument('--actor-type', choices=('legacy_actor', 'semantic_set'), default='legacy_actor')
+    p.add_argument('--nsr-enabled', action='store_true',
+                   help='enable versioned causal condition forecasts and current-binding future templates')
     p.add_argument('--action-input', choices=('legacy_identity_semantic', 'semantic_action_v2'),
                    default='semantic_action_v2', help='semantic_set dynamics input for NEW runs')
     p.add_argument('--slot-id-ablation', action='store_true',

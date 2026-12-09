@@ -16,7 +16,7 @@ from ..planning.feasibility_adapter import EvidenceBook, adapt_snapshot
 from ..planning.feasibility_tensor import (
     KNOWN, LABEL, read_record, transition_supervision)
 
-NSR_SCHEMA = 'c3_delivered_nsr_inputs_v1'
+NSR_SCHEMA = 'c3_delivered_nsr_inputs_v2'
 # These unary executors take only the selected target. PLACE also needs an
 # object identity; elevator PRESS has compound parameters and remains unknown.
 _UNARY = {'ASSIGN_STATIC', 'OPEN', 'CLOSE', 'PICK'}
@@ -195,3 +195,44 @@ def teacher_supervision(directory, length):
         skill_labels[i],skill_mask[i] = supervision.skill_labels,supervision.skill_mask
     return dict(nsr_next_labels=labels,nsr_next_mask=mask,nsr_next_matched=matched,
                 nsr_next_skill_labels=skill_labels,nsr_next_skill_mask=skill_mask)
+
+
+def current_templates(snapshot, frame, *, entity_capacity, skill_state=None, mission=None):
+    """Bounded future action vocabulary: one declared active control + HOLD.
+
+    Structural presence is independent of today's route/condition truth. All
+    bindings come from the current delivered snapshot; no future menu is read.
+    """
+    from ..planning.contracts import AtomicAssignment, PlanAction, PlanControl
+    from ..planning.candidate_semantics import tensorize_semantic_candidates, LEARNING_KEYS
+    e,r=entity_capacity,len(frame.robot_ids)
+    if len(frame.contexts)>e:
+        raise ValueError('template entity capacity exceeded')
+    count=e*r+1
+    hold=tuple(PlanControl(robot,RequestArm.HOLD) for robot in frame.robot_ids)
+    plans=[PlanAction('nsr-template-hold',(),(),True,hold)]
+    slots=[0]
+    bindings={b.binding_id:b for b in snapshot.bindings}
+    entity=np.full((count,r),-1,np.int32)
+    skill=np.full((count,r),SKILLS.index('HOLD'),np.int32)
+    mapped=np.zeros((count,r),bool)
+    for i,context in enumerate(frame.contexts):
+        binding=bindings[context.binding_id]
+        for j,robot in enumerate(frame.robot_ids):
+            slot=1+i*r+j
+            controls=list(hold)
+            controls[j]=PlanControl(robot,binding.request_arm,binding.binding_id,binding.target_id)
+            member=AtomicAssignment(robot,binding.binding_id,binding.target_id,binding.request_arm)
+            plans.append(PlanAction(f'nsr-template-{slot}',(member,),(),False,tuple(controls)))
+            slots.append(slot)
+            entity[slot,j],skill[slot,j],mapped[slot,j]=i,SKILLS.index(context.skill),True
+    packed=tensorize_semantic_candidates(snapshot,tuple(plans),robot_ids=frame.robot_ids,
+        max_plans=len(plans),skill_state=skill_state,mission=mission).learning_inputs()
+    output={}
+    for key in LEARNING_KEYS:
+        values=np.zeros((count,)+packed[key].shape[1:],packed[key].dtype)
+        values[slots]=packed[key]
+        output['nsr_template_'+key]=values
+    output.update(nsr_template_entity=entity,nsr_template_skill=skill,
+        nsr_template_mapped=mapped,nsr_template_hold=np.arange(count)==0)
+    return output

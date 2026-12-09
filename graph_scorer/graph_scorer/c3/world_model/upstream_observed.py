@@ -108,7 +108,7 @@ policy action. No future true menu is provided during imagination.
 
     def _nsr_observation(self):
         from ..planning.feasibility_tensor import tensorize_frame, write_record
-        from .nsr_delivered import NSR_SCHEMA, candidate_mapping, frame_coverage
+        from .nsr_delivered import NSR_SCHEMA, candidate_mapping, frame_coverage, current_templates
         frame = self.provider.nsr_frame
         snapshot = self.decision.planning_snapshot
         if (frame.boundary.episode_id != self.boundary.metadata['episode_id']
@@ -123,6 +123,9 @@ policy action. No future true menu is provided during imagination.
         output = {'nsr_'+key:value for key,value in batch.current_inputs().items()}
         output.update(candidate_mapping(frame,self.decision.plan_menu,
                                         max_plans=self.encoder.max_plans))
+        output.update(current_templates(snapshot,frame,entity_capacity=self.nsr_entity_capacity,
+            skill_state=self.boundary.metadata.get('skill_state'),
+            mission=self.decision.cycle_result.get('mission')))
         graph = self.encoder.last_graph
         def node(reference):
             found = [(kind,list(graph.node_sets[kind].ids).index(reference))

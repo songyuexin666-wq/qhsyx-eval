@@ -204,7 +204,7 @@ def validate_batch(batch):
                 raise ValueError('unobserved skill variant cannot gain labels')
         else:
             expected_scope = {
-                'reachable':'delivered_robot_route_admission',
+                'reachable':'delivered_single_robot_path_reachability',
                 'interactable':'target_preconditions_excluding_navigation:dispatch',
                 'task_ready':'compiler_precedence_and_hard_readiness',
             }[channel]
