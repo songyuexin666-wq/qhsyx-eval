@@ -29,8 +29,10 @@ PYTHONPATH=graph_scorer:graph_scorer/scripts python graph_scorer/scripts/explain
 训练 CLI 开关：
 
 - `--nsr-rerank-enabled --nsr-plan-horizon {0,1,3,5}`：在真实合法候选内选固定 padding=8 的 shortlist，最多保留 4 个交互候选作为保底，剩余位置按原策略分数填充。H0 使用已有候选 value；正 horizon 使用 prior 累计奖励和 slowval bootstrap，折扣遵循 upstream contdisc。没有可用重排预测时退回原合法策略。
-- `--nsr-critic-summary`：`robot_condition_critic_summary_v1`，R3 × 11 = 33 维；每机器人包含三通道已知通过/阻塞/未知摘要和交互可执行/覆盖摘要，同时接入 val / slowval 的真实 TD 与想象损失。没有额外收益承诺。
+- `--nsr-critic-summary`：`robot_condition_critic_summary_v2`，R3 × 11 = 33 维；每机器人包含三通道已知通过/阻塞/未知摘要和交互可执行/覆盖摘要，同时接入 val / slowval 的真实 TD 与想象损失。没有额外收益承诺。
 - `--lightweight-decoder-units N`：N>0 时仅把既有 decoder 宽度设为 N、隐藏层数设为 1，重建输出/损失不变。默认 0 保持原 decoder。
+
+Critic v2 仅统计实体声明的 context_skill。未知适用性计入 unknown，只有已知 N/A 可中性化；没有独立已知阻塞时，未知适用性使交互 coverage / executable 保持未知（摘要值0）。已知阻塞可确定不可执行。v1 检查点的摘要语义不同，开启本选项时拒绝旧声明，需使用 v2 配置重新训练。33维形状不变，默认关闭路径不变。
 
 可选配置及 schema 写入 integration / action_input_schema / config；恢复时严格比较，不能用新宽度静默加载旧 checkpoint。默认关闭不添加这些可选配置字段。
 
@@ -50,3 +52,10 @@ BC 的 requested/aligned/filter_kept/usable 各有实际计数；终止行、非
 ## 当前证据边界
 
 真实训练接口 smoke 来自已声明训练池的 v3_sc0_staging_00：提前终止，2 个观测、1 个有效动作，全部导入；3 次 optimizer update，仅证明数据链路，不证明教师质量。apt_5 Dev 只用于诊断，没有改成 teacher。native OPEN completed 后原 door context 消失、behind-door 无匹配前后 context，因此实际队友条件变化 unavailable。相同 origin / 参数 / latent 的未训练动作配对预测证明调用链，不证明因果精度或协同收益。实际该段 collision_count=383、task_completion=0 原样保留；按梯和工具交接未验证。没有多 seed / 提速 / 参数效率 / 避坑率或任务收益声明。
+
+
+## Fix round1 证据核查
+
+四份既有 Dev 的唯一起点可匹配实体都是 OPEN 门目标。go2 / wheeled 的 OPEN 支持已知为假，只有 g1 支持；behind-door 不在起点实体 context 内。完成 OPEN 后门 context 与 identity/generation 证据消失，观测虽然保存 opened=false→true，但 skill_state 没有 generation，不能派生严格匹配的真实队友 Condition。此前 wheeled reachable=false→true 同期该机器人自身 GOTO，不能归因队友动作。route builder 依赖已交付 occupancy 与各机器人自身起点/半径，没有显式把其他机器人 pose 当成路径占据。
+
+因此真实队友条件变化尚无实证，保留为 Task5 科学验收限制；审查已撤回将其作为 Task4 阻断项的判断（brief 要求“分别报告”，没有强制物理配对验收）。没有新采集、扩展生产 context 或构造不存在的起点目标。已有未训练配对预测仍仅证明调用链。完整原记录核查及 source SHA256：`results/nsr-task4/fix1-existing-dev-evidence.json`（工作空间父目录）。完整在线 checkpoint→Habitat evaluator 仍未运行，CLI/exporter 测试不代表该全流程通过。

@@ -2,21 +2,29 @@
 import jax.numpy as jnp
 from c3_semantic_set import semantic_argmax
 
-COOPERATION_SCHEMA = 'robot_condition_critic_summary_v1'
+COOPERATION_SCHEMA = 'robot_condition_critic_summary_v2'
 SUMMARY_WIDTH = 33  # R3 x (pass C3, blocked C3, unknown C3, interaction, coverage).
 
 
 def condition_summary(obs, probability=None):
     present=(obs['nsr_entity_present'][..., :,None,None,None]
              & obs['nsr_robot_present'][...,None,:,None,None])
-    applicable=(present & obs['nsr_entity_feasibility_applicable']
-                & obs['nsr_entity_feasibility_applicability_known'])
-    known=applicable & obs['nsr_entity_feasibility_known']
+    # Only the entity's declared skill is in scope. Missing applicability is
+    # potential applicability, whereas explicitly known N/A is neutral.
+    declared=(jnp.arange(10)[...,None] ==
+              obs['nsr_context_skill'][..., :,None,None,None])
+    scope_channels=present & declared
+    app_known=obs['nsr_entity_feasibility_applicability_known']
+    app_value=obs['nsr_entity_feasibility_applicable']
+    known_na=scope_channels & app_known & ~app_value
+    applicable=scope_channels & ~known_na
+    known_applicable=scope_channels & app_known & app_value
+    known=known_applicable & obs['nsr_entity_feasibility_known']
     if probability is None:
         p=jnp.where(known,obs['nsr_entity_feasibility'],.5)
     else:
         p=jnp.asarray(probability,jnp.float32)
-        known=applicable
+        known=known_applicable
     count=jnp.maximum(applicable.sum((-4,-2)),1)
     passed=jnp.where(known,p,0.).sum((-4,-2))/count
     blocked=jnp.where(known,1-p,0.).sum((-4,-2))/count

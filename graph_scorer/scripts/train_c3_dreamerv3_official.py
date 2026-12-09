@@ -1234,7 +1234,7 @@ def train(args):
                                       action_input=args.action_input,
                                       slot_id_ablation=args.slot_id_ablation,
                                       semantic_action_units=args.semantic_action_units)
-        optional=dict(cooperation_schema=('robot_condition_critic_summary_v1' if args.nsr_critic_summary else ''),
+        optional=dict(cooperation_schema=('robot_condition_critic_summary_v2' if args.nsr_critic_summary else ''),
             rerank_enabled=args.nsr_rerank_enabled,plan_horizon=args.nsr_plan_horizon,
             lightweight_decoder_units=args.lightweight_decoder_units,
             teacher_bc_anneal_updates=args.teacher_bc_anneal_updates,

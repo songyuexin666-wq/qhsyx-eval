@@ -119,6 +119,7 @@ def test_forecast_discount_matches_upstream_continuation_contract(contdisc):
 
 @pytest.mark.parametrize('options',[
     dict(cooperation_schema='wrong-summary-version'),
+    dict(cooperation_schema='robot_condition_critic_summary_v1'),
     dict(rerank_enabled=True,plan_horizon=2),dict(lightweight_decoder_units=-1),
     dict(teacher_bc_anneal_updates=-1),dict(teacher_bc_scale=.1,teacher_bc_final_scale=.2)])
 def test_new_model_options_fail_closed(options):
@@ -154,3 +155,67 @@ def test_interaction_summary_respects_robot_skill_support_and_unknown():
     summary=np.asarray(condition_summary(obs)).reshape(1,3,11)
     np.testing.assert_array_equal(summary[0,:,9],[1.,0.,0.])
     np.testing.assert_array_equal(summary[0,:,10],[1.,1.,0.])
+
+
+@pytest.mark.parametrize('predicted',[False,True])
+def test_unknown_applicability_is_not_na_or_padding_in_actual_critic_input(predicted):
+    model,origin,obs=raw_model(dict(config(),cooperation_schema=COOPERATION_SCHEMA))
+    obs={k:np.asarray(v).copy() for k,v in obs.items()}
+    # One present entity/robot: OPEN channel0 known true, other two have the
+    # contract's legitimate unknown_applicability encoding (app=True/known=False).
+    obs['nsr_entity_present'][:]=False;obs['nsr_entity_present'][0,0]=True
+    obs['nsr_robot_present'][:]=False;obs['nsr_robot_present'][0,0]=True
+    obs['nsr_context_skill'][:]=-1;obs['nsr_context_skill'][0,0]=7
+    for key in ('nsr_entity_feasibility_known','nsr_entity_feasibility_applicability_known',
+                'nsr_entity_feasibility_applicable'):
+        obs[key][:]=False
+    obs['nsr_entity_feasibility'][:]=0.
+    obs['nsr_entity_feasibility_applicable'][0,0,0,7,:]=True
+    obs['nsr_entity_feasibility_applicability_known'][0,0,0,7,0]=True
+    obs['nsr_entity_feasibility_known'][0,0,0,7,0]=True
+    obs['nsr_entity_feasibility'][0,0,0,7,0]=1.
+    obs['nsr_skill_avail_known'][:]=False;obs['nsr_skill_avail'][:]=0.
+    obs['nsr_skill_avail_known'][0,0,7]=True;obs['nsr_skill_avail'][0,0,7]=1.
+    probability=np.ones_like(obs['nsr_entity_feasibility']) if predicted else None
+    actual=np.asarray(condition_summary(obs,probability)).reshape(1,3,11)
+    np.testing.assert_array_equal(actual[0,0,6:9],[0.,1.,1.])
+    np.testing.assert_array_equal(actual[0,0,9:11],[0.,0.])
+    np.testing.assert_array_equal(actual[0,1:],0.)
+    inp=np.asarray(model._value_input(origin,obs,probability))
+    np.testing.assert_array_equal(inp[...,-33:].reshape(1,3,11),actual)
+    na={k:v.copy() for k,v in obs.items()}
+    na['nsr_entity_feasibility_applicable'][0,0,0,7,1:]=False
+    na['nsr_entity_feasibility_applicability_known'][0,0,0,7,1:]=True
+    neutral=np.asarray(condition_summary(na,probability)).reshape(1,3,11)
+    np.testing.assert_array_equal(neutral[0,0,6:9],0.)
+    np.testing.assert_array_equal(neutral[0,0,9:11],[1.,1.])
+    # Padding can contain arbitrary finite values/masks and never count.
+    padded={k:v.copy() for k,v in obs.items()}
+    for key in ('nsr_entity_feasibility','nsr_entity_feasibility_known',
+                'nsr_entity_feasibility_applicable','nsr_entity_feasibility_applicability_known'):
+        padded[key][:,1:]=1
+    np.testing.assert_array_equal(condition_summary(padded,probability),actual.reshape(1,33))
+
+
+def test_declared_skill_scope_and_known_blocker_survive_unknown_applicability():
+    obs,_=nsr_observations();obs={k:v[:,0].copy() for k,v in obs.items()}
+    obs['nsr_entity_present'][:]=False;obs['nsr_entity_present'][0,0]=True
+    obs['nsr_robot_present'][:]=False;obs['nsr_robot_present'][0,0]=True
+    obs['nsr_context_skill'][:]=-1;obs['nsr_context_skill'][0,0]=7
+    for key in ('nsr_entity_feasibility_applicable','nsr_entity_feasibility_applicability_known',
+                'nsr_entity_feasibility_known'):
+        obs[key][:]=False
+    obs['nsr_entity_feasibility'][:]=0.
+    obs['nsr_entity_feasibility_applicable'][0,0,0,7,:]=True
+    obs['nsr_entity_feasibility_applicability_known'][0,0,0,7,0]=True
+    obs['nsr_entity_feasibility_known'][0,0,0,7,0]=True
+    # A known false required check resolves the conjunction despite other
+    # applicability remaining unknown; it cannot turn into executable=true.
+    summary=np.asarray(condition_summary(obs)).reshape(1,3,11)
+    np.testing.assert_array_equal(summary[0,0,3:6],[1.,0.,0.])
+    np.testing.assert_array_equal(summary[0,0,6:9],[0.,1.,1.])
+    np.testing.assert_array_equal(summary[0,0,9:11],[0.,1.])
+    # Other skill variants are not declared entity contexts and do not add
+    # unknowns or change per-channel denominators.
+    obs['nsr_entity_feasibility_applicable'][0,0,0,:7,:]=True
+    np.testing.assert_array_equal(condition_summary(obs).reshape(1,3,11),summary)
