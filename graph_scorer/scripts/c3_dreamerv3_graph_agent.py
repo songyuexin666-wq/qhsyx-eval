@@ -28,6 +28,8 @@ from c3_condition_effect import (
     condition_effect_loss, graph_condition_inputs,
     imagined_template_pool)
 from c3_feasibility_reasoner import DifferentiableFeasibilityReasoner
+from c3_empirical import (KB_MODEL_SCHEMA,KB_KEYS,EXEC_KEYS,ExecutionResidualHead,
+    candidate_kb,execution_success_loss,empirical_training_mask)
 
 SKILL_STATE_WIDTH = 26
 GRAPH_NODE_WIDTH = 70
@@ -1070,6 +1072,11 @@ class SemanticSetAgent(GraphAgent):
     """
     eval_action_selection = 'semantic_argmax_observed_valid'
 
+    @property
+    def policy_keys(self):
+        base=super().policy_keys
+        return f'(?:{base})|^execution_residual/' if self.kb_enabled else base
+
     def __init__(self, obs_space, act_space, config):
         if 'candidate_semantics' not in obs_space or 'candidatevalid' in obs_space:
             raise ValueError('semantic_set requires semantic_v2 observations')
@@ -1077,8 +1084,16 @@ class SemanticSetAgent(GraphAgent):
             raise ValueError('semantic_set requires one joint plan action')
         state_keys = ('graphnodes', 'graphmask', 'graphtypes', 'graphedges', 'edgemask', 'frameage')
         expected = set(SET_KEYS) | set(state_keys) | {'reward', 'is_first', 'is_last', 'is_terminal'}
+        self.kb_schema=getattr(config,'kb_schema','')
+        self.kb_enabled=bool(self.kb_schema)
+        if self.kb_enabled:
+            if self.kb_schema!=KB_MODEL_SCHEMA: raise ValueError('unsupported KB model schema')
+            expected.update(KB_KEYS)
+        self.lambda_res=float(getattr(config,'lambda_res',1.))
+        if not math.isfinite(self.lambda_res) or self.lambda_res<0: raise ValueError('invalid lambda_res')
         self.nsr_schema = getattr(config, 'nsr_schema', '')
         self.nsr_enabled = bool(self.nsr_schema)
+        if self.kb_enabled and not self.nsr_enabled: raise ValueError('KB requires NSR')
         if self.nsr_enabled:
             if self.nsr_schema != NSR_MODEL_SCHEMA:
                 raise ValueError('unsupported NSR model schema')
@@ -1160,6 +1175,13 @@ class SemanticSetAgent(GraphAgent):
                     raise ValueError('NSR template mapping shape/dtype mismatch: '+key)
             self.condition = ConditionEffectHead(units=int(getattr(config,'set_units',128)), name='condition')
             self.modules.append(self.condition)
+        if self.kb_enabled:
+            for key,shape,dtype in (('kb_reliability',(128,3,10,7),np.float32),
+                                    ('kb_reliability_valid',(128,3,10),bool)):
+                if obs_space[key].shape!=shape or obs_space[key].dtype!=np.dtype(dtype):
+                    raise ValueError('KB schema shape/dtype mismatch: '+key)
+            self.execution_residual=ExecutionResidualHead(units=int(getattr(config,'set_units',128)),name='execution_residual')
+            self.modules.append(self.execution_residual)
         self.opt = embodied.jax.Optimizer(self.modules, self._make_opt(**config.opt),
                                          summary_depth=1, name='opt')
         scales = config.loss_scales.copy()
@@ -1171,6 +1193,7 @@ class SemanticSetAgent(GraphAgent):
             scales.update(candidatevalid=rec, actsem=.25 * rec)
         if self.nsr_enabled:
             scales.update(nsr_condition=1.,nsr_unlock=1.,nsr_block=1.)
+        if self.kb_enabled: scales['nsr_execution']=1.
         if not math.isfinite(scales['candidate_td']) or scales['candidate_td'] < 0:
             raise ValueError('candidate_td_scale must be finite and nonnegative')
         if self.teacher_bc_scale:
@@ -1186,6 +1209,9 @@ class SemanticSetAgent(GraphAgent):
                          (3,10) if 'skill' in key else (128,3,10,3))
                 dtype = bool if 'mask' in key or 'matched' in key else np.int8
                 spaces[key] = elements.Space(dtype,shape)
+        if self.kb_enabled:
+            spaces.update(nsr_execution_label=elements.Space(np.float32,()),
+                          nsr_execution_mask=elements.Space(bool,()))
         return spaces
 
     def _condition_logits(self, feat, obs):
@@ -1206,13 +1232,31 @@ class SemanticSetAgent(GraphAgent):
     def _future_pool(self, feat, obs):
         logits = self._condition_logits(feat,obs)
         pool,result = imagined_template_pool(obs,jax.nn.sigmoid(logits['condition']))
+        if self.kb_enabled:
+            kappa,features=candidate_kb(obs,obs['nsr_template_entity'],obs['nsr_template_skill'],obs['nsr_template_mapped'])
+            residual=self.execution_residual(self.feat2tensor(feat),pool,features)
+            odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
+            result['success_prob']=result['rule_prob']*(kappa*odds/(1-kappa+kappa*odds))
         return dict(pool,_nsr_rule_prob=result['rule_prob'],
+                    _nsr_success_prob=result['success_prob'],
                     _nsr_empty_mask=result['empty_mask'],_nsr_fallback_hold=result['fallback_hold'])
 
     def _set_policy(self, feat, obs):
         result = self.pol(self.feat2tensor(feat), obs)
+        if self.kb_enabled and 'kb_reliability' in obs:
+            kappa,features=candidate_kb(obs,obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],obs['nsr_candidate_mapped'])
+            residual=self.execution_residual(self.feat2tensor(feat),obs,features)
+            odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
+            risk=kappa*odds/(1-kappa+kappa*odds)
+            rules=DifferentiableFeasibilityReasoner()(
+                jnp.where(obs['nsr_entity_feasibility_known'],obs['nsr_entity_feasibility'],.5),
+                obs['nsr_entity_feasibility_applicable'],obs['nsr_entity_feasibility_applicability_known'],
+                obs['nsr_entity_feasibility_known'],obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],
+                obs['nsr_candidate_mapped'],obs['nsr_skill_avail'],obs['nsr_skill_avail_known'])
+            risk=rules['rule_prob']*risk
+            result['logits']+=jnp.log(jnp.maximum(risk,1e-8))
         if '_nsr_rule_prob' in obs:
-            result['logits'] += jnp.log(jnp.maximum(obs['_nsr_rule_prob'],1e-8))
+            result['logits'] += jnp.log(jnp.maximum(obs.get('_nsr_success_prob',obs['_nsr_rule_prob']),1e-8))
         return {'plan': embodied.jax.outs.Categorical(result['logits'])}, result
 
     def _select_context(self, context, plan):
@@ -1258,6 +1302,13 @@ class SemanticSetAgent(GraphAgent):
                 obs['nsr_candidate_mapped'],obs['nsr_skill_avail'],obs['nsr_skill_avail_known'])
             out['log/nsr_current_rule_prob']=rules['rule_prob']
             out['log/nsr_current_rule_known']=rules['known']
+            if self.kb_enabled:
+                kappa,features=candidate_kb(obs,obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],obs['nsr_candidate_mapped'])
+                residual=self.execution_residual(self.feat2tensor(feat),obs,features)
+                odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
+                out['log/nsr_kappa']=kappa
+                out['log/nsr_execution_residual']=residual
+                out['log/nsr_success_prob']=rules['rule_prob']*(kappa*odds/(1-kappa+kappa*odds))
         if self.teacher_bc_scale:
             out['teacher_mask'] = jnp.zeros_like(obs['is_first'], bool)
         if mode == 'eval':
@@ -1289,6 +1340,7 @@ class SemanticSetAgent(GraphAgent):
         obs = dict(obs, _action_plan=data['plan'][:, offset:])
         if self.nsr_enabled:
             obs.update({key:data[key][:,offset:] for key in NEXT_KEYS})
+        if self.kb_enabled: obs.update({key:data[key][:,offset:] for key in EXEC_KEYS})
         return carry, obs, prevact, stepid
 
     def train(self, carry, data):
@@ -1346,6 +1398,21 @@ class SemanticSetAgent(GraphAgent):
             metrics.update(audit)
             metrics['nsr/next_skill_supervised']=obs['nsr_next_skill_mask'].sum().astype(jnp.float32)
             metrics['nsr/forecast_mean']=jax.nn.sigmoid(predicted['condition']).mean()
+
+        if self.kb_enabled:
+            # Pre-action posterior(t), descriptors(t), KB(t) predict actual receipt(t+1).
+            kappa,features=candidate_kb(obs,obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],obs['nsr_candidate_mapped'])
+            residual=self.execution_residual(belief,obs,features)
+            action=obs['_action_plan'][...,None]
+            pick=lambda x:jnp.take_along_axis(x,action,-1)[...,0]
+            base=jnp.clip(pick(kappa),1e-6,1-1e-6)
+            delivered_mask=obs['nsr_execution_mask'] & ~obs['is_last']
+            mask=empirical_training_mask(pick(kappa),delivered_mask)
+            losses['nsr_execution']=execution_success_loss(jnp.log(base)-jnp.log1p(-base),
+                pick(residual),obs['nsr_execution_label'],mask,self.lambda_res)
+            metrics['nsr/execution_delivered']=delivered_mask.sum().astype(jnp.float32)
+            metrics['nsr/execution_supervised']=mask.sum().astype(jnp.float32)
+            metrics['nsr/execution_residual_abs']=jnp.abs(residual).mean()
 
         # Shared per-candidate value and positive TD residual scale. This is
         # value uncertainty, NOT calibrated physical-feasibility probability.

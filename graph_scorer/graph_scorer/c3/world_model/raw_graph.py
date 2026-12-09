@@ -69,9 +69,13 @@ class RawGraphFeatures:
                  max_edges=2048, max_topology=192, memory_ablation=None,
                  include_history=None, include_topology=None,
                  adaptive_history_enabled=False, history_budget_min=8, history_budget_max=32,
-                 candidate_abi=LEGACY_ABI):
+                 candidate_abi=LEGACY_ABI, kb_enabled=False, kb_entity_capacity=128):
         if candidate_abi not in (LEGACY_ABI, SEMANTIC_ABI):
             raise ValueError(f'unsupported candidate ABI: {candidate_abi}')
+        if type(kb_enabled) is not bool: raise ValueError("kb_enabled must be boolean")
+        self.kb_enabled=kb_enabled
+        if type(kb_entity_capacity) is not int or kb_entity_capacity<1: raise ValueError('positive integer KB capacity required')
+        self.kb_entity_capacity=kb_entity_capacity
         self.candidate_abi = candidate_abi
         self.last_semantic_batch = None
         # Legacy memory_ablation is the combined alias for both controls.
@@ -107,7 +111,7 @@ class RawGraphFeatures:
         if min(max_plans, max_nodes, self.capacities['frontier'], max_edges, max_topology) < 1 or max_topology % 3:
             raise ValueError('positive capacities required; topology capacity must divide across three robots')
 
-    def __call__(self, boundary, decision):
+    def __call__(self, boundary, decision, *, kb=None, condition_frame=None):
         boundary.validate()
         if [json.loads(canonical_bytes(p)) for p in decision.plan_menu] != boundary.metadata['plan_menu']:
             raise ValueError('candidate menu differs from captured observation')
@@ -269,7 +273,7 @@ class RawGraphFeatures:
                         **batch.learning_inputs())
             if not all(np.isfinite(value).all() for value in result.values()):
                 raise ValueError('raw graph contains nonfinite observations')
-            return result
+            return self._with_kb(result,boundary,decision,kb,condition_frame)
         plans = decision.plan_menu
         if len(plans)>self.max_plans:
             raise ValueError('candidate capacity exceeded')
@@ -307,4 +311,22 @@ class RawGraphFeatures:
             frameage=np.concatenate([boundary.tensors[f'frame_age_{i}'] for i in range(3)]))
         if not all(np.isfinite(v).all() for v in result.values()):
             raise ValueError('raw graph contains nonfinite observations')
-        return result
+        return self._with_kb(result,boundary,decision,kb,condition_frame)
+
+    def extension_manifest(self):
+        from .dynamic_semantic_kb import KB_SCHEMA
+        return dict(schema=KB_SCHEMA,include_history=self.include_history,
+            include_topology=self.include_topology,adaptive_history_enabled=self.adaptive_history_enabled,
+            kb_enabled=self.kb_enabled,features=['kappa','clearance','reach','nav_stall','collision','precondition','timeout'],
+            fields={'kb_reliability':dict(shape=[self.kb_entity_capacity,3,10,7],dtype='<f4'),
+                    'kb_reliability_valid':dict(shape=[self.kb_entity_capacity,3,10],dtype='|b1')})
+
+    def _with_kb(self,result,boundary,decision,kb,frame):
+        if not self.kb_enabled: return result
+        from .dynamic_semantic_kb import frame_kb_inputs
+        snapshot=decision.planning_snapshot
+        if (kb is None or frame is None or frame.boundary.episode_id!=boundary.metadata['episode_id']
+                or frame.boundary.snapshot_id!=snapshot.snapshot_id or frame.boundary.revision!=snapshot.revision):
+            raise ValueError('KB raw_graph requires the current delivered frame')
+        return dict(result,**frame_kb_inputs(kb,frame,boundary.metadata['robot_embodiments'],
+            entity_capacity=self.kb_entity_capacity))

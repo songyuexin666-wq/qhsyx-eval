@@ -171,6 +171,8 @@ def validate_batch(batch):
                                FactSource(row['source']),row['scope'],row['evidence_sha256'])
         except (ValueError,KeyError,TypeError) as exc:
             raise ValueError('invalid evidence catalog') from exc
+        if fact.source == FactSource.EMPIRICAL_KB:
+            raise ValueError('empirical KB is not a hard condition evidence source')
         if fact.boundary != boundary:
             raise ValueError('future/cross-boundary fact in replay')
         catalog.setdefault(fact.evidence_sha256,set()).add('/'.join(fact.path))

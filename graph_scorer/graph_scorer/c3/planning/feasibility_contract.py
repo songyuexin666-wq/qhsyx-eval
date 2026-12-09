@@ -35,6 +35,7 @@ class FactSource(str, Enum):
     MANIFEST = 'complete_declared_robot_manifest'
     COMPILER = 'compiler_task_fact'
     RULE = 'scoped_rule_check_over_delivered_facts'
+    EMPIRICAL_KB = 'empirical_kb'
 
 
 @dataclass(frozen=True)
@@ -189,7 +190,7 @@ def schema_manifest():
                   reachable_scope='delivered_single_robot_path_reachability',
                   interactable_scope='target_preconditions_excluding_navigation',
                   task_ready_scope='compiler_precedence_and_hard_readiness',
-                  source_vocab=[x.value for x in FactSource],
+                  source_vocab=[x.value for x in FactSource if x != FactSource.EMPIRICAL_KB],
                   normalizer='raw_condition_labels_v1',
                   target_offset_segments=1, joint_resource_complete=False,
                   joint_resource_authority='original_hard_execution_gate',

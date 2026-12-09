@@ -1147,6 +1147,10 @@ def train(args):
     datasets = getattr(args, 'teacher_dataset', ())
     semantic_set = getattr(args, 'actor_type', 'legacy_actor') == 'semantic_set'
     nsr_enabled = bool(getattr(args,'nsr_enabled',False))
+    kb_enabled=bool(getattr(args,'nsr_kb_enabled',False))
+    if kb_enabled and not nsr_enabled: raise ValueError('KB requires --nsr-enabled')
+    lambda_res=float(getattr(args,'nsr_lambda_res',1.))
+    if not math.isfinite(lambda_res) or lambda_res<0: raise ValueError('invalid NSR residual scale')
     if nsr_enabled and (not semantic_set or args.action_input != 'semantic_action_v2' or args.slot_id_ablation):
         raise ValueError('NSR requires semantic_set + semantic_action_v2 without slot IDs')
     if args.slot_id_ablation and (not semantic_set or args.action_input != 'semantic_action_v2'):
@@ -1163,6 +1167,7 @@ def train(args):
         raise ValueError('semantic teacher Replay importer is unavailable')
     if nsr_enabled:
         spec['kwargs'] = dict(spec.get('kwargs',{}),nsr_enabled=True,nsr_entity_capacity=128)
+        if kb_enabled: spec['kwargs']['kb_enabled']=True
     spec = freeze_worker_spec(args.worker_spec, logdir, resolved=spec)
     if spec.get('qualification') not in ('habitat_observed_exploration', 'contract_test_only'):
         raise ValueError('worker spec must explicitly identify its qualification')
@@ -1217,6 +1222,8 @@ def train(args):
                                       semantic_action_units=args.semantic_action_units)
         if nsr_enabled:
             nested_config['agent']['nsr_schema']='c3_condition_effect_single_control_v1'
+            if kb_enabled:
+                nested_config['agent'].update(kb_schema='c3_empirical_execution_v1',lambda_res=lambda_res)
     nested_config['agent'] = dict(nested_config.get('agent', config.agent))
     nested_config['agent']['teacher_bc_scale'] = args.teacher_bc_scale
     if args.nondeterministic_gpu:
@@ -1342,6 +1349,8 @@ def train(args):
                 condition_focal_gamma=2.,transition_weight=4.,
                 reachable_scope='delivered_single_robot_path_reachability',
                 joint_resource_authority='original_hard_execution_gate')
+            if kb_enabled: manifest['nsr'].update(kb_schema='c3_empirical_execution_v1',lambda_res=lambda_res,
+                prototype_enabled=False,kb_prior=dict(alpha0=2.,beta0=.5,decay=.95,failure_weight=1.5))
     write_or_verify_manifest(manifest_path, manifest)
     if (logdir / 'config.yaml').exists():
         saved_config = elements.Config.load(str(logdir / 'config.yaml'))
@@ -1406,9 +1415,15 @@ def train(args):
             from graph_scorer.c3.planning.feasibility_contract import schema_manifest as nsr_contract
             from graph_scorer.c3.world_model.nsr_delivered import NSR_SCHEMA
             actual_fields={k:dict(shape=list(v.shape),dtype=v.dtype.str)
-                           for k,v in obs_space.items() if k.startswith('nsr_')}
+                           for k,v in obs_space.items() if k.startswith('nsr_') or k in ('kb_reliability','kb_reliability_valid')}
             expected_nsr=dict(schema=NSR_SCHEMA,contract=nsr_contract(),entity_capacity=128,
                               robot_capacity=3,current_fields=actual_fields)
+            if kb_enabled:
+                from graph_scorer.c3.world_model.dynamic_semantic_kb import KB_INPUT_SCHEMA
+                expected_nsr['schema']=KB_INPUT_SCHEMA
+                extension=workers[0].worker_info['nsr_schema']['kb_extension']
+                if not extension.get('kb_enabled'): raise ValueError('missing KB extension')
+                expected_nsr['kb_extension']=extension
             if any(w.worker_info.get('nsr_schema') != expected_nsr for w in workers):
                 raise ValueError('NSR worker schema differs from learner schema')
             nsr_path=logdir/'nsr_schema.json'
@@ -1672,6 +1687,8 @@ def main():
     p.add_argument('--worker-python', required=True)
     p.add_argument('--worker-spec', required=True)
     p.add_argument('--actor-type', choices=('legacy_actor', 'semantic_set'), default='legacy_actor')
+    p.add_argument('--nsr-kb-enabled',action='store_true',help='Episode-local delivered KB and execution residual; requires NSR')
+    p.add_argument('--nsr-lambda-res',type=float,default=1.,help='Empirical residual log-odds scale')
     p.add_argument('--nsr-enabled', action='store_true',
                    help='enable versioned causal condition forecasts and current-binding future templates')
     p.add_argument('--action-input', choices=('legacy_identity_semantic', 'semantic_action_v2'),

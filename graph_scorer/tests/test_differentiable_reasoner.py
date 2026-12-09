@@ -59,3 +59,18 @@ def test_residual_corrects_reliability_only_not_rule_score():
     out=DifferentiableFeasibilityReasoner()(**args,kappa=.8,residual=np.log(2))
     np.testing.assert_allclose(out['rule_prob'],.2,atol=1e-7)
     np.testing.assert_allclose(out['success_prob'],.2*(1.6/1.8),atol=1e-7)
+
+
+def test_mixed_known_false_dominates_unknown_but_na_is_neutral():
+    args=inputs(np.tile([0.,.5,.5],30))
+    args['known']=jnp.broadcast_to(jnp.array([True,False,False]),args['known'].shape)
+    run=jax.jit(DifferentiableFeasibilityReasoner())
+    out=run(**args)
+    assert float(out['rule_prob'][0,0])==0 and bool(out['known'][0,0])
+    args['probability']=args['probability'].at[0,0,0,6,0].set(1.)
+    assert not bool(run(**args)['known'][0,0])
+    args['applicable']=jnp.zeros_like(args['applicable'])
+    args['applicability_known']=jnp.zeros_like(args['applicability_known'])
+    assert not bool(run(**args)['known'][0,0])
+    args['applicability_known']=jnp.ones_like(args['applicability_known'])
+    assert bool(run(**args)['known'][0,0]) and float(run(**args)['rule_prob'][0,0])==1.

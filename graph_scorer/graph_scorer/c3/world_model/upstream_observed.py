@@ -26,7 +26,7 @@ segment and penalize it. Replay retains the requested slot, never a remapped
 policy action. No future true menu is provided during imagination.
 """
     def __init__(self, provider, *, output, invalid_penalty=1.,
-                 nsr_enabled=False,nsr_entity_capacity=128, **capacities):
+                 nsr_enabled=False,nsr_entity_capacity=128,kb_enabled=False, **capacities):
         if type(nsr_enabled) is not bool:
             raise ValueError('nsr_enabled must be a boolean')
         if type(nsr_entity_capacity) is not int or nsr_entity_capacity < 1:
@@ -34,8 +34,13 @@ policy action. No future true menu is provided during imagination.
         self.nsr_enabled = provider.nsr_enabled = nsr_enabled
         self.nsr_entity_capacity = nsr_entity_capacity
         self.nsr_batch = None
+        if type(kb_enabled) is not bool or (kb_enabled and not nsr_enabled):
+            raise ValueError("KB requires explicit NSR enablement")
+        from .dynamic_semantic_kb import DynamicSemanticKB
+        self.kb_enabled=kb_enabled
+        self.kb=DynamicSemanticKB() if kb_enabled else None
         self.provider = provider
-        self.encoder = RawGraphFeatures(**capacities)
+        self.encoder = RawGraphFeatures(kb_enabled=kb_enabled,kb_entity_capacity=nsr_entity_capacity,**capacities)
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
         self.invalid_penalty = float(invalid_penalty)
@@ -56,13 +61,15 @@ policy action. No future true menu is provided during imagination.
         self.writer = ObservedEpisodeWriter(self.output / uuid.uuid4().hex,
                                             self.boundary.metadata['episode_id'])
         self.writer.start(self.boundary)
+        if self.kb is not None: self.kb.reset(self.boundary.metadata["episode_id"])
         self.nsr_batch = None
         self.candidate_manifest = None
         self.done = False
         return self._observation(0., True, False, False, False)
 
     def _observation(self, reward, first, last, terminal, invalid):
-        obs = self.encoder(self.boundary, self.decision)
+        obs = self.encoder(self.boundary, self.decision,kb=self.kb,
+            condition_frame=getattr(self.provider,"nsr_frame",None))
         batch = self.encoder.last_semantic_batch
         manifest = (batch.manifest if batch else
                     dict(abi_version=self.encoder.candidate_abi))
@@ -109,6 +116,7 @@ policy action. No future true menu is provided during imagination.
     def _nsr_observation(self):
         from ..planning.feasibility_tensor import tensorize_frame, write_record
         from .nsr_delivered import NSR_SCHEMA, candidate_mapping, frame_coverage, current_templates
+        from .dynamic_semantic_kb import frame_kb_inputs
         frame = self.provider.nsr_frame
         snapshot = self.decision.planning_snapshot
         if (frame.boundary.episode_id != self.boundary.metadata['episode_id']
@@ -148,9 +156,14 @@ policy action. No future true menu is provided during imagination.
         directory = self.writer.directory/'nsr'
         directory.mkdir(exist_ok=True)
         self.nsr_directory = directory
-        manifest = dict(schema=NSR_SCHEMA,**batch.manifest,
+        from .dynamic_semantic_kb import KB_INPUT_SCHEMA
+        manifest = dict(schema=KB_INPUT_SCHEMA if self.kb_enabled else NSR_SCHEMA,**batch.manifest,
                         current_fields={k:dict(shape=list(v.shape),dtype=v.dtype.str)
                                         for k,v in output.items()})
+        if self.kb_enabled:
+            manifest['kb_extension']=self.encoder.extension_manifest()
+            manifest['current_fields'].update({k:dict(shape=list(v.shape),dtype=v.dtype.str)
+                for k,v in frame_kb_inputs(self.kb,frame,self.boundary.metadata['robot_embodiments'],entity_capacity=e).items()})
         path = directory/'manifest.json'
         if not path.exists():
             path.write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
@@ -182,6 +195,7 @@ policy action. No future true menu is provided during imagination.
         else:
             plan = self.decision.plan_menu[slot]
         before = self.boundary
+        before_frame=getattr(self.provider,"nsr_frame",None)
         after, decision, reward, terminal, truncated = self.provider.execute(plan)
         evidence = getattr(self.provider, 'last_execution_evidence', None)
         if evidence is not None:
@@ -192,6 +206,16 @@ policy action. No future true menu is provided during imagination.
             with (self.writer.directory / 'candidate_evidence.jsonl').open(
                     'a', encoding='utf-8') as stream:
                 stream.write(json.dumps(evidence, ensure_ascii=False) + '\n')
+        if self.kb is not None:
+            from .dynamic_semantic_kb import execution_events,execution_target
+            events=execution_events(before_frame,plan,before,after,self.provider.nsr_frame.boundary,
+                getattr(self.provider,"last_execution_receipts",{}))
+            for event in events: self.kb.update(event,self.provider.nsr_frame.boundary)
+            target=execution_target(before_frame,plan,before,after,self.provider.nsr_frame.boundary,
+                getattr(self.provider,'last_execution_receipts',{}),requested_slot=slot,invalid_proposal=invalid)
+            (self.nsr_directory/f"execution_{before_frame.boundary.step:06d}.json").write_text(json.dumps(target)+"\n")
+            with (self.writer.directory/"kb_audit.jsonl").open("a") as stream:
+                stream.write(json.dumps(self.kb.state_dict())+"\n")
         reward = float(reward)
         self.writer.append(before=before, after=after, plan_id=plan.plan_id,
                            reward=reward, terminated=terminal, truncated=truncated)

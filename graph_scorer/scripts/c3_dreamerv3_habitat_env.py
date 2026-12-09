@@ -1421,6 +1421,9 @@ class HabitatObservedProvider:
                     last_block_reason=(blocked[0] if blocked else ''),
                     last_blocked_waypoint_xyz=(blocked[1].tolist()
                                                if blocked else None))
+            self.route_execution_details.setdefault(robot,{})["endpoint_completed"] = bool(
+                control.arm in {RequestArm.ASSIGN_FRONTIER,RequestArm.ASSIGN_STATIC}
+                and robot not in failures and np.linalg.norm(point[[0,2]]-original_goal)<=.15)
             state = self.agents[robot].get_state()
             moved = np.linalg.norm(
                 np.asarray(state.position,dtype=float)-point) > 1e-6
@@ -1581,6 +1584,7 @@ class HabitatObservedProvider:
         cutoff = (self.tick+1)*self.dt
         completed_queries = set()
         skill_receipts = {}
+        native_skill_status = {}
         binding_by_id = {row.binding_id:row for row in self.decision.planning_snapshot.bindings}
         for control in plan.controls:
             position = self.agents[control.robot_id].get_state().position
@@ -1638,8 +1642,11 @@ class HabitatObservedProvider:
                         receipt['effect']=='shared_door_route_enabled')
                 if receipt['effect'] == 'shared_elevator_floor_transition':
                     self._apply_elevator_transition(receipt,traces)
+                # Explicit completion attestation at the successful commit branch.
+                native_skill_status[control.robot_id]='completed'
             except ValueError as error:
                 self.skills = skill_checkpoint
+                native_skill_status[control.robot_id]='failed'
                 receipt = dict(robot_id=control.robot_id,embodiment=control.robot_id,
                     skill=public_skill,target_id=control.target_id,effect='',
                     controller='atomic_high_level_skill',status='failed',
@@ -1657,6 +1664,7 @@ class HabitatObservedProvider:
             with (self.output/'skill_receipts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(episode_id=self.episode_id,segment=self.segment,
                                              receipts=skill_receipts))+'\n')
+        self.last_execution_receipts={}
         for control in plan.controls:
             robot = control.robot_id
             self.battery_wh[robot] = max(0., self.battery_wh[robot]-energy[robot])
@@ -1667,6 +1675,18 @@ class HabitatObservedProvider:
                            high_level_skill=skill_receipts.get(robot),
                            navigation_failure=navigation_failures.get(robot,''),
                            route_execution=self.route_execution_details.get(robot))
+            native=skill_receipts.get(robot,{})
+            nav= self.route_execution_details.get(robot,{})
+            native_status=(native_skill_status.get(robot,"unknown") if control.arm in INTERACTION_REQUEST_ARMS
+                else "failed" if robot in navigation_failures
+                else "completed" if nav.get("endpoint_completed") is True else "unknown")
+            delivered=dict(episode_id=self.episode_id,robot_id=robot,plan_id=plan.plan_id,
+                binding_id=control.binding_id,target_id=control.target_id,skill=control.arm.value,observation_sha256=before.identity,
+                before_step=self.segment-1,delivered_step=self.segment,
+                receipt_id=f"{self.episode_id}:{self.segment}:{robot}",capture_time=cutoff,
+                status=native_status,failure_reason=navigation_failures.get(robot) or native.get("failure_reason",""),
+                collision_count=int(collisions[robot]),native_receipt=receipt)
+            self.last_execution_receipts[robot]=dict(delivered,receipt_sha256=sha256_hex(delivered))
             receipt_sha = sha256_hex(receipt)
             row = dict(run_id=self.episode_id, scene_id=str(self.scene), episode_id=self.episode_id,
                 segment_instance_id=f'{self.episode_id}:{self.segment}', decision_tick_id=self.segment,
@@ -1692,6 +1712,10 @@ class HabitatObservedProvider:
             self.output.mkdir(parents=True, exist_ok=True)
             with (self.output/'execution_receipts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(**receipt, receipt_sha256=receipt_sha))+'\n')
+        if getattr(self,'nsr_enabled',False):
+            with (self.output/'nsr_native_receipts.jsonl').open('a') as stream:
+                for delivered_receipt in self.last_execution_receipts.values():
+                    stream.write(json.dumps(delivered_receipt)+'\n')
         self.last_execution_evidence = dict(
             schema_version=EVIDENCE_SCHEMA, episode_id=self.episode_id,
             observation_sha256=before.identity,
@@ -1833,7 +1857,7 @@ class HabitatObservedProvider:
 
 def make_env(*, output, scene, navmesh, max_plans=64, max_nodes=32,
              max_frontiers=256, max_edges=4096, max_topology=192,
-             candidate_abi='legacy_v1', nsr_enabled=False, nsr_entity_capacity=128, memory_ablation=None,
+             candidate_abi='legacy_v1', nsr_enabled=False, nsr_entity_capacity=128, kb_enabled=False, memory_ablation=None,
              include_history=None, include_topology=None,
              adaptive_history_enabled=None, adaptive_history=None,
              history_budget_min=8, history_budget_max=32, **kwargs):
@@ -1844,7 +1868,7 @@ def make_env(*, output, scene, navmesh, max_plans=64, max_nodes=32,
     provider = HabitatObservedProvider(scene=scene,navmesh=navmesh,output=output,
         max_plan_actions=max_plans,**kwargs)
     return ObservedPlanEnv(provider, output=Path(output)/'episodes',
-        nsr_enabled=nsr_enabled,nsr_entity_capacity=nsr_entity_capacity,
+        nsr_enabled=nsr_enabled,nsr_entity_capacity=nsr_entity_capacity,kb_enabled=kb_enabled,
         max_plans=max_plans,max_nodes=max_nodes,max_frontiers=max_frontiers,
         max_edges=max_edges,max_topology=max_topology,candidate_abi=candidate_abi,
         memory_ablation=memory_ablation, include_history=include_history,
