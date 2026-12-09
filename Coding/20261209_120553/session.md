@@ -174,3 +174,30 @@
 - 未提交：`Coding/` 下数据/日志/测试脚本/backup、`graph_scorer/tests/` 新增测试、`persistent_effect_*` 辅助实验、接口说明文档（按用户偏好本地保留）。
 - 跨场景 8 episode 训练在 GPU 上继续运行；其 AP/Brier 结果不阻塞本次代码提交。
 - 目标远端：`https://github.com/13825776683/IJCAI.git`，分支 `feat/ruihong-lift-nsr`。
+
+## 10. 跨场景 8 episode 训练与开环评估
+
+- 数据：apt_5 4 条 + cup 2 条 + elevator 2 条，各 25 步；door 2 条（5/7 步）只做独立评估。
+- 训练：`scene_train_gpu`，300 updates，batch=8；`L_cond` 0.705→**0.269**，`L_delta` 0.105→**0.014**。
+- 联合评估 `scene_eval_all`，unlock AP（h=1/5）：
+
+| h | channel | open-loop | persistence | train-prior |
+| --- | --- | ---: | ---: | ---: |
+| 1 | reachable | 0.669 | 0.438 | 0.438 |
+| 1 | interactable | 0.340 | 0.294 | 0.294 |
+| 1 | task_ready | 0.726 | 0.666 | 0.666 |
+| 5 | reachable | 0.722 | 0.452 | 0.452 |
+| 5 | interactable | 0.328 | 0.296 | 0.296 |
+| 5 | task_ready | 0.769 | 0.751 | 0.751 |
+
+- 分场景 task_ready unlock AP（h=1/5）：
+  - apt_5：0.874 / 0.892
+  - cup：0.806 / 0.857
+  - elevator：0.604 / 0.623
+  - door：0.735 / 0.761
+- 限制：
+  - cup/elevator 的 reachable unlock 只有正例，AP 无定义；
+  - interactable 正例很少，APT 波动大；
+  - door 只有 5/7 步，样本小；
+  - state AP 的 task_ready 在 h1 仍略低于 persistence（0.857 vs 0.892），unlock 口径高于基线。
+- 产物：`scene_train_gpu/report.json`、`params.npz`、`scene_eval_all/`、`scene_eval_{apt5,cup,elevator,door}/`、`scene_eval_summary.json`。
