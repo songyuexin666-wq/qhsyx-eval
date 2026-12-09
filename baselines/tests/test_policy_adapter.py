@@ -39,6 +39,21 @@ class PolicyAdapterTest(unittest.TestCase):
         self.assertEqual(
             command[command.index("--action-input") + 1], "semantic_action_v2")
         self.assertEqual(command[command.index("--worker-gpu-offset") + 1], "1")
+        self.assertIn("--holdout-audit-only", command)
+
+    def test_m1_dev_ablation_changes_only_the_slot_input(self):
+        request = ExperimentRequest(method="dreamerv3_graph", steps=2000)
+        baseline = build_plan(request, self.root, now=self.now, git_sha="abcdef123456")
+        ablation = build_plan(replace(request, m1_variant="slot_ablation"),
+                              self.root, now=self.now, git_sha="abcdef123456")
+        self.assertNotEqual(baseline.run_dir, ablation.run_dir)
+        restored = tuple(
+            str(baseline.run_dir) if item == str(ablation.run_dir) else item
+            for item in ablation.command if item != "--slot-id-ablation")
+        self.assertEqual(restored, baseline.command)
+        with self.assertRaisesRegex(AdapterUnavailable, "槽位消融"):
+            build_plan(replace(request, method="ppo", m1_variant="slot_ablation"),
+                       self.root, now=self.now, git_sha="abcdef123456")
 
     def test_legacy_mappo_is_not_mappo_bc(self):
         plan = build_plan(
@@ -144,6 +159,7 @@ class PolicyAdapterTest(unittest.TestCase):
             digest = sha256(protocol.read_bytes()).hexdigest()
             dreamer = build_plan(replace(request, method='dreamerv3_graph', stage='train',
                                            holdout=root, protocol_sha256=digest), root, now=self.now)
+            self.assertNotIn('--holdout-audit-only', dreamer.command)
             model_checkpoint = dreamer.run_dir / 'ckpt' / 'frozen-id' / 'agent.pkl'
             model_checkpoint.parent.mkdir(parents=True)
             model_checkpoint.write_bytes(b'model checkpoint fixture')

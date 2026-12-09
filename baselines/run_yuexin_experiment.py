@@ -65,6 +65,7 @@ def request_from_args(args: argparse.Namespace) -> ExperimentRequest:
         protocol_sha256=args.protocol_sha256,
         checkpoint=args.checkpoint,
         checkpoint_sha256=args.checkpoint_sha256,
+        m1_variant=args.m1_variant,
     )
 
 
@@ -87,6 +88,7 @@ def add_plan_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--protocol-sha256")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--checkpoint-sha256")
+    parser.add_argument("--m1-variant", choices=("semantic", "slot_ablation"), default="semantic")
 
 
 def verify_run_preconditions(plan) -> None:
@@ -113,14 +115,29 @@ def verify_run_preconditions(plan) -> None:
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise FileNotFoundError("缺少必需文件：" + "、".join(missing))
+    for executable in (plan.request.learner_python, plan.request.worker_python):
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ValueError(f"Python 解释器不可执行：{executable}")
     allowed_output_root = Path("/home/aslam/c3/outputs_ijcai2027").resolve()
     absolute_run_dir = plan.run_dir.resolve()
     if allowed_output_root not in (absolute_run_dir, *absolute_run_dir.parents):
         raise RuntimeError("实验输出必须位于 /home/aslam/c3/outputs_ijcai2027/。")
     if plan.run_dir.exists():
         raise FileExistsError(f"拒绝复用已有实验目录：{plan.run_dir}")
-    if shutil.disk_usage("/").free < MIN_FREE_BYTES:
-        raise RuntimeError("磁盘安全门禁失败：/ 可用空间不足 150 GiB。")
+    if plan.request.method == "dreamerv3_graph" and plan.request.stage == "train":
+        sys.path.insert(0, str(plan.repo_root / "graph_scorer/scripts"))
+        try:
+            from train_c3_dreamerv3_official import verify_frozen_holdout, verify_upstream
+
+            spec = json.loads(plan.request.worker_spec.read_text(encoding="utf-8"))
+            verify_upstream(plan.repo_root / "third_party/dreamerv3")
+            verify_frozen_holdout(
+                plan.request.holdout, plan.request.seed, plan.run_dir, spec)
+        finally:
+            sys.path.pop(0)
+    output_mount = next(parent for parent in absolute_run_dir.parents if parent.exists())
+    if shutil.disk_usage(output_mount).free < MIN_FREE_BYTES:
+        raise RuntimeError(f"磁盘安全门禁失败：{output_mount} 可用空间不足 150 GiB。")
     gpu_lines = subprocess.check_output(
         ("nvidia-smi", "--query-gpu=index", "--format=csv,noheader"),
         text=True).splitlines()
@@ -231,6 +248,8 @@ def main() -> int:
     add_plan_args(plan_parser)
     run_parser = subparsers.add_parser("run", help="执行服务器门禁后启动训练")
     add_plan_args(run_parser)
+    check_parser = subparsers.add_parser("check", help="检查训练前置条件，不启动 worker 或训练")
+    add_plan_args(check_parser)
     args = parser.parse_args()
     if args.command == "list":
         print(json.dumps(method_rows(), indent=2, ensure_ascii=False))
@@ -242,6 +261,10 @@ def main() -> int:
             output["manifest_sha256"] = plan.manifest_sha256()
             output["shell_command"] = plan.shell_command()
             print(json.dumps(output, indent=2, ensure_ascii=False))
+            return 0
+        if args.command == "check":
+            verify_run_preconditions(plan)
+            print(f"preflight=passed run_id={plan.run_id}")
             return 0
         return run(plan)
     except (AdapterUnavailable, FileNotFoundError, RuntimeError, ValueError) as error:

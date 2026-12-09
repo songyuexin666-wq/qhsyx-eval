@@ -104,6 +104,7 @@ class ExperimentRequest:
     protocol_sha256: str | None = None
     checkpoint: Path | None = None
     checkpoint_sha256: str | None = None
+    m1_variant: str = "semantic"
 
 
 @dataclass(frozen=True)
@@ -189,6 +190,8 @@ class PolicyAdapter:
         run_id = (
             f"yuexin_{request.phase}_{request.method}_{request.suite}_"
             f"s{request.seed}_b{request.steps}_{git_sha[:7]}_{timestamp}")
+        if request.m1_variant == "slot_ablation":
+            run_id += "_slot_ablation"
         if request.stage == "eval":
             run_id = run_id.replace("_" + request.method + "_", "_eval_" + request.method + "_", 1)
         run_dir = request.output_root.resolve() / request.phase / run_id
@@ -227,6 +230,12 @@ def _validate_request(request: ExperimentRequest, definition: MethodDefinition) 
         raise ValueError("steps 必须为正数，seed 必须为非负整数")
     if request.stage not in {"train", "eval"}:
         raise ValueError("stage 必须是 train 或 eval。")
+    if request.m1_variant not in {"semantic", "slot_ablation"}:
+        raise ValueError("未知 M1 变体。")
+    if request.m1_variant == "slot_ablation" and (
+            request.method != "dreamerv3_graph" or request.phase != "smoke"
+            or request.stage != "train"):
+        raise AdapterUnavailable("槽位消融限于 DreamerV3-Graph Dev 训练。")
     if request.method == "priority" and request.stage != "eval":
         raise AdapterUnavailable("Priority 需要 --stage eval。")
     if request.stage == "eval" and request.method not in {"priority", "ppo", "dreamerv3_graph"}:
@@ -339,6 +348,9 @@ def _command(
     if request.method == "dreamerv3_graph":
         env_seed = (() if formal_binding is None else (
             "--environment-seed", str(formal_binding["training_environment_seed"])))
+        smoke_options = (() if request.phase != "smoke" else (
+            "--holdout-audit-only", "--environment-seed", str(request.seed)))
+        ablation = ("--slot-id-ablation",) if request.m1_variant == "slot_ablation" else ()
         return (
             str(request.learner_python), "-u", entrypoint,
             "--upstream", str(repo_root / "third_party/dreamerv3"),
@@ -369,6 +381,8 @@ def _command(
             "--worker-gpus", "1",
             "--worker-gpu-offset", "1",
             *env_seed,
+            *smoke_options,
+            *ablation,
         )
     raise AssertionError(f"未实现的命令适配器: {request.method}")
 

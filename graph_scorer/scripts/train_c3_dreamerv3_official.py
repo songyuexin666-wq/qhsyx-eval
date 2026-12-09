@@ -166,6 +166,8 @@ def episode_worker_spec(spec, episode_index):
 def validate_frozen_observation_spaces(frozen_holdout, obs_space):
     if frozen_holdout is None:
         return
+    if frozen_holdout.get('use') == 'exclusion_audit_only':
+        return
     manifest = json.loads((Path(frozen_holdout['path'])/'manifest.json').read_text())
     actual = {k:dict(dtype=v.dtype.str,shape=list(v.shape)) for k,v in obs_space.items()}
     expected = manifest.get('observation_spaces')
@@ -1065,6 +1067,10 @@ def train(args):
     frozen_holdout = (verify_frozen_holdout(
         args.frozen_holdout, args.seed, logdir, spec)
         if args.frozen_holdout else None)
+    if getattr(args, 'holdout_audit_only', False):
+        if frozen_holdout is None:
+            raise ValueError('--holdout-audit-only requires --frozen-holdout')
+        frozen_holdout['use'] = 'exclusion_audit_only'
     if args.steps >= 100000 and frozen_holdout is None:
         print(
             'Warning: continuing a 100k run without a frozen holdout; '
@@ -1507,6 +1513,8 @@ def main():
     p.add_argument('--worker-gpu-offset', type=int, default=0)
     p.add_argument('--allow-contract-test', action='store_true')
     p.add_argument('--frozen-holdout', type=Path)
+    p.add_argument('--holdout-audit-only', action='store_true',
+                   help='verify the frozen dataset and scene exclusions without requiring its observation ABI for training')
     args = p.parse_args()
     if min(args.steps, args.batch_size, args.batch_length, args.imag_length,
            args.save_every,

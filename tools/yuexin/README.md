@@ -80,6 +80,37 @@ yuexin_<phase>_<method>_<suite>_s<seed>_b<steps>_<git7>_<北京时间>
 `/home/aslam/c3/outputs_ijcai2027/yuexin/run_registry.csv`。入口会检查双 GPU、
 磁盘余量、代码洁净度、worker/spec/holdout，并拒绝复用已有输出目录。
 
+### M1 配对短跑和 M2 数据验收
+
+在服务器项目目录，先检查训练依赖和 Dev 保留集，再用同一设置顺序跑两组训练。
+
+```bash
+C3_LAUNCH=check bash baselines/run_yuexin_semanticset_smoke.sh
+C3_SEED=20261208 bash baselines/run_yuexin_semanticset_smoke.sh
+C3_SEED=20261208 C3_M1_VARIANT=slot_ablation bash baselines/run_yuexin_semanticset_smoke.sh
+```
+
+两组沿用相同的场景配置、worker seed、训练步数和超参。对照组只在 RSSM 动作输入附加
+槽位 one-hot，仍使用同一 Set-Actor 和 `semantic_v2`。先对照 `result.json` 的
+`new_updates`、`gnn_parameter_update_l2` 和 `checkpoint_status.json` 的最终保存记录，
+再用同一份 `semantic_v2` Dev 评估集比较任务完成率和折扣回报。短跑用于确认链路
+和初步差异，单 seed 的训练回报不足以支持性能结论。
+
+Dev 启动器仍校验保留集哈希、回合文件和训练排除规则。旧 Dev 数据可用于训练排除
+审计，闭环评分继续要求观测 ABI 一致。训练 manifest 会把这种用途记为
+`exclusion_audit_only`。设置 `C3_LAUNCH=plan` 可以只看完整命令。
+
+对两帧已生成的 M2 v2 条件 Replay 和各自的 JSON sidecar，运行以下只读检查。
+
+```bash
+PYTHONPATH=graph_scorer python3 graph_scorer/scripts/audit_c3_feasibility_replay.py \
+  /path/to/step_before.npz /path/to/step_after.npz
+```
+
+输出分别统计 `0→1`、`1→0`、未知变已知和匹配实体数。当前 Dev 训练入口没有消费
+M2 条件张量，M2 先验收标签和对齐质量。已有的候选回执 JSONL 需要经过证据适配才能
+生成这里使用的 M2 Replay。
+
 ## 5. 当前方法边界
 
 运行以下命令查看机器可读状态：

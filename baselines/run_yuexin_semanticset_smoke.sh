@@ -4,10 +4,11 @@ set -euo pipefail
 repo_root=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 learner_python=${C3_LEARNER_PYTHON:-/home/aslam/anaconda3/envs/c3-dreamer/bin/python}
 
-exec "$learner_python" "$repo_root/baselines/run_yuexin_experiment.py" run \
+exec "$learner_python" "$repo_root/baselines/run_yuexin_experiment.py" "${C3_LAUNCH:-run}" \
   --method dreamerv3_graph \
   --phase smoke \
   --suite dev \
+  --m1-variant "${C3_M1_VARIANT:-semantic}" \
   --seed "${C3_SEED:-20261208}" \
   --steps "${C3_SMOKE_STEPS:-2000}" \
   --learner-python "$learner_python" \
