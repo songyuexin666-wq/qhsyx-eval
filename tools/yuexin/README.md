@@ -91,9 +91,33 @@ yuexin_<phase>_<method>_<suite>_s<seed>_b<steps>_<git7>_<北京时间>
 
 - 当前可做 Dev 烟测：`ppo`、`mappo_legacy`、`modelfree_legacy`、
   `dreamerv3_graph`。
+- `priority` 使用 `--stage eval --eval-spec` 评估，规则策略不加载 checkpoint。
 - `ppo_bc_same_teacher` 仍是固定 64×64 的 pilot，必须显式提供 `--teacher`，
   不能作为正式主表结果。
-- `priority`、`mappo_bc`、`m2_blackbox`、`lift_nsr` 当前 fail-closed。
-- 所有 `formal` 请求在 Gate 1 冻结与 Suite-A/B 正式移交前均拒绝执行；不能用
-  Dev 烟测结果替代 3-seed 正式实验。
+- `mappo_bc`、`m2_blackbox`、`lift_nsr` 仍等待真实训练后端。
+
+## 6. 冻结后生成正式计划
+
+正式训练支持 `ppo`、`dreamerv3_graph`，正式闭环评估支持这两个方法和
+`priority`。由评估负责人交付协议 JSON 及其独立 SHA-256，协议包含以下字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `schema` | `yuexin_formal_protocol_v1` |
+| `frozen_tag`、`frozen_commit` | Gate 1 标签 `v2.1-nsr-frozen` 和目标完整提交 |
+| `candidate_abi` | `semantic_v2`，训练和评估 worker spec 都要显式声明 |
+| `training_seeds`、`training_steps` | 3 个不同 seed 和每次实际环境决策预算。两个并行 worker 使用偶数步数 |
+| `train_worker_spec_sha256`、`dev_manifest_sha256` | 同一训练配置以及 Dreamer 训练使用的 Dev manifest 字节哈希 |
+| `evaluation_gamma` | 统一报告使用的每决策段折扣 |
+| `suites` | `suite_a`、`suite_b` 各自绑定 `manifest_sha256`、`worker_spec_sha256`、`episodes`、`max_segments` |
+
+生成正式训练计划时传 `--phase formal --stage train --suite suite_ab`、冻结标签、
+协议路径及哈希、训练 spec、相应 seed 和步数。Dreamer 的 `--holdout` 指向协议绑定
+的 Dev，训练计划不会打开 Suite-A/B 的回合文件。入口仅在训练结果与预算一致时写入
+`training_receipt.json`，并记录确切 checkpoint 路径和 SHA-256。
+
+正式评估改用 `--stage eval --suite suite_a` 或 `suite_b`，`--holdout` 指向对应套件，
+另传其 `--eval-spec`。模型评估传入训练凭据里的 `--checkpoint` 和
+`--checkpoint-sha256`，Dreamer 指向具体 `RUN/ckpt/ID/agent.pkl`。同一套件只评估
+协议给定的全部回合，初始观测与冻结轨迹不符时拒绝出结果。Priority 无须模型文件。
 

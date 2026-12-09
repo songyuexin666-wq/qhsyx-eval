@@ -218,10 +218,30 @@ def policy_forward(params, context, valid):
 
 
 def plan_features(observation, plans, width):
+    if 'candidate_valid' in observation:
+        from c3_semantic_set import semantic_descriptor_numpy
+        context = semantic_descriptor_numpy(observation)
+        if context.shape != (plans, width):
+            raise ValueError('semantic candidate descriptor does not match checkpoint shape')
+        return context, np.asarray(observation['candidate_valid'], np.float32)
     context = np.asarray(observation['candidatecontext'], np.float32).reshape(
         plans, width)
     valid = (np.asarray(observation['candidatevalid']) > .5).astype(np.float32)
     return context, valid
+
+
+def candidate_dimensions(spaces):
+    if 'candidate_valid' in spaces:
+        from c3_semantic_set import VALUE_GROUPS
+        plans = spaces['candidate_valid'].shape[0]
+        width = 1 + sum(3 * math.prod(spaces[value].shape[1:])
+                        for value, _, _ in VALUE_GROUPS)
+        return plans, width
+    plans = spaces['candidatevalid'].shape[0]
+    width, remainder = divmod(math.prod(spaces['candidatecontext'].shape), plans)
+    if remainder:
+        raise ValueError('candidatecontext is not a multiple of the plan count')
+    return plans, width
 
 
 def choose_action(probs, valid, rng, greedy):
@@ -375,6 +395,8 @@ def train(args):
     logdir = Path(args.logdir).resolve()
     logdir.mkdir(parents=True, exist_ok=True)
     spec = json.loads(Path(args.worker_spec).read_text())
+    if getattr(args, 'environment_seed', None) is not None:
+        spec['kwargs']['seed'] = args.environment_seed
     if not args.fake_workers and spec.get('qualification') not in (
             'habitat_observed_exploration', 'contract_test_only'):
         raise ValueError('worker spec must explicitly identify its qualification')
@@ -388,11 +410,7 @@ def train(args):
             if (not same_spaces(worker.obs_space, env.obs_space)
                     or not same_spaces(worker.act_space, env.act_space)):
                 raise ValueError('parallel workers must share observation/action spaces')
-        plans = int(env.obs_space['candidatevalid'].shape[0])
-        context_size = int(np.prod(env.obs_space['candidatecontext'].shape))
-        if context_size % plans:
-            raise ValueError('candidatecontext is not a multiple of the plan count')
-        width = context_size // plans
+        plans, width = candidate_dimensions(env.obs_space)
         meta = dict(algorithm='ppo_clip_attention', plans=plans,
                     width=width, hidden=args.hidden, seed=args.seed,
                     gamma=args.gamma, ent_coef=args.ent_coef, lr=args.lr,
@@ -549,7 +567,7 @@ def train(args):
 
 def evaluate(args):
     """Closed-loop frozen-holdout scoring, aligned with evaluate_c3_policy."""
-    from evaluate_c3_policy import observation_sha256
+    from evaluate_c3_policy import observation_sha256, verify_episode_start
     from evaluate_c3_world_model import verify_dataset
 
     output = args.eval_out.resolve()
@@ -561,15 +579,24 @@ def evaluate(args):
             or not frozen.get('training_replay_excluded')
             or file_sha256(args.eval_spec) != frozen['worker_spec_sha256']):
         raise ValueError('holdout spec or manifest mismatch')
+    if args.checkpoint_sha256 and (frozen.get('independence') or {}).get('status') != 'verified':
+        raise ValueError('dataset has no verified independent holdout audit')
     expected = frozen['episodes'][args.start_index:args.start_index + args.eval_episodes]
     if len(expected) != args.eval_episodes:
         raise ValueError('requested more episodes than the fixed holdout contains')
-    checkpoint_path, payload = load_checkpoint(args.ckpt)
+    checkpoint_path = resolve_checkpoint_path(args.ckpt)
+    checkpoint_sha = file_sha256(checkpoint_path)
+    if args.checkpoint_sha256 and checkpoint_sha != args.checkpoint_sha256:
+        raise ValueError('checkpoint digest differs from the declared run')
+    _, payload = load_checkpoint(checkpoint_path)
+    if file_sha256(checkpoint_path) != checkpoint_sha:
+        raise ValueError('checkpoint changed during loading')
     params, meta = payload['params'], payload['meta']
     rng = np.random.default_rng(int(meta.get('seed', 0)) + 99991)
     spec = json.loads(args.eval_spec.read_text())
     # One worker on gpu offset 0, mirroring evaluate_c3_policy.py.
-    spec = worker_specs(spec, 1, 1, 0, output_root=output / 'habitat')[0]
+    spec = worker_specs(spec, 1, 1, args.worker_gpu_offset,
+                        output_root=output / 'habitat')[0]
     worker = WorkerEnv(str(args.worker_python), spec,
                        timeout=args.worker_timeout, threads=1)
     try:
@@ -579,8 +606,7 @@ def evaluate(args):
             if not key.startswith('log/')}
         if actual_spaces != frozen['observation_spaces']:
             raise ValueError('holdout observation spaces differ from the frozen ABI')
-        plans = int(worker.obs_space['candidatevalid'].shape[0])
-        width = int(np.prod(worker.obs_space['candidatecontext'].shape)) // plans
+        plans, width = candidate_dimensions(worker.obs_space)
         if int(meta.get('plans', plans)) != plans or int(meta.get('width', width)) != width:
             raise ValueError('checkpoint network does not match the holdout ABI')
         # Reset-only skips reproduce the collector's scene/variant/seed schedule.
@@ -599,18 +625,23 @@ def evaluate(args):
             if actual != wanted:
                 raise ValueError(f'holdout episode {index} changed: {actual} != {wanted}')
             start_hash = observation_sha256(observation, actual_spaces)
+            if args.checkpoint_sha256:
+                verify_episode_start(args.eval_dataset, reference, actual_spaces, start_hash)
             with (output / 'episode_starts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(index=index, scene_id=actual[0],
                     episode_seed=actual[2], observation_sha256=start_hash)) + '\n')
             total_reward = 0.0
+            discounted_return = 0.0
             steps = 0
+            decision_times = []
             for segment in range(args.max_segments):
+                started = time.perf_counter()
                 context, valid = plan_features(observation, plans, width)
                 probs, _ = policy_forward(params, jnp.asarray(context[None]),
                                           jnp.asarray(valid[None]))
                 slot = choose_action(np.asarray(probs)[0], valid, rng, greedy=True)
-                valid_row = np.asarray(observation['candidatevalid']) > .5
-                if valid_row.any() and not valid_row[slot]:
+                decision_times.append((time.perf_counter() - started) * 1000)
+                if not valid[slot]:
                     raise ValueError(f'policy selected invalid plan {slot}')
                 with (output / 'actions.jsonl').open('a') as stream:
                     stream.write(json.dumps(dict(index=index,
@@ -632,7 +663,9 @@ def evaluate(args):
                     (output / 'failure.json').write_text(
                         json.dumps(failure, indent=2, ensure_ascii=False) + '\n')
                     raise
-                total_reward += float(observation['reward'])
+                reward = float(observation['reward'])
+                total_reward += reward
+                discounted_return += args.eval_gamma ** steps * reward
                 steps += 1
                 if bool(observation['is_last']):
                     break
@@ -654,6 +687,12 @@ def evaluate(args):
                        task_failed=bool(sum(v['raw']['task_failure']
                                             for v in current)),
                        return_=total_reward,
+                       discounted_return=discounted_return,
+                       gamma=args.eval_gamma,
+                       simulated_time_s=sum(v['raw']['time_s'] for v in current),
+                       collision_count=sum(v['raw']['collision_count'] for v in current),
+                       energy_wh=sum(v['raw']['energy_wh'] for v in current),
+                       decision_latency_p95_ms=float(np.percentile(decision_times, 95)),
                        coverage_fraction=last['coverage_fraction'],
                        minimum_floor_coverage_fraction=(
                            last['minimum_floor_coverage_fraction']),
@@ -668,12 +707,12 @@ def evaluate(args):
                 stream.write(json.dumps(row, ensure_ascii=False) + '\n')
             print(json.dumps(row, ensure_ascii=False), flush=True)
         report = dict(schema='c3_frozen_closedloop_report',
-                      method='baseline_modelfree',
+                      method='ppo',
                       action_selection='argmax',
                       policy_platform='cpu',
                       policy_impl_sha256=file_sha256(Path(__file__).resolve()),
                       checkpoint_id=checkpoint_path.stem,
-                      checkpoint_agent_sha256=file_sha256(checkpoint_path),
+                      checkpoint_agent_sha256=checkpoint_sha,
                       algorithm=str(meta.get('algorithm',
                                              'ppo_clip_attention')),
                       frozen_sha256=frozen['frozen_sha256'],
@@ -685,6 +724,8 @@ def evaluate(args):
                       mean_minimum_floor_coverage_fraction=float(np.mean([
                           v['minimum_floor_coverage_fraction'] for v in episodes])),
                       mean_return=float(np.mean([v['return_'] for v in episodes])),
+                      mean_discounted_return=float(np.mean(
+                          [v['discounted_return'] for v in episodes])),
                       failure_reasons=dict(Counter(v['failure_reason']
                                                    for v in episodes if v['failure_reason'])),
                       episodes=episodes)
@@ -703,6 +744,7 @@ def main():
                         help='cumulative environment steps across all workers')
     parser.add_argument('--envs', type=int, default=3)
     parser.add_argument('--seed', type=int, default=20260922)
+    parser.add_argument('--environment-seed', type=int)
     parser.add_argument('--lr', type=float, default=3e-4)
     parser.add_argument('--gamma', type=float, default=0.99,
                         help='discount per decision segment')
@@ -729,6 +771,8 @@ def main():
                         help='checkpoint pickle or directory holding latest')
     parser.add_argument('--eval-out', type=Path)
     parser.add_argument('--eval-episodes', type=int, default=10)
+    parser.add_argument('--eval-gamma', type=float, default=1 - 1 / 333)
+    parser.add_argument('--checkpoint-sha256')
     parser.add_argument('--eval-spec', type=Path, default=DEFAULT_EVAL_SPEC)
     parser.add_argument('--eval-dataset', type=Path, default=DEFAULT_EVAL_DATASET)
     parser.add_argument('--start-index', type=int, default=0)
@@ -739,8 +783,8 @@ def main():
             parser.error('--eval-only requires --ckpt and --eval-out')
         if min(args.eval_episodes, args.max_segments, args.worker_timeout) < 1:
             parser.error('evaluation episode, segment and timeout counts must be positive')
-        if args.start_index < 0:
-            parser.error('start index must be nonnegative')
+        if min(args.start_index, args.worker_gpu_offset) < 0 or not 0 < args.eval_gamma <= 1:
+            parser.error('invalid start index, worker GPU offset, or evaluation discount')
         evaluate(args)
         return
     if args.logdir is None:

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import numpy as np
 
@@ -32,6 +33,16 @@ def observation_sha256(observation, keys):
         digest.update(json.dumps(value.shape).encode() + b'\0')
         digest.update(value.tobytes())
     return digest.hexdigest()
+
+
+def verify_episode_start(dataset, reference, spaces, actual_hash):
+    path = (dataset / reference['file']).resolve()
+    if dataset.resolve() not in path.parents:
+        raise ValueError('frozen episode path escapes the dataset')
+    with np.load(path, allow_pickle=False) as episode:
+        expected = {key: episode[f'obs__{key}'][0] for key in spaces}
+    if observation_sha256(expected, spaces) != actual_hash:
+        raise ValueError('initial observation differs from the frozen trajectory')
 
 
 def observed_candidate_audit(observation):
@@ -77,10 +88,20 @@ def observed_candidate_audit(observation):
                 call_slots=call, select_slots=select)
 
 
-def make_agent(run, output, worker, action_selection, policy_platform):
+def resolve_actor_checkpoint(run, checkpoint_id=None):
+    checkpoint_id = checkpoint_id or (run / 'ckpt/latest').read_text().strip()
+    if not checkpoint_id or Path(checkpoint_id).name != checkpoint_id or checkpoint_id in {'.', '..'}:
+        raise ValueError('invalid checkpoint ID')
+    directory = run / 'ckpt' / checkpoint_id
+    return directory, file_sha256(directory / 'agent.pkl'), file_sha256(run / 'config.yaml')
+
+
+def make_agent(run, output, worker, action_selection, policy_platform, checkpoint_binding=None):
     import elements
     import c3_dreamerv3_graph_agent as agent_module
 
+    checkpoint_dir, checkpoint_sha256, config_sha256 = (
+        resolve_actor_checkpoint(run) if checkpoint_binding is None else checkpoint_binding)
 
     obs_space = {key: value for key, value in worker.obs_space.items()
                  if not key.startswith('log/')}
@@ -90,6 +111,8 @@ def make_agent(run, output, worker, action_selection, policy_platform):
         logdir=str(output),
         **{'jax.platform': policy_platform, 'jax.prealloc': False,
            'jax.profiler': False})
+    if file_sha256(run / 'config.yaml') != config_sha256:
+        raise ValueError('actor config changed during loading')
     nested = dict(config)
     nested['jax'] = dict(config.jax)
     nested['jax']['precompile'] = False
@@ -107,9 +130,9 @@ def make_agent(run, output, worker, action_selection, policy_platform):
         report_length=config.report_length, replica=0, replicas=1))
     checkpoint = elements.Checkpoint(elements.Path(str(run / 'ckpt')))
     checkpoint.agent = agent
-    if not checkpoint.exists():
-        raise FileNotFoundError(f'checkpoint missing: {run / "ckpt"}')
-    checkpoint.load(keys=['agent'])
+    checkpoint.load(path=str(checkpoint_dir), keys=['agent'])
+    if file_sha256(checkpoint_dir / 'agent.pkl') != checkpoint_sha256:
+        raise ValueError('actor checkpoint changed during loading')
     return agent, obs_space, file_sha256(Path(agent_module.__file__))
 
 
@@ -120,7 +143,18 @@ def evaluate(args):
     if output.exists() and any(output.iterdir()):
         raise FileExistsError(f'evaluation output must be new and empty: {output}')
     output.mkdir(parents=True, exist_ok=True)
-    run = args.run.resolve()
+    if args.method == 'actor' and args.run is None:
+        raise ValueError('actor evaluation requires --run')
+    run = args.run.resolve() if args.method == 'actor' else None
+    checkpoint_id = checkpoint_sha256 = config_sha256 = checkpoint_dir = None
+    if run is not None:
+        checkpoint_dir, checkpoint_sha256, config_sha256 = resolve_actor_checkpoint(
+            run, args.checkpoint_id)
+        checkpoint_id = checkpoint_dir.name
+        if args.checkpoint_sha256 and checkpoint_sha256 != args.checkpoint_sha256:
+            raise ValueError('checkpoint digest differs from the declared run')
+        if args.config_sha256 and config_sha256 != args.config_sha256:
+            raise ValueError('config digest differs from the declared run')
     _, frozen = verify_dataset(args.dataset)
     if (args.require_independent and
             (frozen.get('independence') or {}).get('status') != 'verified'):
@@ -154,7 +188,7 @@ def evaluate(args):
             sys.path.insert(0, str(upstream))
             agent, obs_space, agent_source_sha256 = make_agent(
                 run, output, worker, args.action_selection,
-                args.policy_platform)
+                args.policy_platform, (checkpoint_dir, checkpoint_sha256, config_sha256))
         reward_path = output / 'habitat' / 'worker_000' / 'segment_rewards.jsonl'
         reward_rows_seen = 0
         episodes = []
@@ -168,13 +202,18 @@ def evaluate(args):
             if actual != wanted:
                 raise ValueError(f'holdout episode {index} changed: {actual} != {wanted}')
             start_hash = observation_sha256(observation, actual_spaces)
+            if args.require_independent:
+                verify_episode_start(args.dataset, reference, actual_spaces, start_hash)
             with (output / 'episode_starts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(index=index, scene_id=actual[0],
                     episode_seed=actual[2], observation_sha256=start_hash)) + '\n')
             carry = agent.init_policy(1) if agent is not None else None
             total_reward = 0.0
+            discounted_return = 0.0
             steps = 0
+            decision_times = []
             for step in range(args.max_segments):
+                started = time.perf_counter()
                 if agent is None:
                     slot = choose_observed_plan(observation, step, 1,
                                                 int(frozen['seed']) + index)
@@ -184,6 +223,7 @@ def evaluate(args):
                     mode = 'eval' if args.action_selection == 'greedy' else 'train'
                     carry, action, policy_out = agent.policy(carry, batch, mode=mode)
                     slot = int(np.asarray(action['plan'])[0])
+                decision_times.append((time.perf_counter() - started) * 1000)
                 if agent is not None and any(bool(np.asarray(policy_out.get(key, False)).any())
                         for key in ('log/empty_candidates', 'log/unresolved_semantic_tie')):
                     raise ValueError('semantic policy has no unique valid physical selection')
@@ -230,7 +270,9 @@ def evaluate(args):
                     (output / 'failure.json').write_text(
                         json.dumps(failure, indent=2, ensure_ascii=False) + '\n')
                     raise
-                total_reward += float(observation['reward'])
+                reward = float(observation['reward'])
+                total_reward += reward
+                discounted_return += args.gamma ** steps * reward
                 steps += 1
                 if bool(observation['is_last']):
                     break
@@ -251,6 +293,12 @@ def evaluate(args):
                        task_failed=bool(sum(v['raw']['task_failure']
                                             for v in current)),
                        return_=total_reward,
+                       discounted_return=discounted_return,
+                       gamma=args.gamma,
+                       simulated_time_s=sum(v['raw']['time_s'] for v in current),
+                       collision_count=sum(v['raw']['collision_count'] for v in current),
+                       energy_wh=sum(v['raw']['energy_wh'] for v in current),
+                       decision_latency_p95_ms=float(np.percentile(decision_times, 95)),
                        coverage_fraction=last['coverage_fraction'],
                        minimum_floor_coverage_fraction=(
                            last['minimum_floor_coverage_fraction']),
@@ -264,7 +312,6 @@ def evaluate(args):
             with (output / 'episodes.jsonl').open('a') as stream:
                 stream.write(json.dumps(row, ensure_ascii=False) + '\n')
             print(json.dumps(row, ensure_ascii=False), flush=True)
-        checkpoint_id = (run / 'ckpt/latest').read_text().strip()
         report = dict(schema='c3_frozen_closedloop_report', method=args.method,
                       action_selection=(args.action_selection if agent is not None
                                         else 'priority'),
@@ -272,8 +319,8 @@ def evaluate(args):
                                        else None),
                       policy_impl_sha256=agent_source_sha256,
                       checkpoint_id=checkpoint_id,
-                      checkpoint_agent_sha256=file_sha256(
-                          run / 'ckpt' / checkpoint_id / 'agent.pkl'),
+                      checkpoint_agent_sha256=checkpoint_sha256,
+                      config_sha256=config_sha256,
                       frozen_sha256=frozen['frozen_sha256'],
                       independence=frozen.get('independence'),
                       episode_count=len(episodes),
@@ -284,6 +331,8 @@ def evaluate(args):
                       mean_minimum_floor_coverage_fraction=float(np.mean([
                           v['minimum_floor_coverage_fraction'] for v in episodes])),
                       mean_return=float(np.mean([v['return_'] for v in episodes])),
+                      mean_discounted_return=float(np.mean(
+                          [v['discounted_return'] for v in episodes])),
                       failure_reasons=dict(Counter(v['failure_reason']
                                                    for v in episodes if v['failure_reason'])),
                       episodes=episodes)
@@ -296,11 +345,15 @@ def evaluate(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run', type=Path, required=True)
+    parser.add_argument('--run', type=Path)
+    parser.add_argument('--checkpoint-id')
+    parser.add_argument('--checkpoint-sha256')
+    parser.add_argument('--config-sha256')
     parser.add_argument('--dataset', type=Path, required=True)
     parser.add_argument('--worker-spec', type=Path, required=True)
     parser.add_argument('--worker-python', type=Path, required=True)
-    parser.add_argument('--upstream', type=Path, required=True)
+    parser.add_argument('--upstream', type=Path,
+                        default=Path(__file__).resolve().parents[2] / 'third_party/dreamerv3')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--method', choices=('actor', 'priority'), default='actor')
     parser.add_argument('--action-selection', choices=('sampled', 'greedy'),
@@ -310,6 +363,8 @@ def main():
     parser.add_argument('--start-index', type=int, default=0)
     parser.add_argument('--episodes', type=int, default=10)
     parser.add_argument('--max-segments', type=int, default=64)
+    parser.add_argument('--gamma', type=float, default=1 - 1 / 333,
+                        help='discount per decision segment for reported Return')
     parser.add_argument('--worker-timeout', type=int, default=900)
     parser.add_argument('--worker-gpu-offset', type=int, default=0,
                         help='place Habitat on another allocated GPU while the policy uses GPU 0')
@@ -317,7 +372,8 @@ def main():
                         help='reject a holdout without the SHA-256 independence audit')
     args = parser.parse_args()
     if (min(args.episodes, args.max_segments, args.worker_timeout) < 1
-            or min(args.start_index, args.worker_gpu_offset) < 0):
+            or min(args.start_index, args.worker_gpu_offset) < 0
+            or not 0. < args.gamma <= 1.):
         parser.error('episodes, max-segments and worker-timeout must be positive')
     evaluate(args)
 

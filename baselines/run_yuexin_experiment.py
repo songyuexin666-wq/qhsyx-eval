@@ -15,6 +15,7 @@ import subprocess
 import sys
 from typing import Iterable
 
+from formal_protocol import load_protocol, record_training_completion
 from policy_adapter import (
     DEFAULT_DEV_HOLDOUT,
     DEFAULT_LEARNER_PYTHON,
@@ -38,12 +39,10 @@ def repo_root() -> Path:
 
 
 def tracked_tree_is_clean(root: Path) -> bool:
-    unstaged = subprocess.run(
-        ("git", "-C", str(root), "diff", "--quiet"), check=False).returncode
-    staged = subprocess.run(
-        ("git", "-C", str(root), "diff", "--cached", "--quiet"),
-        check=False).returncode
-    return unstaged == 0 and staged == 0
+    paths = ("--", ".", ":(exclude,glob)Coding/**/session.md")
+    git = ("git", "-C", str(root), "diff", "--quiet")
+    return all(subprocess.run((*git, *option, *paths), check=False).returncode == 0
+               for option in ((), ("--cached",)))
 
 
 def request_from_args(args: argparse.Namespace) -> ExperimentRequest:
@@ -60,6 +59,12 @@ def request_from_args(args: argparse.Namespace) -> ExperimentRequest:
         output_root=args.output_root,
         teacher=args.teacher,
         frozen_tag=args.frozen_tag,
+        stage=args.stage,
+        eval_spec=args.eval_spec,
+        protocol=args.protocol,
+        protocol_sha256=args.protocol_sha256,
+        checkpoint=args.checkpoint,
+        checkpoint_sha256=args.checkpoint_sha256,
     )
 
 
@@ -76,25 +81,40 @@ def add_plan_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--teacher", type=Path)
     parser.add_argument("--frozen-tag")
+    parser.add_argument("--stage", choices=("train", "eval"), default="train")
+    parser.add_argument("--eval-spec", type=Path)
+    parser.add_argument("--protocol", type=Path)
+    parser.add_argument("--protocol-sha256")
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--checkpoint-sha256")
 
 
 def verify_run_preconditions(plan) -> None:
     if not tracked_tree_is_clean(plan.repo_root):
         raise RuntimeError("存在未提交的 tracked 代码改动，拒绝训练；请先审查并提交。")
+    head = subprocess.check_output(
+        ("git", "-C", str(plan.repo_root), "rev-parse", "HEAD"), text=True).strip()
+    if head != plan.git_sha:
+        raise RuntimeError("当前 HEAD 与运行计划不一致。")
     required: Iterable[Path] = (
         plan.request.learner_python,
         plan.request.worker_python,
         plan.request.worker_spec,
     )
-    if plan.request.method == "dreamerv3_graph":
+    if plan.request.method == "dreamerv3_graph" or plan.request.stage == "eval":
         required = (*required, plan.request.holdout / "manifest.json")
+    if plan.request.eval_spec is not None:
+        required = (*required, plan.request.eval_spec)
+    if plan.formal_binding is not None:
+        if load_protocol(plan.request, plan.repo_root, plan.git_sha) != plan.formal_binding:
+            raise ValueError("正式输入从计划生成后发生变化。")
     if plan.request.teacher is not None:
         required = (*required, plan.request.teacher / "manifest.json")
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise FileNotFoundError("缺少必需文件：" + "、".join(missing))
-    allowed_output_root = Path("/home/aslam/c3/outputs_ijcai2027").absolute()
-    absolute_run_dir = plan.run_dir.absolute()
+    allowed_output_root = Path("/home/aslam/c3/outputs_ijcai2027").resolve()
+    absolute_run_dir = plan.run_dir.resolve()
     if allowed_output_root not in (absolute_run_dir, *absolute_run_dir.parents):
         raise RuntimeError("实验输出必须位于 /home/aslam/c3/outputs_ijcai2027/。")
     if plan.run_dir.exists():
@@ -180,6 +200,13 @@ def run(plan) -> int:
             dict(base_row, updated_at=datetime.now(BEIJING).isoformat(),
                  status="interrupted", returncode=""))
         raise
+    if returncode == 0 and plan.formal_binding is not None and plan.request.stage == "train":
+        try:
+            record_training_completion(plan)
+        except (OSError, ValueError) as error:
+            returncode = 1
+            (plan.run_dir / "verification_error.txt").write_text(f"{error}\n", encoding="utf-8")
+            print(str(error), file=sys.stderr)
     status = "completed" if returncode == 0 else "failed"
     append_registry(
         plan.request.output_root,

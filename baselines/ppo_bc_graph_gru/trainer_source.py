@@ -160,6 +160,8 @@ def pack(rows, length, initial_hidden):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--spec', type=Path, required=True)
+    p.add_argument('--worker-python', default='/home/aslam/c3/bin/c3-habitat-python')
+    p.add_argument('--worker-gpu-offset', type=int, default=1)
     p.add_argument('--teacher', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--steps', type=int, default=256)
@@ -173,7 +175,8 @@ def main():
     p.add_argument('--hidden', type=int, default=256)
     p.add_argument('--synthetic', action='store_true', help='gradient plumbing only; never a Habitat score')
     a = p.parse_args()
-    if min(a.steps, a.rollout, a.epochs, a.units, a.hidden) < 1 or a.bc_scale <= 0 or a.bc_warmup < 0:
+    if (min(a.steps, a.rollout, a.epochs, a.units, a.hidden) < 1
+            or a.bc_scale <= 0 or min(a.bc_warmup, a.worker_gpu_offset) < 0):
         raise ValueError('invalid training parameters')
     a.output.mkdir(parents=True, exist_ok=False)
     manifest, teachers, validation = load_teachers(a.teacher)
@@ -267,8 +270,8 @@ def main():
             spec=json.loads(a.spec.read_text())
             spec['kwargs']['seed']=a.seed
             spec['kwargs']['episode_segments']=64
-            item=worker_specs(spec,1,1,1,output_root=a.output/'habitat')[0]
-            worker=WorkerEnv('/home/aslam/c3/bin/c3-habitat-python',item,threads=1,timeout=900)
+            item=worker_specs(spec,1,1,a.worker_gpu_offset,output_root=a.output/'habitat')[0]
+            worker=WorkerEnv(a.worker_python,item,threads=1,timeout=900)
             observation=worker.step(dict(reset=True,plan=np.int32(0)))
         else:observation=dict(example,is_first=np.bool_(True))
         h=np.zeros((1,a.hidden),np.float32);pc=np.zeros(64,np.float32);pr=0.;first=True

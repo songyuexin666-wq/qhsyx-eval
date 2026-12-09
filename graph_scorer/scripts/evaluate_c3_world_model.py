@@ -189,6 +189,8 @@ def score(args):
     os.environ['JAX_PLATFORMS'] = args.platform
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
     dataset, manifest = verify_dataset(args.dataset)
+    if args.require_independent and (manifest.get('independence') or {}).get('status') != 'verified':
+        raise ValueError('dataset has no verified independent holdout audit')
     from train_c3_dreamerv3_official import verify_upstream
     upstream = verify_upstream(args.upstream)
     sys.path.insert(0, str(upstream))

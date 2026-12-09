@@ -1000,6 +1000,8 @@ def train(args):
     logdir = Path(args.logdir).resolve()
     logdir.mkdir(parents=True, exist_ok=True)
     spec = json.loads(Path(args.worker_spec).read_text())
+    if getattr(args, 'environment_seed', None) is not None:
+        spec['kwargs']['seed'] = args.environment_seed
     semantic_set = getattr(args, 'actor_type', 'legacy_actor') == 'semantic_set'
     if args.slot_id_ablation and (not semantic_set or args.action_input != 'semantic_action_v2'):
         raise ValueError('slot_id_ablation requires semantic_set + semantic_action_v2')
@@ -1497,6 +1499,8 @@ def main():
         help='skip the final checkpoint write to avoid host-RAM spikes')
     p.add_argument('--worker-timeout', type=int, default=900)
     p.add_argument('--seed', type=int, default=20260909)
+    p.add_argument('--environment-seed', type=int,
+                   help='override training worker seed without changing the frozen spec')
     p.add_argument('--envs', type=int, default=4)
     p.add_argument('--worker-threads', type=int, default=1)
     p.add_argument('--worker-gpus', type=int, default=1)
