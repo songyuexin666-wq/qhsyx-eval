@@ -1223,7 +1223,7 @@ class SemanticSetAgent(GraphAgent):
         from types import SimpleNamespace
         from graph_scorer.c3.world_model.candidate_feasibility import (
             candidate_channel_probability, candidate_condition_mask)
-        logits = self.cond(belief, pool['condition_entity_id'])
+        logits = self.cond(belief, pool.get('condition_query_id', pool['condition_entity_id']))
         mapping = SimpleNamespace(
             row=pool['condition_candidate_row'],
             skill=pool['condition_candidate_skill'],
@@ -1377,6 +1377,8 @@ class SemanticSetAgent(GraphAgent):
         if self.condition_candidate_mask:
             from graph_scorer.c3.world_model.condition_effect_probe import CANDIDATE_KEYS
             extra_keys = (*CANDIDATE_KEYS, 'condition_entity_id')
+            if 'condition_query_id' in obs:
+                extra_keys = (*extra_keys, 'condition_query_id')
         pool = {key: obs[key][:, -keep:].reshape((batch * keep, *obs[key].shape[2:]))
                 for key in (*SET_KEYS, *extra_keys)}
         pool_context = self._action_context(pool)

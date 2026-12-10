@@ -849,6 +849,7 @@ class HabitatObservedProvider:
                             and decision_routes[(robot,control.binding_id)].world_waypoints_xy)
                 for robot in facility['required_occupants']}
             active_checks.append(check('passenger_boarding_routes', all(passenger_routes.values()),
+                                       robot_id=control.robot_id, target_id=control.target_id,
                                        passenger_routes=passenger_routes))
             return all(
                 bool(decision_routes.get((robot,control.binding_id),None)
@@ -1772,6 +1773,10 @@ def make_env(*, output, scene, navmesh, max_plans=64, max_nodes=32,
              candidate_abi='legacy_v1', condition_effect_targets=False,
              condition_shape=(32, 4, 10, 3), **kwargs):
     torch.set_num_threads(int(os.environ.get('OMP_NUM_THREADS','1')))
+    if condition_effect_targets:
+        if kwargs.get('emit_m2_evidence') is False:
+            raise ValueError('condition targets require delivered M2 evidence')
+        kwargs['emit_m2_evidence'] = True
     provider = HabitatObservedProvider(scene=scene,navmesh=navmesh,output=output,
         max_plan_actions=max_plans,**kwargs)
     return ObservedPlanEnv(provider, output=Path(output)/'episodes',

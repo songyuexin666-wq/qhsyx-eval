@@ -16,10 +16,38 @@ def stable_hash(text):
 
 def entity_ids(contexts, shape=CONDITION_SHAPE):
     """Stable per-row entity ids so the head does not learn row positions."""
+    contexts = tuple(contexts)
+    if len(contexts) > shape[0]:
+        raise ValueError("entity roster exceeds capacity")
     ids = np.zeros(shape[0], np.int32)
+    seen = {}
     for index, context in enumerate(contexts):
         key = context["key"] if isinstance(context, dict) else context.key
-        ids[index] = stable_hash(key) % E_TABLE
+        identity = 1 + stable_hash(key) % (2**31 - 2)
+        if identity in seen:
+            raise ValueError("duplicate/colliding entity identity")
+        seen[identity] = key
+        ids[index] = identity
+    return ids
+
+
+def query_ids(contexts, shape=CONDITION_SHAPE):
+    """Portable semantic query IDs; episode-scoped keys still pair transitions."""
+    import json
+    contexts = tuple(contexts)
+    if len(contexts) > shape[0]:
+        raise ValueError('query roster exceeds capacity')
+    ids = np.zeros(shape[0], np.int32)
+    seen = {}
+    for i, context in enumerate(contexts):
+        row = context if isinstance(context, dict) else vars(context)
+        semantic = {k: row[k] for k in ('target_id', 'task_id', 'predicate_id', 'skill')}
+        value = json.dumps(semantic, sort_keys=True, separators=(',', ':'))
+        identity = 1 + stable_hash(value) % (2**31 - 2)
+        if identity in seen and seen[identity] != value:
+            raise ValueError('semantic query identity collision')
+        seen[identity] = value
+        ids[i] = identity
     return ids
 
 
@@ -49,7 +77,23 @@ def pad_targets(labels, mask, shape=CONDITION_SHAPE):
 
 def emit_targets(before_batch, current_batch, supervision,
                  shape=CONDITION_SHAPE):
-    """Return fixed-shape targets for the next-frame conditions."""
+    """Scatter transition labels from source layout into destination layout."""
     if supervision is None:
         return zero_targets(shape)
-    return pad_targets(supervision.labels, supervision.mask, shape)
+    labels = np.zeros(current_batch.arrays['entity_feasibility'].shape, np.float32)
+    mask = np.zeros(labels.shape, bool)
+    old = {c['key']: i for i, c in enumerate(before_batch.audit['contexts'])}
+    old_robots = before_batch.audit['robot_ids']
+    for j, context in enumerate(current_batch.audit['contexts']):
+        i = old.get(context['key'])
+        if i is None or not supervision.matched_entities[i]:
+            continue
+        for rr, robot in enumerate(current_batch.audit['robot_ids']):
+            r = old_robots.index(robot)
+            valid = (supervision.mask[i, r]
+                     & current_batch.arrays['entity_feasibility_known'][j, rr]
+                     & current_batch.arrays['entity_feasibility_applicable'][j, rr]
+                     & current_batch.arrays['entity_feasibility_applicability_known'][j, rr])
+            labels[j, rr] = np.where(valid, supervision.labels[i, r], 0)
+            mask[j, rr] = valid
+    return pad_targets(labels, mask, shape)
