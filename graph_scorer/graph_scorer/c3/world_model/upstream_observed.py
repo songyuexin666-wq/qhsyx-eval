@@ -7,6 +7,7 @@ There is no simulator-state or predicted-Q8 shortcut in this adapter.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import numpy as np
@@ -26,7 +27,9 @@ segment and penalize it. Replay retains the requested slot, never a remapped
 policy action. No future true menu is provided during imagination.
 """
     def __init__(self, provider, *, output, invalid_penalty=1.,
-                 nsr_enabled=False,nsr_entity_capacity=128,kb_enabled=False, **capacities):
+                 nsr_enabled=False, nsr_entity_capacity=128, kb_enabled=False,
+                 condition_effect_targets=False,
+                 condition_shape=(32, 4, 10, 3), **capacities):
         if type(nsr_enabled) is not bool:
             raise ValueError('nsr_enabled must be a boolean')
         if type(nsr_entity_capacity) is not int or nsr_entity_capacity < 1:
@@ -46,12 +49,20 @@ policy action. No future true menu is provided during imagination.
         self.invalid_penalty = float(invalid_penalty)
         if not np.isfinite(self.invalid_penalty) or self.invalid_penalty < 0:
             raise ValueError('invalid penalty')
+        self.condition_effect_targets = bool(condition_effect_targets)
+        self.condition_shape = tuple(int(value) for value in condition_shape)
+        self.condition_batch = None
+        self.condition_step = 0
         self.done = True
         self.boundary = self.decision = self.writer = None
         self.robot_ids = None
 
     def reset(self):
+        if self.writer is not None:
+            self._finalize_condition_manifest()
         self.boundary, self.decision = self.provider.reset()
+        self.condition_batch = None
+        self.condition_step = 0
         ids = tuple(self.boundary.metadata['robot_ids'])
         if self.robot_ids is not None and ids != self.robot_ids:
             raise ValueError('robot identity/order changed between episodes')
@@ -64,12 +75,16 @@ policy action. No future true menu is provided during imagination.
         if self.kb is not None: self.kb.reset(self.boundary.metadata["episode_id"])
         self.nsr_batch = None
         self.candidate_manifest = None
+        self.condition_records = []
+        self.condition_previous_identity = None
         self.done = False
         return self._observation(0., True, False, False, False)
 
     def _observation(self, reward, first, last, terminal, invalid):
-        obs = self.encoder(self.boundary, self.decision,kb=self.kb,
-            condition_frame=getattr(self.provider,"nsr_frame",None))
+        obs = self.encoder(self.boundary, self.decision, kb=self.kb,
+            condition_frame=getattr(self.provider, "nsr_frame", None))
+        if self.condition_effect_targets:
+            obs.update(self._condition_targets())
         batch = self.encoder.last_semantic_batch
         manifest = (batch.manifest if batch else
                     dict(abi_version=self.encoder.candidate_abi))
@@ -195,6 +210,92 @@ policy action. No future true menu is provided during imagination.
         self.nsr_batch = batch
         return output
 
+    @staticmethod
+    def _array_sha256(values):
+        digest = hashlib.sha256()
+        for key in sorted(values):
+            array = np.ascontiguousarray(np.asarray(values[key]))
+            digest.update(key.encode('utf-8'))
+            digest.update(str(array.dtype).encode('ascii'))
+            digest.update(str(array.shape).encode('ascii'))
+            digest.update(array.tobytes())
+        return digest.hexdigest()
+
+    def _finalize_condition_manifest(self):
+        if not getattr(self, 'condition_records', None) or self.writer is None:
+            return
+        path = self.writer.directory / 'condition_manifest.jsonl'
+        payload = dict(
+            schema='condition_manifest_v1',
+            episode_id=self.writer.episode_id,
+            steps=len(self.condition_records),
+            records_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            record_sha256=[row['record_sha256'] for row in self.condition_records],
+        )
+        (self.writer.directory / 'condition_manifest.json').write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + '\n',
+            encoding='utf-8')
+        self.condition_records = []
+
+    def _condition_targets(self):
+        from ..planning.feasibility_delivery import delivered_condition_frame
+        from ..planning.feasibility_tensor import tensorize_frame, transition_supervision
+        from .candidate_feasibility import build_candidate_condition_map
+        from .condition_effect_targets import entity_ids, pad_targets, zero_targets
+
+        frame, _ = delivered_condition_frame(
+            self.boundary, self.decision, step=self.condition_step,
+            include_task_goals=True)
+        batch = tensorize_frame(frame)
+        if self.condition_batch is None:
+            target, mask = zero_targets(self.condition_shape)
+        else:
+            supervision = transition_supervision(self.condition_batch, batch)
+            target, mask = pad_targets(
+                supervision.labels, supervision.mask, self.condition_shape)
+        identities = entity_ids(frame.contexts, self.condition_shape)
+        mapping = build_candidate_condition_map(
+            self.decision.plan_menu, frame.contexts,
+            self.boundary.metadata['robot_ids'], self.encoder.max_plans)
+        capacity, robots = mapping.row.shape
+        width = self.condition_shape[1]
+        if robots > width:
+            raise ValueError(
+                f'candidate robot width {robots} exceeds condition width {width}')
+        row = np.full((capacity, width), -1, np.int32)
+        skill = np.full((capacity, width), -1, np.int32)
+        required = np.zeros((capacity, width), bool)
+        row[:, :robots] = mapping.row
+        skill[:, :robots] = mapping.skill
+        required[:, :robots] = mapping.required
+        record = dict(
+            step=self.condition_step,
+            episode_id=self.boundary.metadata['episode_id'],
+            observation_sha256=self.boundary.identity,
+            previous_observation_sha256=self.condition_previous_identity,
+            information_cutoff=self.boundary.metadata.get('information_cutoff'),
+            target_sha256=self._array_sha256({'target': target, 'mask': mask}),
+            entity_id_sha256=self._array_sha256({'entity_id': identities}),
+            candidate_mapping_sha256=self._array_sha256({
+                'row': row, 'skill': skill, 'required': required,
+                'hold_slot': mapping.hold_slot}),
+        )
+        record['record_sha256'] = hashlib.sha256(json.dumps(
+            record, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+        with (self.writer.directory / 'condition_manifest.jsonl').open(
+                'a', encoding='utf-8') as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + '\n')
+        self.condition_records.append(record)
+        self.condition_previous_identity = self.boundary.identity
+        self.condition_batch = batch
+        self.condition_step += 1
+        return {'condition_target': target, 'condition_mask': mask,
+                'condition_entity_id': identities,
+                'condition_candidate_row': row,
+                'condition_candidate_skill': skill,
+                'condition_candidate_required': required,
+                'condition_hold_slot': mapping.hold_slot.astype(bool)}
+
     def step(self, action):
         if bool(action['reset']) or self.done:
             return self.reset()
@@ -251,4 +352,5 @@ policy action. No future true menu is provided during imagination.
         return self._observation(agent_reward, False, self.done, terminal, invalid)
 
     def close(self):
+        self._finalize_condition_manifest()
         self.provider.close()

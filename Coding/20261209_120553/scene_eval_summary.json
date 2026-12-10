@@ -1,0 +1,2778 @@
+{
+  "schema": "nsr_openloop_eval_v1",
+  "date": "2026-12-09",
+  "train": "scene_train_gpu",
+  "train_updates": 300,
+  "training": {
+    "condition_first": 0.7049693822860718,
+    "condition_last": 0.2685734987258911,
+    "delta_first": 0.10513996630907059,
+    "delta_last": 0.013966236636042595
+  },
+  "sets": {
+    "all": {
+      "episodes": 8,
+      "steps": 25,
+      "horizons": {
+        "1": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": 0.7172069836503431,
+                "brier": 0.3697253687971543,
+                "positives": 1406,
+                "cells": 2069
+              },
+              "posterior": {
+                "ap": 0.7551188240112837,
+                "brier": 0.3433476797519574,
+                "positives": 1406,
+                "cells": 2069
+              },
+              "persistence": {
+                "ap": 0.6414550187890502,
+                "brier": 2.000966650555824,
+                "positives": 1406,
+                "cells": 2069
+              },
+              "train_prior": {
+                "ap": 0.4899077489052101,
+                "brier": 0.22634574193054224,
+                "positives": 1406,
+                "cells": 2069
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.6686747480076544,
+                "brier": 0.36882278138263924,
+                "positives": 1095,
+                "cells": 1738
+              },
+              "posterior": {
+                "ap": 0.7186648452092961,
+                "brier": 0.34237252556445846,
+                "positives": 1095,
+                "cells": 1738
+              },
+              "persistence": {
+                "ap": 0.43793764999457135,
+                "brier": 0.6300345224395857,
+                "positives": 1095,
+                "cells": 1738
+              },
+              "train_prior": {
+                "ap": 0.43793764999457135,
+                "brier": 1.4235323693239201,
+                "positives": 1095,
+                "cells": 1738
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": 0.44129596603504023,
+                "brier": 0.2439433241727601,
+                "positives": 68,
+                "cells": 327
+              },
+              "posterior": {
+                "ap": 0.46656277349730424,
+                "brier": 0.21245630699248888,
+                "positives": 68,
+                "cells": 327
+              },
+              "persistence": {
+                "ap": 0.593223384513931,
+                "brier": 0.8868501529051988,
+                "positives": 68,
+                "cells": 327
+              },
+              "train_prior": {
+                "ap": 0.357349988729355,
+                "brier": 0.1653031129352261,
+                "positives": 68,
+                "cells": 327
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.34034232735912784,
+                "brier": 0.2424476153678941,
+                "positives": 40,
+                "cells": 299
+              },
+              "posterior": {
+                "ap": 0.3726194145903649,
+                "brier": 0.20870386521438516,
+                "positives": 40,
+                "cells": 299
+              },
+              "persistence": {
+                "ap": 0.2939923774398697,
+                "brier": 0.13377926421404682,
+                "positives": 40,
+                "cells": 299
+              },
+              "train_prior": {
+                "ap": 0.2939923774398697,
+                "brier": 0.7336047695215937,
+                "positives": 40,
+                "cells": 299
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.8570292466030238,
+                "brier": 0.22237632828576745,
+                "positives": 4068,
+                "cells": 5838
+              },
+              "posterior": {
+                "ap": 0.8409936025828882,
+                "brier": 0.2247164235335581,
+                "positives": 4068,
+                "cells": 5838
+              },
+              "persistence": {
+                "ap": 0.8915729094794536,
+                "brier": 1.383350462487153,
+                "positives": 4068,
+                "cells": 5838
+              },
+              "train_prior": {
+                "ap": 0.8345037648402597,
+                "brier": 0.2157978438261302,
+                "positives": 4068,
+                "cells": 5838
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.7261300482057356,
+                "brier": 0.24291397346246726,
+                "positives": 1944,
+                "cells": 3684
+              },
+              "posterior": {
+                "ap": 0.718129970530132,
+                "brier": 0.24131243761623472,
+                "positives": 1944,
+                "cells": 3684
+              },
+              "persistence": {
+                "ap": 0.6660553313921098,
+                "brier": 0.5276872964169381,
+                "positives": 1944,
+                "cells": 3684
+              },
+              "train_prior": {
+                "ap": 0.6660553313921098,
+                "brier": 1.6506484760922513,
+                "positives": 1944,
+                "cells": 3684
+              }
+            }
+          }
+        },
+        "5": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": 0.7359340940624801,
+                "brier": 0.3554418204963198,
+                "positives": 1254,
+                "cells": 1891
+              },
+              "posterior": {
+                "ap": 0.7506617223025887,
+                "brier": 0.3304898070551656,
+                "positives": 1254,
+                "cells": 1891
+              },
+              "persistence": {
+                "ap": 0.5484427599097315,
+                "brier": 2.1485986250661027,
+                "positives": 1254,
+                "cells": 1891
+              },
+              "train_prior": {
+                "ap": 0.4650413106139008,
+                "brier": 0.23528210405835223,
+                "positives": 1254,
+                "cells": 1891
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.7217019167191818,
+                "brier": 0.36157692884636095,
+                "positives": 1115,
+                "cells": 1712
+              },
+              "posterior": {
+                "ap": 0.7454776435989495,
+                "brier": 0.3276703341539522,
+                "positives": 1115,
+                "cells": 1712
+              },
+              "persistence": {
+                "ap": 0.451773192196747,
+                "brier": 0.6512850467289719,
+                "positives": 1115,
+                "cells": 1712
+              },
+              "train_prior": {
+                "ap": 0.451773192196747,
+                "brier": 1.2219971796715146,
+                "positives": 1115,
+                "cells": 1712
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": 0.43085841551829385,
+                "brier": 0.23509231832314034,
+                "positives": 60,
+                "cells": 278
+              },
+              "posterior": {
+                "ap": 0.45010032438253,
+                "brier": 0.21775412911785352,
+                "positives": 60,
+                "cells": 278
+              },
+              "persistence": {
+                "ap": 0.5885666896806344,
+                "brier": 0.8525179856115108,
+                "positives": 60,
+                "cells": 278
+              },
+              "train_prior": {
+                "ap": 0.3600874382865022,
+                "brier": 0.17028809255111535,
+                "positives": 60,
+                "cells": 278
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.32842162571056105,
+                "brier": 0.23328201038734145,
+                "positives": 37,
+                "cells": 255
+              },
+              "posterior": {
+                "ap": 0.34190095090069494,
+                "brier": 0.21467094979329202,
+                "positives": 37,
+                "cells": 255
+              },
+              "persistence": {
+                "ap": 0.29621677912268024,
+                "brier": 0.1450980392156863,
+                "positives": 37,
+                "cells": 255
+              },
+              "train_prior": {
+                "ap": 0.29621677912268024,
+                "brier": 0.7830065359477123,
+                "positives": 37,
+                "cells": 255
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.8524610113618473,
+                "brier": 0.23041432874388093,
+                "positives": 3771,
+                "cells": 5265
+              },
+              "posterior": {
+                "ap": 0.8585654835177787,
+                "brier": 0.21877551176455104,
+                "positives": 3771,
+                "cells": 5265
+              },
+              "persistence": {
+                "ap": 0.8803361140044306,
+                "brier": 1.6245014245014244,
+                "positives": 3771,
+                "cells": 5265
+              },
+              "train_prior": {
+                "ap": 0.8492725172048599,
+                "brier": 0.21076737759012645,
+                "positives": 3771,
+                "cells": 5265
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.7693279561195192,
+                "brier": 0.25126756967098773,
+                "positives": 2229,
+                "cells": 3690
+              },
+              "posterior": {
+                "ap": 0.7858557154116923,
+                "brier": 0.23274081621087395,
+                "positives": 2229,
+                "cells": 3690
+              },
+              "persistence": {
+                "ap": 0.7512945114128917,
+                "brier": 0.6040650406504066,
+                "positives": 2229,
+                "cells": 3690
+              },
+              "train_prior": {
+                "ap": 0.7512945114128917,
+                "brier": 1.8653207593739822,
+                "positives": 2229,
+                "cells": 3690
+              }
+            }
+          }
+        },
+        "10": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": 0.6958929945374944,
+                "brier": 0.3303942958834256,
+                "positives": 873,
+                "cells": 1412
+              },
+              "posterior": {
+                "ap": 0.6919716911743962,
+                "brier": 0.3463918482798747,
+                "positives": 873,
+                "cells": 1412
+              },
+              "persistence": {
+                "ap": 0.48526123265080023,
+                "brier": 2.2067988668555243,
+                "positives": 873,
+                "cells": 1412
+              },
+              "train_prior": {
+                "ap": 0.42164974845966063,
+                "brier": 0.25971028878973307,
+                "positives": 873,
+                "cells": 1412
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.6965418790026854,
+                "brier": 0.32907812229013855,
+                "positives": 787,
+                "cells": 1288
+              },
+              "posterior": {
+                "ap": 0.6895136211509787,
+                "brier": 0.3422979244316214,
+                "positives": 787,
+                "cells": 1288
+              },
+              "persistence": {
+                "ap": 0.41321852910811363,
+                "brier": 0.6110248447204969,
+                "positives": 787,
+                "cells": 1288
+              },
+              "train_prior": {
+                "ap": 0.41321852910811363,
+                "brier": 0.6110248447204969,
+                "positives": 787,
+                "cells": 1288
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": 0.46139376908032814,
+                "brier": 0.2544242008256184,
+                "positives": 45,
+                "cells": 203
+              },
+              "posterior": {
+                "ap": 0.4646405295149826,
+                "brier": 0.21804375030564502,
+                "positives": 45,
+                "cells": 203
+              },
+              "persistence": {
+                "ap": 0.5611773643823569,
+                "brier": 0.8620689655172413,
+                "positives": 45,
+                "cells": 203
+              },
+              "train_prior": {
+                "ap": 0.36758027860735176,
+                "brier": 0.17398906642313697,
+                "positives": 45,
+                "cells": 203
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.3483287286712681,
+                "brier": 0.26201771397181384,
+                "positives": 30,
+                "cells": 188
+              },
+              "posterior": {
+                "ap": 0.32845016291779755,
+                "brier": 0.22038784046557522,
+                "positives": 30,
+                "cells": 188
+              },
+              "persistence": {
+                "ap": 0.30719458739584,
+                "brier": 0.1595744680851064,
+                "positives": 30,
+                "cells": 188
+              },
+              "train_prior": {
+                "ap": 0.30719458739584,
+                "brier": 1.4787234042553192,
+                "positives": 30,
+                "cells": 188
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.8475967504382764,
+                "brier": 0.23376659069327543,
+                "positives": 2964,
+                "cells": 4053
+              },
+              "posterior": {
+                "ap": 0.8709884891414708,
+                "brier": 0.22238230790865388,
+                "positives": 2964,
+                "cells": 4053
+              },
+              "persistence": {
+                "ap": 0.8781362877070399,
+                "brier": 1.8564026646928202,
+                "positives": 2964,
+                "cells": 4053
+              },
+              "train_prior": {
+                "ap": 0.8561683817462205,
+                "brier": 0.20686457445936474,
+                "positives": 2964,
+                "cells": 4053
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.7978997277005677,
+                "brier": 0.24108831624996135,
+                "positives": 2001,
+                "cells": 3063
+              },
+              "posterior": {
+                "ap": 0.8245260138448911,
+                "brier": 0.22960204821049227,
+                "positives": 2001,
+                "cells": 3063
+              },
+              "persistence": {
+                "ap": 0.7859979641669553,
+                "brier": 0.653281096963761,
+                "positives": 2001,
+                "cells": 3063
+              },
+              "train_prior": {
+                "ap": 0.7859979641669553,
+                "brier": 2.274434408290105,
+                "positives": 2001,
+                "cells": 3063
+              }
+            }
+          }
+        },
+        "20": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": 0.7831150592625927,
+                "brier": 0.2762130428574412,
+                "positives": 321,
+                "cells": 499
+              },
+              "posterior": {
+                "ap": 0.7618115285474693,
+                "brier": 0.29979914992517587,
+                "positives": 321,
+                "cells": 499
+              },
+              "persistence": {
+                "ap": 0.5307125832713868,
+                "brier": 2.218436873747495,
+                "positives": 321,
+                "cells": 499
+              },
+              "train_prior": {
+                "ap": 0.4437721983398399,
+                "brier": 0.246091566592798,
+                "positives": 321,
+                "cells": 499
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.78178757829479,
+                "brier": 0.27576614679728684,
+                "positives": 316,
+                "cells": 492
+              },
+              "posterior": {
+                "ap": 0.7622922264616357,
+                "brier": 0.29613369423480784,
+                "positives": 316,
+                "cells": 492
+              },
+              "persistence": {
+                "ap": 0.44336585549204877,
+                "brier": 0.6422764227642277,
+                "positives": 316,
+                "cells": 492
+              },
+              "train_prior": {
+                "ap": 0.44336585549204877,
+                "brier": 0.6422764227642277,
+                "positives": 316,
+                "cells": 492
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": 0.6151512402686486,
+                "brier": 0.3073781542585124,
+                "positives": 15,
+                "cells": 59
+              },
+              "posterior": {
+                "ap": 0.48997145600593883,
+                "brier": 0.23429029971433146,
+                "positives": 15,
+                "cells": 59
+              },
+              "persistence": {
+                "ap": 0.37641078353943674,
+                "brier": 1.2372881355932204,
+                "positives": 15,
+                "cells": 59
+              },
+              "train_prior": {
+                "ap": 0.4196903688932865,
+                "brier": 0.19459818749168295,
+                "positives": 15,
+                "cells": 59
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.6151512402686486,
+                "brier": 0.3073781542585124,
+                "positives": 15,
+                "cells": 59
+              },
+              "posterior": {
+                "ap": 0.48997145600593883,
+                "brier": 0.23429029971433146,
+                "positives": 15,
+                "cells": 59
+              },
+              "persistence": {
+                "ap": 0.4196903688932865,
+                "brier": 0.2542372881355932,
+                "positives": 15,
+                "cells": 59
+              },
+              "train_prior": {
+                "ap": 0.4196903688932865,
+                "brier": 0.2542372881355932,
+                "positives": 15,
+                "cells": 59
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.9097231808685866,
+                "brier": 0.2068944347050954,
+                "positives": 1026,
+                "cells": 1344
+              },
+              "posterior": {
+                "ap": 0.8996649481904906,
+                "brier": 0.22626143852967234,
+                "positives": 1026,
+                "cells": 1344
+              },
+              "persistence": {
+                "ap": 0.8344072127928797,
+                "brier": 2.328125,
+                "positives": 1026,
+                "cells": 1344
+              },
+              "train_prior": {
+                "ap": 0.8700316836893084,
+                "brier": 0.1985563012605242,
+                "positives": 1026,
+                "cells": 1344
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.9035134879055812,
+                "brier": 0.20624597031264744,
+                "positives": 942,
+                "cells": 1254
+              },
+              "posterior": {
+                "ap": 0.8919731022852241,
+                "brier": 0.2319541858005282,
+                "positives": 942,
+                "cells": 1254
+              },
+              "persistence": {
+                "ap": 0.857451458928886,
+                "brier": 0.7511961722488039,
+                "positives": 942,
+                "cells": 1254
+              },
+              "train_prior": {
+                "ap": 0.857451458928886,
+                "brier": 0.7511961722488039,
+                "positives": 942,
+                "cells": 1254
+              }
+            }
+          }
+        }
+      }
+    },
+    "apt5": {
+      "episodes": 4,
+      "steps": 25,
+      "horizons": {
+        "1": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": 0.4181856847256783,
+                "brier": 0.30326433563331934,
+                "positives": 319,
+                "cells": 982
+              },
+              "posterior": {
+                "ap": 0.38909827827449633,
+                "brier": 0.3230980170774466,
+                "positives": 319,
+                "cells": 982
+              },
+              "persistence": {
+                "ap": 0.4215255636512375,
+                "brier": 1.1232179226069245,
+                "positives": 319,
+                "cells": 982
+              },
+              "train_prior": {
+                "ap": 0.30006287526433917,
+                "brier": 0.23671099165690832,
+                "positives": 319,
+                "cells": 982
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.3748648303614981,
+                "brier": 0.28652394574343126,
+                "positives": 236,
+                "cells": 879
+              },
+              "posterior": {
+                "ap": 0.3515267163124669,
+                "brier": 0.31060891357000575,
+                "positives": 236,
+                "cells": 879
+              },
+              "persistence": {
+                "ap": 0.24871856774264123,
+                "brier": 0.2684869169510808,
+                "positives": 236,
+                "cells": 879
+              },
+              "train_prior": {
+                "ap": 0.24871856774264123,
+                "brier": 0.7286096990343257,
+                "positives": 236,
+                "cells": 879
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": 0.480905388798578,
+                "brier": 0.3326269459372292,
+                "positives": 68,
+                "cells": 204
+              },
+              "posterior": {
+                "ap": 0.46808186276792596,
+                "brier": 0.3157950071870472,
+                "positives": 68,
+                "cells": 204
+              },
+              "persistence": {
+                "ap": 0.6216856145970443,
+                "brier": 0.9803921568627451,
+                "positives": 68,
+                "cells": 204
+              },
+              "train_prior": {
+                "ap": 0.35734998872935486,
+                "brier": 0.22222222222222227,
+                "positives": 68,
+                "cells": 204
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.38071637576121437,
+                "brier": 0.33076191602017035,
+                "positives": 40,
+                "cells": 176
+              },
+              "posterior": {
+                "ap": 0.3691538422067199,
+                "brier": 0.3115204988817266,
+                "positives": 40,
+                "cells": 176
+              },
+              "persistence": {
+                "ap": 0.2939923774398697,
+                "brier": 0.22727272727272727,
+                "positives": 40,
+                "cells": 176
+              },
+              "train_prior": {
+                "ap": 0.2939923774398697,
+                "brier": 0.6500806885422272,
+                "positives": 40,
+                "cells": 176
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.9344355817810236,
+                "brier": 0.22914246828245705,
+                "positives": 1764,
+                "cells": 2052
+              },
+              "posterior": {
+                "ap": 0.9412010243576496,
+                "brier": 0.2231404550338082,
+                "positives": 1764,
+                "cells": 2052
+              },
+              "persistence": {
+                "ap": 0.9375558565442798,
+                "brier": 1.4663742690058479,
+                "positives": 1764,
+                "cells": 2052
+              },
+              "train_prior": {
+                "ap": 0.8561867623069088,
+                "brier": 0.12111106052328051,
+                "positives": 1764,
+                "cells": 2052
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.8737744233723552,
+                "brier": 0.20941317793334124,
+                "positives": 789,
+                "cells": 1077
+              },
+              "posterior": {
+                "ap": 0.8952801715413803,
+                "brier": 0.20445552540080617,
+                "positives": 789,
+                "cells": 1077
+              },
+              "persistence": {
+                "ap": 0.7427356921832279,
+                "brier": 0.7325905292479109,
+                "positives": 789,
+                "cells": 1077
+              },
+              "train_prior": {
+                "ap": 0.7427356921832279,
+                "brier": 1.840940111420613,
+                "positives": 789,
+                "cells": 1077
+              }
+            }
+          }
+        },
+        "5": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": 0.4618497738069859,
+                "brier": 0.28822183780642757,
+                "positives": 283,
+                "cells": 920
+              },
+              "posterior": {
+                "ap": 0.35444684907534035,
+                "brier": 0.32041832186236696,
+                "positives": 283,
+                "cells": 920
+              },
+              "persistence": {
+                "ap": 0.29177588832473245,
+                "brier": 1.2532608695652174,
+                "positives": 283,
+                "cells": 920
+              },
+              "train_prior": {
+                "ap": 0.2506521485860498,
+                "brier": 0.23521869884839267,
+                "positives": 283,
+                "cells": 920
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.4356444969405299,
+                "brier": 0.2849949513856103,
+                "positives": 242,
+                "cells": 839
+              },
+              "posterior": {
+                "ap": 0.3396646663584596,
+                "brier": 0.31900756667165764,
+                "positives": 242,
+                "cells": 839
+              },
+              "persistence": {
+                "ap": 0.23276954287676116,
+                "brier": 0.28843861740166865,
+                "positives": 242,
+                "cells": 839
+              },
+              "train_prior": {
+                "ap": 0.23276954287676116,
+                "brier": 0.6079493761945398,
+                "positives": 242,
+                "cells": 839
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": 0.4794052719257039,
+                "brier": 0.31943491125240964,
+                "positives": 60,
+                "cells": 180
+              },
+              "posterior": {
+                "ap": 0.4778625863672608,
+                "brier": 0.3069535303477528,
+                "positives": 60,
+                "cells": 180
+              },
+              "persistence": {
+                "ap": 0.6133769495619825,
+                "brier": 0.9277777777777778,
+                "positives": 60,
+                "cells": 180
+              },
+              "train_prior": {
+                "ap": 0.3600874382865022,
+                "brier": 0.22222222222222227,
+                "positives": 60,
+                "cells": 180
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.3675522853164244,
+                "brier": 0.3335679910489357,
+                "positives": 37,
+                "cells": 157
+              },
+              "posterior": {
+                "ap": 0.37443040323346144,
+                "brier": 0.30844927734038735,
+                "positives": 37,
+                "cells": 157
+              },
+              "persistence": {
+                "ap": 0.2962167791226802,
+                "brier": 0.2356687898089172,
+                "positives": 37,
+                "cells": 157
+              },
+              "train_prior": {
+                "ap": 0.2962167791226802,
+                "brier": 0.8315351618354347,
+                "positives": 37,
+                "cells": 157
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.9372579349864174,
+                "brier": 0.25189125143824614,
+                "positives": 1605,
+                "cells": 1845
+              },
+              "posterior": {
+                "ap": 0.9407675137555377,
+                "brier": 0.23227421014835473,
+                "positives": 1605,
+                "cells": 1845
+              },
+              "persistence": {
+                "ap": 0.9334132241927813,
+                "brier": 1.767479674796748,
+                "positives": 1605,
+                "cells": 1845
+              },
+              "train_prior": {
+                "ap": 0.8739991229921753,
+                "brier": 0.114163994148592,
+                "positives": 1605,
+                "cells": 1845
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.8916281488000223,
+                "brier": 0.25348163258376966,
+                "positives": 903,
+                "cells": 1143
+              },
+              "posterior": {
+                "ap": 0.8993821222600242,
+                "brier": 0.23797646499518166,
+                "positives": 903,
+                "cells": 1143
+              },
+              "persistence": {
+                "ap": 0.815495536269869,
+                "brier": 0.7900262467191601,
+                "positives": 903,
+                "cells": 1143
+              },
+              "train_prior": {
+                "ap": 0.815495536269869,
+                "brier": 1.939290791776028,
+                "positives": 903,
+                "cells": 1143
+              }
+            }
+          }
+        },
+        "10": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": 0.3380237164486341,
+                "brier": 0.29993600658712916,
+                "positives": 192,
+                "cells": 731
+              },
+              "posterior": {
+                "ap": 0.32366461991170803,
+                "brier": 0.310363955293117,
+                "positives": 192,
+                "cells": 731
+              },
+              "persistence": {
+                "ap": 0.2786703873021634,
+                "brier": 1.1203830369357046,
+                "positives": 192,
+                "cells": 731
+              },
+              "train_prior": {
+                "ap": 0.2175654762022577,
+                "brier": 0.2313270895659522,
+                "positives": 192,
+                "cells": 731
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.3300894618811143,
+                "brier": 0.29481720066376027,
+                "positives": 161,
+                "cells": 662
+              },
+              "posterior": {
+                "ap": 0.30692756561452983,
+                "brier": 0.3091887748417457,
+                "positives": 161,
+                "cells": 662
+              },
+              "persistence": {
+                "ap": 0.20170743483533352,
+                "brier": 0.243202416918429,
+                "positives": 161,
+                "cells": 662
+              },
+              "train_prior": {
+                "ap": 0.20170743483533352,
+                "brier": 0.243202416918429,
+                "positives": 161,
+                "cells": 662
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": 0.5470320436730153,
+                "brier": 0.3189485131805381,
+                "positives": 45,
+                "cells": 135
+              },
+              "posterior": {
+                "ap": 0.47091617204111225,
+                "brier": 0.3042681246547022,
+                "positives": 45,
+                "cells": 135
+              },
+              "persistence": {
+                "ap": 0.5823889765671951,
+                "brier": 0.9259259259259259,
+                "positives": 45,
+                "cells": 135
+              },
+              "train_prior": {
+                "ap": 0.36758027860735176,
+                "brier": 0.22222222222222224,
+                "positives": 45,
+                "cells": 135
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.484665893352485,
+                "brier": 0.33094120814793476,
+                "positives": 30,
+                "cells": 120
+              },
+              "posterior": {
+                "ap": 0.35021209140040593,
+                "brier": 0.3144992256660592,
+                "positives": 30,
+                "cells": 120
+              },
+              "persistence": {
+                "ap": 0.30719458739584005,
+                "brier": 0.25,
+                "positives": 30,
+                "cells": 120
+              },
+              "train_prior": {
+                "ap": 0.30719458739584005,
+                "brier": 1.75,
+                "positives": 30,
+                "cells": 120
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.935543207790591,
+                "brier": 0.2782302614864155,
+                "positives": 1230,
+                "cells": 1410
+              },
+              "posterior": {
+                "ap": 0.9438283111051773,
+                "brier": 0.23016717329682548,
+                "positives": 1230,
+                "cells": 1410
+              },
+              "persistence": {
+                "ap": 0.9297475225642817,
+                "brier": 1.8829787234042554,
+                "positives": 1230,
+                "cells": 1410
+              },
+              "train_prior": {
+                "ap": 0.8809356668930495,
+                "brier": 0.11252576750349703,
+                "positives": 1230,
+                "cells": 1410
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.90489349623905,
+                "brier": 0.26893615171746593,
+                "positives": 762,
+                "cells": 942
+              },
+              "posterior": {
+                "ap": 0.9124159370007255,
+                "brier": 0.2351209040924956,
+                "positives": 762,
+                "cells": 942
+              },
+              "persistence": {
+                "ap": 0.834967026166374,
+                "brier": 0.8089171974522293,
+                "positives": 762,
+                "cells": 942
+              },
+              "train_prior": {
+                "ap": 0.834967026166374,
+                "brier": 1.8678343949044587,
+                "positives": 762,
+                "cells": 942
+              }
+            }
+          }
+        },
+        "20": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": 0.33499496062283796,
+                "brier": 0.33177849395040115,
+                "positives": 63,
+                "cells": 241
+              },
+              "posterior": {
+                "ap": 0.3232375131834122,
+                "brier": 0.2999998757421622,
+                "positives": 63,
+                "cells": 241
+              },
+              "persistence": {
+                "ap": 0.22354206117954004,
+                "brier": 1.3900414937759336,
+                "positives": 63,
+                "cells": 241
+              },
+              "train_prior": {
+                "ap": 0.2192089599333993,
+                "brier": 0.23121947702498222,
+                "positives": 63,
+                "cells": 241
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.3359056357159441,
+                "brier": 0.33366337103316707,
+                "positives": 63,
+                "cells": 239
+              },
+              "posterior": {
+                "ap": 0.323608847239668,
+                "brier": 0.3024841832269465,
+                "positives": 63,
+                "cells": 239
+              },
+              "persistence": {
+                "ap": 0.2220497845143416,
+                "brier": 0.26359832635983266,
+                "positives": 63,
+                "cells": 239
+              },
+              "train_prior": {
+                "ap": 0.2220497845143416,
+                "brier": 0.26359832635983266,
+                "positives": 63,
+                "cells": 239
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": 0.4954849947547716,
+                "brier": 0.3196407511918438,
+                "positives": 15,
+                "cells": 45
+              },
+              "posterior": {
+                "ap": 0.5101343982756422,
+                "brier": 0.31887300963079,
+                "positives": 15,
+                "cells": 45
+              },
+              "persistence": {
+                "ap": 0.41969036889328654,
+                "brier": 1.4444444444444444,
+                "positives": 15,
+                "cells": 45
+              },
+              "train_prior": {
+                "ap": 0.41969036889328654,
+                "brier": 0.2222222222222222,
+                "positives": 15,
+                "cells": 45
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.4954849947547716,
+                "brier": 0.3196407511918438,
+                "positives": 15,
+                "cells": 45
+              },
+              "posterior": {
+                "ap": 0.5101343982756422,
+                "brier": 0.31887300963079,
+                "positives": 15,
+                "cells": 45
+              },
+              "persistence": {
+                "ap": 0.41969036889328654,
+                "brier": 0.3333333333333333,
+                "positives": 15,
+                "cells": 45
+              },
+              "train_prior": {
+                "ap": 0.41969036889328654,
+                "brier": 0.3333333333333333,
+                "positives": 15,
+                "cells": 45
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.9439322017423,
+                "brier": 0.25526901635285565,
+                "positives": 408,
+                "cells": 468
+              },
+              "posterior": {
+                "ap": 0.955773203913995,
+                "brier": 0.2091133262195238,
+                "positives": 408,
+                "cells": 468
+              },
+              "persistence": {
+                "ap": 0.9172950437533053,
+                "brier": 2.4294871794871793,
+                "positives": 408,
+                "cells": 468
+              },
+              "train_prior": {
+                "ap": 0.8911557212818724,
+                "brier": 0.11289481856090852,
+                "positives": 408,
+                "cells": 468
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.9327060187411159,
+                "brier": 0.2564708484843522,
+                "positives": 348,
+                "cells": 408
+              },
+              "posterior": {
+                "ap": 0.9512115401790527,
+                "brier": 0.20327603795662746,
+                "positives": 348,
+                "cells": 408
+              },
+              "persistence": {
+                "ap": 0.8807000650946982,
+                "brier": 0.8529411764705882,
+                "positives": 348,
+                "cells": 408
+              },
+              "train_prior": {
+                "ap": 0.8807000650946982,
+                "brier": 0.8529411764705882,
+                "positives": 348,
+                "cells": 408
+              }
+            }
+          }
+        }
+      }
+    },
+    "cup": {
+      "episodes": 2,
+      "steps": 25,
+      "horizons": {
+        "1": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.30109087789372774,
+                "positives": 340,
+                "cells": 340
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.36604253866285513,
+                "positives": 340,
+                "cells": 340
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 1.9588235294117646,
+                "positives": 340,
+                "cells": 340
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 340,
+                "cells": 340
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.2501109047597015,
+                "positives": 174,
+                "cells": 174
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.3745786459937081,
+                "positives": 174,
+                "cells": 174
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 174,
+                "cells": 174
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 174,
+                "cells": 174
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.11592121750399419,
+                "positives": 0,
+                "cells": 6
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.2271231594205576,
+                "positives": 0,
+                "cells": 6
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 0.6666666666666666,
+                "positives": 0,
+                "cells": 6
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 0,
+                "cells": 6
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.11592121750399419,
+                "positives": 0,
+                "cells": 6
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.2271231594205576,
+                "positives": 0,
+                "cells": 6
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 0,
+                "cells": 6
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 0,
+                "cells": 6
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.9416305917267784,
+                "brier": 0.15777063043803913,
+                "positives": 1362,
+                "cells": 1626
+              },
+              "posterior": {
+                "ap": 0.9410452655447725,
+                "brier": 0.19801742659945995,
+                "positives": 1362,
+                "cells": 1626
+              },
+              "persistence": {
+                "ap": 0.9632320976994216,
+                "brier": 0.8228782287822878,
+                "positives": 1362,
+                "cells": 1626
+              },
+              "train_prior": {
+                "ap": 0.8451682421708749,
+                "brier": 0.13649555667154303,
+                "positives": 1362,
+                "cells": 1626
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.8058450551313454,
+                "brier": 0.2034983043817177,
+                "positives": 345,
+                "cells": 606
+              },
+              "posterior": {
+                "ap": 0.7608662999696265,
+                "brier": 0.2527767798249643,
+                "positives": 345,
+                "cells": 606
+              },
+              "persistence": {
+                "ap": 0.6115074726119887,
+                "brier": 0.5693069306930693,
+                "positives": 345,
+                "cells": 606
+              },
+              "train_prior": {
+                "ap": 0.6115074726119887,
+                "brier": 1.1369121287128714,
+                "positives": 345,
+                "cells": 606
+              }
+            }
+          }
+        },
+        "5": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.36430203095402347,
+                "positives": 311,
+                "cells": 311
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.3382075814986443,
+                "positives": 311,
+                "cells": 311
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 2.7717041800643085,
+                "positives": 311,
+                "cells": 311
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 311,
+                "cells": 311
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.3412553805386221,
+                "positives": 253,
+                "cells": 253
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.32230775980009385,
+                "positives": 253,
+                "cells": 253
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 253,
+                "cells": 253
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 253,
+                "cells": 253
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "skipped": "no valid cells"
+            },
+            "unlock": {
+              "skipped": "no valid cells"
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.9366223663196137,
+                "brier": 0.16135062639989742,
+                "positives": 1278,
+                "cells": 1518
+              },
+              "posterior": {
+                "ap": 0.9440642316883388,
+                "brier": 0.18902859169268185,
+                "positives": 1278,
+                "cells": 1518
+              },
+              "persistence": {
+                "ap": 0.9420818919070759,
+                "brier": 1.225296442687747,
+                "positives": 1278,
+                "cells": 1518
+              },
+              "train_prior": {
+                "ap": 0.8554521717844887,
+                "brier": 0.1338092008326122,
+                "positives": 1278,
+                "cells": 1518
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.8567352716907619,
+                "brier": 0.19123639198401518,
+                "positives": 528,
+                "cells": 765
+              },
+              "posterior": {
+                "ap": 0.8637776384239767,
+                "brier": 0.2283201780981507,
+                "positives": 528,
+                "cells": 765
+              },
+              "persistence": {
+                "ap": 0.7571578106489945,
+                "brier": 0.6901960784313725,
+                "positives": 528,
+                "cells": 765
+              },
+              "train_prior": {
+                "ap": 0.7571578106489945,
+                "brier": 1.9435661764705883,
+                "positives": 528,
+                "cells": 765
+              }
+            }
+          }
+        },
+        "10": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.39028186020806305,
+                "positives": 201,
+                "cells": 201
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.36185834224027846,
+                "positives": 201,
+                "cells": 201
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 3.1144278606965172,
+                "positives": 201,
+                "cells": 201
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 201,
+                "cells": 201
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.37057229666111874,
+                "positives": 170,
+                "cells": 170
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.34355384910563286,
+                "positives": 170,
+                "cells": 170
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 170,
+                "cells": 170
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 170,
+                "cells": 170
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "skipped": "no valid cells"
+            },
+            "unlock": {
+              "skipped": "no valid cells"
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.9386245031931015,
+                "brier": 0.17931082310537988,
+                "positives": 993,
+                "cells": 1173
+              },
+              "posterior": {
+                "ap": 0.9461943236991524,
+                "brier": 0.17105189439295154,
+                "positives": 993,
+                "cells": 1173
+              },
+              "persistence": {
+                "ap": 0.939133640649477,
+                "brier": 1.567774936061381,
+                "positives": 993,
+                "cells": 1173
+              },
+              "train_prior": {
+                "ap": 0.8714816051469632,
+                "brier": 0.13087607257979086,
+                "positives": 993,
+                "cells": 1173
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.9036808717041225,
+                "brier": 0.17876867488426232,
+                "positives": 531,
+                "cells": 702
+              },
+              "posterior": {
+                "ap": 0.9065848725647311,
+                "brier": 0.17438483497047622,
+                "positives": 531,
+                "cells": 702
+              },
+              "persistence": {
+                "ap": 0.8332699812204554,
+                "brier": 0.7564102564102564,
+                "positives": 531,
+                "cells": 702
+              },
+              "train_prior": {
+                "ap": 0.8332699812204554,
+                "brier": 1.7628205128205128,
+                "positives": 531,
+                "cells": 702
+              }
+            }
+          }
+        },
+        "20": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.2782590396917429,
+                "positives": 89,
+                "cells": 89
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.3040635152936931,
+                "positives": 89,
+                "cells": 89
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 3.3258426966292136,
+                "positives": 89,
+                "cells": 89
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 89,
+                "cells": 89
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.2782590396917429,
+                "positives": 89,
+                "cells": 89
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.3040635152936931,
+                "positives": 89,
+                "cells": 89
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 89,
+                "cells": 89
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 89,
+                "cells": 89
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "skipped": "no valid cells"
+            },
+            "unlock": {
+              "skipped": "no valid cells"
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.962858363453036,
+                "brier": 0.1351830345658846,
+                "positives": 363,
+                "cells": 423
+              },
+              "posterior": {
+                "ap": 0.9619804155334056,
+                "brier": 0.151502873760942,
+                "positives": 363,
+                "cells": 423
+              },
+              "persistence": {
+                "ap": 0.8665196405159681,
+                "brier": 2.5673758865248226,
+                "positives": 363,
+                "cells": 423
+              },
+              "train_prior": {
+                "ap": 0.8759324450968373,
+                "brier": 0.12355365311175459,
+                "positives": 363,
+                "cells": 423
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.9617313699135553,
+                "brier": 0.13645638679541508,
+                "positives": 339,
+                "cells": 393
+              },
+              "posterior": {
+                "ap": 0.9617836073519245,
+                "brier": 0.14872601155594706,
+                "positives": 339,
+                "cells": 393
+              },
+              "persistence": {
+                "ap": 0.875039917149947,
+                "brier": 0.8625954198473282,
+                "positives": 339,
+                "cells": 393
+              },
+              "train_prior": {
+                "ap": 0.875039917149947,
+                "brier": 0.8625954198473282,
+                "positives": 339,
+                "cells": 393
+              }
+            }
+          }
+        }
+      }
+    },
+    "elevator": {
+      "episodes": 2,
+      "steps": 25,
+      "horizons": {
+        "1": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.4498545486679474,
+                "positives": 747,
+                "cells": 747
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.422829620627159,
+                "positives": 747,
+                "cells": 747
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 3.174029451137885,
+                "positives": 747,
+                "cells": 747
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 747,
+                "cells": 747
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.4602563620103878,
+                "positives": 685,
+                "cells": 685
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.4214824503588908,
+                "positives": 685,
+                "cells": 685
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 685,
+                "cells": 685
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 685,
+                "cells": 685
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.047030477798518946,
+                "positives": 0,
+                "cells": 117
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.06447535272393536,
+                "positives": 0,
+                "cells": 117
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 0.7350427350427351,
+                "positives": 0,
+                "cells": 117
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 0,
+                "cells": 117
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.047030477798518946,
+                "positives": 0,
+                "cells": 117
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.06447535272393536,
+                "positives": 0,
+                "cells": 117
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 0,
+                "cells": 117
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.6232686980609418,
+                "positives": 0,
+                "cells": 117
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.6393332672030112,
+                "brier": 0.24155761666166198,
+                "positives": 942,
+                "cells": 2160
+              },
+              "posterior": {
+                "ap": 0.6047361500128343,
+                "brier": 0.2607971420276544,
+                "positives": 942,
+                "cells": 2160
+              },
+              "persistence": {
+                "ap": 0.5030355160093346,
+                "brier": 1.726388888888889,
+                "positives": 942,
+                "cells": 2160
+              },
+              "train_prior": {
+                "ap": 0.40826699477965445,
+                "brier": 0.26331985807510283,
+                "positives": 942,
+                "cells": 2160
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.6043998323981291,
+                "brier": 0.24464109561041741,
+                "positives": 810,
+                "cells": 2001
+              },
+              "posterior": {
+                "ap": 0.5769521005693596,
+                "brier": 0.25513389683848464,
+                "positives": 810,
+                "cells": 2001
+              },
+              "persistence": {
+                "ap": 0.37778537939764834,
+                "brier": 0.4047976011994003,
+                "positives": 810,
+                "cells": 2001
+              },
+              "train_prior": {
+                "ap": 0.37778537939764834,
+                "brier": 1.527072518806071,
+                "positives": 810,
+                "cells": 2001
+              }
+            }
+          }
+        },
+        "5": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.5270557489696667,
+                "positives": 660,
+                "cells": 660
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.4286706297917683,
+                "positives": 660,
+                "cells": 660
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 3.103030303030303,
+                "positives": 660,
+                "cells": 660
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 660,
+                "cells": 660
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.5320455481892361,
+                "positives": 620,
+                "cells": 620
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.4298105989182195,
+                "positives": 620,
+                "cells": 620
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 620,
+                "cells": 620
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 620,
+                "cells": 620
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.0416001260447184,
+                "positives": 0,
+                "cells": 98
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.035584284678909076,
+                "positives": 0,
+                "cells": 98
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 0.7142857142857143,
+                "positives": 0,
+                "cells": 98
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 0,
+                "cells": 98
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.0416001260447184,
+                "positives": 0,
+                "cells": 98
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.035584284678909076,
+                "positives": 0,
+                "cells": 98
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 0,
+                "cells": 98
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.4756242568370989,
+                "positives": 0,
+                "cells": 98
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.629799348143592,
+                "brier": 0.2765623014460023,
+                "positives": 888,
+                "cells": 1902
+              },
+              "posterior": {
+                "ap": 0.6500309990392502,
+                "brier": 0.25429737549009457,
+                "positives": 888,
+                "cells": 1902
+              },
+              "persistence": {
+                "ap": 0.49234371087854845,
+                "brier": 1.804416403785489,
+                "positives": 888,
+                "cells": 1902
+              },
+              "train_prior": {
+                "ap": 0.4530773622960211,
+                "brier": 0.2753680272210638,
+                "positives": 888,
+                "cells": 1902
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.6225296324386242,
+                "brier": 0.272836871707803,
+                "positives": 798,
+                "cells": 1782
+              },
+              "posterior": {
+                "ap": 0.6306808595000708,
+                "brier": 0.2543501422330345,
+                "positives": 798,
+                "cells": 1782
+              },
+              "persistence": {
+                "ap": 0.4349007758437357,
+                "brier": 0.4478114478114478,
+                "positives": 798,
+                "cells": 1782
+              },
+              "train_prior": {
+                "ap": 0.4349007758437357,
+                "brier": 1.579531249424356,
+                "positives": 798,
+                "cells": 1782
+              }
+            }
+          }
+        },
+        "10": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.47370322050827757,
+                "positives": 480,
+                "cells": 480
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.4679640118984925,
+                "positives": 480,
+                "cells": 480
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 3.48125,
+                "positives": 480,
+                "cells": 480
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 480,
+                "cells": 480
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.4788855167228694,
+                "positives": 456,
+                "cells": 456
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.4636105592638271,
+                "positives": 456,
+                "cells": 456
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 456,
+                "cells": 456
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 456,
+                "cells": 456
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.07932086765423528,
+                "positives": 0,
+                "cells": 68
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.0073142414099043,
+                "positives": 0,
+                "cells": 68
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 0.7352941176470589,
+                "positives": 0,
+                "cells": 68
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 0,
+                "cells": 68
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.07932086765423528,
+                "positives": 0,
+                "cells": 68
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.0073142414099043,
+                "positives": 0,
+                "cells": 68
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 0,
+                "cells": 68
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 0,
+                "cells": 68
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.6673957529795104,
+                "brier": 0.2772753785570624,
+                "positives": 741,
+                "cells": 1470
+              },
+              "posterior": {
+                "ap": 0.6984560590307481,
+                "brier": 0.24794522123184312,
+                "positives": 741,
+                "cells": 1470
+              },
+              "persistence": {
+                "ap": 0.5001406207103671,
+                "brier": 2.061224489795918,
+                "positives": 741,
+                "cells": 1470
+              },
+              "train_prior": {
+                "ap": 0.5072719145855352,
+                "brier": 0.2899376846929295,
+                "positives": 741,
+                "cells": 1470
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.666267940914007,
+                "brier": 0.27451963014410324,
+                "positives": 708,
+                "cells": 1419
+              },
+              "posterior": {
+                "ap": 0.6977828359017623,
+                "brier": 0.24498908619095883,
+                "positives": 708,
+                "cells": 1419
+              },
+              "persistence": {
+                "ap": 0.5042085093171733,
+                "brier": 0.4989429175475687,
+                "positives": 708,
+                "cells": 1419
+              },
+              "train_prior": {
+                "ap": 0.5042085093171733,
+                "brier": 2.253949377495889,
+                "positives": 708,
+                "cells": 1419
+              }
+            }
+          }
+        },
+        "20": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.34940713779130883,
+                "positives": 169,
+                "cells": 169
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.3104705371288108,
+                "positives": 169,
+                "cells": 169
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 2.8165680473372783,
+                "positives": 169,
+                "cells": 169
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 169,
+                "cells": 169
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.34684443642171786,
+                "positives": 164,
+                "cells": 164
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.3097736253159333,
+                "positives": 164,
+                "cells": 164
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 164,
+                "cells": 164
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 164,
+                "cells": 164
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.0012583730527866133,
+                "positives": 0,
+                "cells": 14
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.027547410853287786,
+                "positives": 0,
+                "cells": 14
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 0.5714285714285714,
+                "positives": 0,
+                "cells": 14
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 0,
+                "cells": 14
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.0012583730527866133,
+                "positives": 0,
+                "cells": 14
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.027547410853287786,
+                "positives": 0,
+                "cells": 14
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 0,
+                "cells": 14
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.0,
+                "positives": 0,
+                "cells": 14
+              }
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.8514805992502597,
+                "brier": 0.18373428605225586,
+                "positives": 255,
+                "cells": 453
+              },
+              "posterior": {
+                "ap": 0.8301548376669414,
+                "brier": 0.19162397213275437,
+                "positives": 255,
+                "cells": 453
+              },
+              "persistence": {
+                "ap": 0.576967123552898,
+                "brier": 2.0,
+                "positives": 255,
+                "cells": 453
+              },
+              "train_prior": {
+                "ap": 0.6511584518170159,
+                "brier": 0.31297689713611543,
+                "positives": 255,
+                "cells": 453
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.8514805992502597,
+                "brier": 0.18373428605225586,
+                "positives": 255,
+                "cells": 453
+              },
+              "posterior": {
+                "ap": 0.8301548376669414,
+                "brier": 0.19162397213275437,
+                "positives": 255,
+                "cells": 453
+              },
+              "persistence": {
+                "ap": 0.6511584518170159,
+                "brier": 0.5629139072847682,
+                "positives": 255,
+                "cells": 453
+              },
+              "train_prior": {
+                "ap": 0.6511584518170159,
+                "brier": 0.5629139072847682,
+                "positives": 255,
+                "cells": 453
+              }
+            }
+          }
+        }
+      }
+    },
+    "door": {
+      "episodes": 2,
+      "steps": 7,
+      "horizons": {
+        "1": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": 0.9435100854376693,
+                "brier": 0.4618535669759099,
+                "positives": 56,
+                "cells": 59
+              },
+              "posterior": {
+                "ap": 0.9981177689788464,
+                "brier": 0.1983256806004215,
+                "positives": 56,
+                "cells": 59
+              },
+              "persistence": {
+                "ap": 0.9243763525148531,
+                "brier": 3.0508474576271185,
+                "positives": 56,
+                "cells": 59
+              },
+              "train_prior": {
+                "ap": 0.9738226134201554,
+                "brier": 0.25,
+                "positives": 56,
+                "cells": 59
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.9348727864819764,
+                "brier": 0.49209335568980067,
+                "positives": 51,
+                "cells": 54
+              },
+              "posterior": {
+                "ap": 0.9977338909419977,
+                "brier": 0.20455607282677551,
+                "positives": 51,
+                "cells": 54
+              },
+              "persistence": {
+                "ap": 0.976419341355904,
+                "brier": 0.9444444444444444,
+                "positives": 51,
+                "cells": 54
+              },
+              "train_prior": {
+                "ap": 0.976419341355904,
+                "brier": 0.9444444444444444,
+                "positives": 51,
+                "cells": 54
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "skipped": "no valid cells"
+            },
+            "unlock": {
+              "skipped": "no valid cells"
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.7542220860624722,
+                "brier": 0.36072466089521804,
+                "positives": 117,
+                "cells": 153
+              },
+              "posterior": {
+                "ap": 0.7649632012979455,
+                "brier": 0.33562858254247924,
+                "positives": 117,
+                "cells": 153
+              },
+              "persistence": {
+                "ap": 0.7590175052111181,
+                "brier": 2.549019607843137,
+                "positives": 117,
+                "cells": 153
+              },
+              "train_prior": {
+                "ap": 0.7289132591887385,
+                "brier": 0.19640252795333007,
+                "positives": 117,
+                "cells": 153
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.7353276339149901,
+                "brier": 0.37123954956941263,
+                "positives": 108,
+                "cells": 144
+              },
+              "posterior": {
+                "ap": 0.7408302948108568,
+                "brier": 0.3512945631227413,
+                "positives": 108,
+                "cells": 144
+              },
+              "persistence": {
+                "ap": 0.7250936179514106,
+                "brier": 0.75,
+                "positives": 108,
+                "cells": 144
+              },
+              "train_prior": {
+                "ap": 0.7250936179514106,
+                "brier": 3.25,
+                "positives": 108,
+                "cells": 144
+              }
+            }
+          }
+        },
+        "5": {
+          "reachable": {
+            "state": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.42454204065676004,
+                "positives": 15,
+                "cells": 15
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.09496954964184096,
+                "positives": 15,
+                "cells": 15
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 1.6,
+                "positives": 15,
+                "cells": 15
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 0.25,
+                "positives": 15,
+                "cells": 15
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": null,
+                "brier": 0.42454204065676004,
+                "positives": 15,
+                "cells": 15
+              },
+              "posterior": {
+                "ap": null,
+                "brier": 0.09496954964184096,
+                "positives": 15,
+                "cells": 15
+              },
+              "persistence": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 15,
+                "cells": 15
+              },
+              "train_prior": {
+                "ap": null,
+                "brier": 1.0,
+                "positives": 15,
+                "cells": 15
+              }
+            }
+          },
+          "interactable": {
+            "state": {
+              "skipped": "no valid cells"
+            },
+            "unlock": {
+              "skipped": "no valid cells"
+            }
+          },
+          "task_ready": {
+            "state": {
+              "openloop": {
+                "ap": 0.761406864255857,
+                "brier": 0.40867365210130485,
+                "positives": 36,
+                "cells": 45
+              },
+              "posterior": {
+                "ap": 0.910037585860075,
+                "brier": 0.2262455722783638,
+                "positives": 36,
+                "cells": 45
+              },
+              "persistence": {
+                "ap": 0.806968475443045,
+                "brier": 1.4666666666666666,
+                "positives": 36,
+                "cells": 45
+              },
+              "train_prior": {
+                "ap": 0.809146191736629,
+                "brier": 0.1867768595041322,
+                "positives": 36,
+                "cells": 45
+              }
+            },
+            "unlock": {
+              "openloop": {
+                "ap": 0.761406864255857,
+                "brier": 0.40867365210130485,
+                "positives": 36,
+                "cells": 45
+              },
+              "posterior": {
+                "ap": 0.910037585860075,
+                "brier": 0.2262455722783638,
+                "positives": 36,
+                "cells": 45
+              },
+              "persistence": {
+                "ap": 0.809146191736629,
+                "brier": 0.8,
+                "positives": 36,
+                "cells": 45
+              },
+              "train_prior": {
+                "ap": 0.809146191736629,
+                "brier": 0.8,
+                "positives": 36,
+                "cells": 45
+              }
+            }
+          }
+        },
+        "10": {
+          "skipped": "short"
+        },
+        "20": {
+          "skipped": "short"
+        }
+      }
+    }
+  },
+  "caveats": [
+    "cup/elevator reachable unlock has only positives, AP undefined",
+    "interactable positives are sparse",
+    "door episodes are 5/7 steps",
+    "raw episodes and full reports stay on aslam; this file is derived"
+  ]
+}

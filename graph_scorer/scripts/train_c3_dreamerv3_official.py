@@ -1185,6 +1185,10 @@ def train(args):
     if nsr_enabled:
         spec['kwargs'] = dict(spec.get('kwargs',{}),nsr_enabled=True,nsr_entity_capacity=128)
         if kb_enabled: spec['kwargs']['kb_enabled']=True
+    if getattr(args, 'condition_effect_targets', False):
+        spec.setdefault('kwargs', {})['condition_effect_targets'] = True
+        spec['kwargs']['condition_shape'] = (
+            int(args.condition_entities), 4, 10, 3)
     spec = freeze_worker_spec(args.worker_spec, logdir, resolved=spec)
     if spec.get('qualification') not in ('habitat_observed_exploration', 'contract_test_only'):
         raise ValueError('worker spec must explicitly identify its qualification')
@@ -1259,6 +1263,37 @@ def train(args):
         # serialized GPU iterations per update. This changes reduction order;
         # keep it explicit in the saved config and experiment manifest.
         nested_config['jax']['deterministic'] = False
+    if args.condition_effect_probe or args.condition_effect_targets:
+        agent_cfg = dict(nested_config.get('agent', config.agent))
+        agent_cfg['condition_effect_probe'] = True
+        agent_cfg['condition_effect_scale'] = float(args.condition_effect_scale)
+        agent_cfg['condition_delta_scale'] = float(args.condition_delta_scale)
+        agent_cfg['condition_candidate_mask'] = bool(
+            args.condition_candidate_mask)
+        agent_cfg['condition_candidate_threshold'] = float(
+            args.condition_candidate_threshold)
+        nested_config['agent'] = agent_cfg
+    if args.condition_candidate_mask:
+        if not semantic_set:
+            raise ValueError(
+                'condition candidate masking requires actor_type=semantic_set')
+        if not (args.condition_effect_probe or args.condition_effect_targets):
+            raise ValueError(
+                'condition candidate masking requires probe or target mode')
+        if args.condition_effect_scale <= 0 and args.condition_delta_scale <= 0:
+            raise ValueError(
+                'condition candidate masking requires a non-zero head scale')
+    if ((args.condition_effect_scale > 0 or args.condition_delta_scale > 0)
+            and not (args.condition_effect_probe
+                     or args.condition_effect_targets)):
+        raise ValueError(
+            'condition-effect scales require probe or target mode')
+    if (not math.isfinite(args.condition_effect_scale)
+            or args.condition_effect_scale < 0
+            or not math.isfinite(args.condition_delta_scale)
+            or args.condition_delta_scale < 0):
+        raise ValueError(
+            'condition-effect scales must be finite non-negative')
     config = elements.Config(nested_config)
     config = config.update(logdir=str(logdir), batch_size=args.batch_size,
         batch_length=args.batch_length, report_length=args.batch_length,
@@ -1551,6 +1586,31 @@ def train(args):
         if nsr_enabled:
             from c3_nsr_replay import online_nsr_callback
             replay_add=online_nsr_callback(replay_add,workers)
+        if getattr(args, 'condition_effect_probe', False) or getattr(args, 'condition_effect_targets', False):
+            base_replay_add = replay_add
+            def _condition_replay_add(row, worker):
+                candidate_capacity = None
+                if getattr(args, 'condition_candidate_mask', False):
+                    candidate_capacity = int(np.asarray(row['candidate_valid']).shape[0])
+                if getattr(args, 'condition_effect_probe', False):
+                    from graph_scorer.c3.world_model.condition_effect_probe import (
+                        CANDIDATE_KEYS, PROBE_KEYS, inject_probe_row)
+                    required = PROBE_KEYS + (
+                        CANDIDATE_KEYS if getattr(args, 'condition_candidate_mask', False) else ())
+                    if not all(key in row for key in required):
+                        row = inject_probe_row(
+                            row, candidate_capacity=candidate_capacity)
+                if getattr(args, 'condition_effect_targets', False):
+                    from graph_scorer.c3.world_model.condition_effect_probe import (
+                        CANDIDATE_KEYS, PROBE_KEYS)
+                    required = PROBE_KEYS + (
+                        CANDIDATE_KEYS if getattr(args, 'condition_candidate_mask', False) else ())
+                    missing = [key for key in required if key not in row]
+                    if missing:
+                        raise ValueError(
+                            'env did not emit condition targets: ' + ','.join(missing))
+                base_replay_add(row, worker)
+            replay_add = _condition_replay_add
         driver.on_step(replay_add)
         stream = iter(agent.stream(make_stream(config, replay, 'train')))
         carry = [agent.init_train(config.batch_size)]
@@ -1800,6 +1860,20 @@ def argument_parser():
     p.add_argument('--worker-gpus', type=int, default=1)
     p.add_argument('--worker-gpu-offset', type=int, default=0)
     p.add_argument('--allow-contract-test', action='store_true')
+    p.add_argument('--condition-effect-probe', action='store_true',
+                   help='Replay-only dummy condition targets for wire smoke')
+    p.add_argument('--condition-effect-targets', action='store_true',
+                   help='Emit real same-boundary condition targets from the env')
+    p.add_argument('--condition-effect-scale', type=float, default=0.0,
+                   help='Loss scale for the condition-effect head (0 disables it)')
+    p.add_argument('--condition-delta-scale', type=float, default=0.0,
+                   help='Loss scale for the condition-change head')
+    p.add_argument('--condition-candidate-mask', action='store_true',
+                   help='Use ConditionEffectHead to mask imagination candidates')
+    p.add_argument('--condition-candidate-threshold', type=float, default=.5,
+                   help='Feasibility probability threshold for candidate masking')
+    p.add_argument('--condition-entities', type=int, default=32,
+                   help='Condition tensor entity capacity (32/64/128)')
     p.add_argument('--frozen-holdout', type=Path)
     p.add_argument('--independence-scope', choices=('scene_disjoint', 'task_disjoint'),
                    default='scene_disjoint')

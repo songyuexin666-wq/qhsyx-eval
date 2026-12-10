@@ -28,6 +28,7 @@ from graph_scorer.c3.world_model.decision import ObservedDecisionBuilder
 from graph_scorer.c3.planning.canonical import sha256_hex
 from graph_scorer.c3.planning.delivered_route_facts import (
     DeliveredOccupancyRouteFactsBuilder, build_delivered_astar_route)
+from graph_scorer.c3.planning.closed_door_gate import GateAwareRouteFactsBuilder
 from graph_scorer.c3.planning.habitat_rgbd_belief import DeliveredRgbdBeliefProducer
 from graph_scorer.c3.world_state.traversed_topology import append_executed_route
 from graph_scorer.c3.world_model.observations import build_observed_boundary
@@ -365,6 +366,7 @@ class HabitatObservedProvider:
                  semantic_miss_probability=.15, semantic_position_std_m=.08,
                  semantic_confidence_mean=.85, semantic_confidence_std=.08,
                  semantic_max_delay_segments=2, semantic_stale_after_segments=8,
+                 emit_m2_evidence=False,
                  adaptive_history=False, history_budget_min=8,
                  history_budget_max=32):
         import habitat_sim as hs
@@ -372,6 +374,9 @@ class HabitatObservedProvider:
         self.hs, self.quat_rotate = hs, quat_rotate_vector
         self.quat_from_angle_axis = quat_from_angle_axis
         self.seed, self.output = seed, Path(output)
+        if type(emit_m2_evidence) is not bool:
+            raise ValueError('emit_m2_evidence must be bool')
+        self.emit_m2_evidence=emit_m2_evidence
         self.gpu_device_id = int(gpu_device_id)
         if self.gpu_device_id < 0:
             raise ValueError('gpu_device_id must be nonnegative')
@@ -841,7 +846,10 @@ class HabitatObservedProvider:
             **kw,
             frontier_min_cluster_size=self.frontier_min_cluster_size,
             completed_task_ids=self.task_order.completed_task_ids,
-            route_facts_builder=DeliveredOccupancyRouteFactsBuilder(
+            static_hints=tuple(self.skill_target_specs),
+            route_facts_builder=GateAwareRouteFactsBuilder(
+            collect_blockage_certificates=self.emit_m2_evidence,
+            door_targets=lambda: self.skills.targets.values(),
             required_clearance_m_by_robot={r:ROBOT_PROFILES[r]['radius_m'] for r in self.robots},
             frontier_goal_tolerance_m=.6,
             # Route planning and task-level skill reach both use X/Z distance.
@@ -936,7 +944,12 @@ class HabitatObservedProvider:
                                 admission_evidence=tuple(evidence))
         self.boundary = build_observed_boundary(policy, self.decision,
             self.producer.delivered_rgbd(information_cutoff=cutoff), episode_id=self.episode_id,
-            skill_state=self.skills.policy_state())
+            skill_state=self.skills.policy_state(),typed_semantics=[dict(
+                target_id=row['global_track_id'],kind=row['target_kind'],
+                track_version=row['track_version'],capture_time=row['last_capture_time'],
+                evidence_refs=row['evidence_refs']) for row in semantic_rows
+                if row['global_track_id'] in {t.global_track_id for t in tracks}
+                and row['status'] in ('CONFIRMED','ATTACHED')] if self.emit_m2_evidence else None)
         if getattr(self, 'nsr_enabled', False):
             from graph_scorer.c3.planning.feasibility_contract import Boundary
             from graph_scorer.c3.world_model.nsr_delivered import delivered_frame
@@ -1872,7 +1885,9 @@ class HabitatObservedProvider:
 
 def make_env(*, output, scene, navmesh, max_plans=64, max_nodes=32,
              max_frontiers=256, max_edges=4096, max_topology=192,
-             candidate_abi='legacy_v1', nsr_enabled=False, nsr_entity_capacity=128, kb_enabled=False, memory_ablation=None,
+             candidate_abi='legacy_v1', nsr_enabled=False, nsr_entity_capacity=128, kb_enabled=False,
+             condition_effect_targets=False, condition_shape=(32, 4, 10, 3),
+             memory_ablation=None,
              include_history=None, include_topology=None,
              adaptive_history_enabled=None, adaptive_history=None,
              history_budget_min=8, history_budget_max=32, **kwargs):
@@ -1884,6 +1899,7 @@ def make_env(*, output, scene, navmesh, max_plans=64, max_nodes=32,
         max_plan_actions=max_plans,**kwargs)
     return ObservedPlanEnv(provider, output=Path(output)/'episodes',
         nsr_enabled=nsr_enabled,nsr_entity_capacity=nsr_entity_capacity,kb_enabled=kb_enabled,
+        condition_effect_targets=condition_effect_targets, condition_shape=condition_shape,
         max_plans=max_plans,max_nodes=max_nodes,max_frontiers=max_frontiers,
         max_edges=max_edges,max_topology=max_topology,candidate_abi=candidate_abi,
         memory_ablation=memory_ablation, include_history=include_history,

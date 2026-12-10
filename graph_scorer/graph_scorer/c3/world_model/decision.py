@@ -6,6 +6,7 @@ from graph_scorer.c3.world_state.snapshot import WorldStateAssembler
 from ..planning.bridge import build_planning_snapshot
 from ..planning.hetero_graph import build_plan_hetero_graph
 from ..planning.action_space import build_plan_menu, explicit_plan_menu_digest
+from ..planning.feasibility_delivery import capture_planning_sources
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,7 @@ class ObservedDecision:
     action_table_sha256: str
     hetero_graph_payload: dict
     admission_evidence: tuple = ()
+    condition_sources: Any = None
 
 
 class ObservedDecisionBuilder:
@@ -39,7 +41,8 @@ class ObservedDecisionBuilder:
                route_facts_builder, incumbent_controls, tracks=(), associations=(),
                room_hypotheses=(), stair_portals=(), semantic_revision=0, frames=None,
                frontier_floor=0, frontier_min_cluster_size=8,
-               pair_link_evidence=None, completed_task_ids=None):
+               pair_link_evidence=None, completed_task_ids=None,
+               static_hints=()):
         result = self.cycle.run(information_cutoff=information_cutoff, grid=grid,
             resolution_m=resolution_m, origin_xy=origin_xy, map_revision=map_revision,
             robot_rows=robot_rows, mission=self.parse_result.mission,
@@ -49,7 +52,8 @@ class ObservedDecisionBuilder:
             associations=associations,room_hypotheses=room_hypotheses,
             stair_portals=stair_portals,frontier_floor=frontier_floor,
             frontier_min_cluster_size=frontier_min_cluster_size,
-            semantic_revision=semantic_revision,frames=frames)
+            semantic_revision=semantic_revision,frames=frames,
+            static_hints=static_hints)
         if pair_link_evidence is not None:
             result['pair_link_evidence'] = tuple(
                 dict(row) for row in pair_link_evidence)
@@ -74,4 +78,8 @@ class ObservedDecisionBuilder:
             and float(row['capture_time']) <= float(information_cutoff)
             and float(row['local_commit_time']) <= float(information_cutoff)]
             for robot, ledger in self.cycle.ledgers.items()}
-        return ObservedDecision(result,snapshot,menu,explicit_plan_menu_digest(menu),graph.to_payload())
+        sources = capture_planning_sources(snapshot,mission=self.parse_result.mission,
+            perception_capabilities=self.perception_capabilities,
+            completed_task_ids=completed_task_ids,information_cutoff=information_cutoff)
+        return ObservedDecision(result,snapshot,menu,explicit_plan_menu_digest(menu),
+                                graph.to_payload(),condition_sources=sources)

@@ -1,0 +1,144 @@
+{
+  "schema": "nsr_evidence_manifest_v1",
+  "date": "2026-12-09",
+  "scenes": [
+    {
+      "scene_id": "apt_5",
+      "seeds": [
+        20261231
+      ],
+      "rows": 25,
+      "rows_sha256": "9fc13a9551f1668824fa4bfb38c26b4d3fa07feb7af140a6942b842295cf43bf",
+      "condition_manifest_sha256": "5506581d3d3ec75f17d5ac61a9fe60bace8b718b1bb1eef1e3fcaad91060e4cf",
+      "source": "Coding/20261209_120553/real_dev_rows.json"
+    },
+    {
+      "scene_id": "apt_5",
+      "seeds": [
+        20261231
+      ],
+      "rows": 25,
+      "rows_sha256": "165b1e7fa682300f99f023b6c5c7c5e4a10e364e437edca8754a6d2c21a2ccb2",
+      "source": "Coding/20261209_120553/real_dev_multi/env_20261231"
+    },
+    {
+      "scene_id": "apt_5",
+      "seeds": [
+        20261232
+      ],
+      "rows": 25,
+      "rows_sha256": "af85fe8fec049dca1c2ebd781637e3cf71ad11b4dd13e5746075017a2e231b39",
+      "source": "Coding/20261209_120553/real_dev_multi/env_20261232"
+    },
+    {
+      "scene_id": "apt_5",
+      "seeds": [
+        20261233
+      ],
+      "rows": 9,
+      "rows_sha256": "66c1ee10e72595bdcf04173eb42ff85817c940889ab497bdd9386c7e537797a5",
+      "source": "Coding/20261209_120553/real_dev_multi/env_20261233"
+    },
+    {
+      "scene_id": "apt_5",
+      "seeds": [
+        20261234
+      ],
+      "rows": 25,
+      "rows_sha256": "42f0d15b14102b36f0b077447060b58a670b303ec99604d3d11374de549458d9",
+      "source": "Coding/20261209_120553/real_dev_multi/env_20261234"
+    },
+    {
+      "scene_id": "apt_5",
+      "seeds": [
+        20261235
+      ],
+      "rows": 25,
+      "rows_sha256": "0f9c1bdf6cc70b7b08f2169a5a57c51cd8481ee90d79bd647ad806e5a6f678c4",
+      "source": "Coding/20261209_120553/real_dev_multi/env_20261235"
+    },
+    {
+      "scene_id": "i5noydFURQK",
+      "seeds": [
+        20261241
+      ],
+      "rows": 25,
+      "rows_sha256": "9452921acfd0cc74ce6f4e704f6f433f757df2625f6683f0cd87d58cb028388b",
+      "source": "Coding/20261209_120553/real_dev_scenes/cup/env_20261241"
+    },
+    {
+      "scene_id": "i5noydFURQK",
+      "seeds": [
+        20261242
+      ],
+      "rows": 25,
+      "rows_sha256": "94ca415cdbe98834bd4f3063a693566efe3875a9713f2f4951cddea79ea4dbcc",
+      "source": "Coding/20261209_120553/real_dev_scenes/cup/env_20261242"
+    },
+    {
+      "scene_id": "apt_0",
+      "seeds": [
+        20261241
+      ],
+      "rows": 5,
+      "rows_sha256": "6e2707569b533357e981efb0e366c16a11b7fd746c5bef5c4348127e20ac99ee",
+      "source": "Coding/20261209_120553/real_dev_scenes/door/env_20261241"
+    },
+    {
+      "scene_id": "apt_0",
+      "seeds": [
+        20261242
+      ],
+      "rows": 7,
+      "rows_sha256": "23b31b5d598f4136f5e617053ce479a99000cc207e5771380a8a595bd70d84e1",
+      "source": "Coding/20261209_120553/real_dev_scenes/door/env_20261242"
+    },
+    {
+      "scene_id": "habitat_three_floor_asset",
+      "seeds": [
+        20261241
+      ],
+      "rows": 25,
+      "rows_sha256": "db828c6c10ac642a7d9aed2cb9a0ce2acd1ca477ad1b96862c790b26c4c0446a",
+      "source": "Coding/20261209_120553/real_dev_scenes/elevator/env_20261241"
+    },
+    {
+      "scene_id": "habitat_three_floor_asset",
+      "seeds": [
+        20261242
+      ],
+      "rows": 25,
+      "rows_sha256": "a6dacacf3053a36f4b55eb7301f911259d36f224e309d92ddb34a4a0d912cd42",
+      "source": "Coding/20261209_120553/real_dev_scenes/elevator/env_20261242"
+    }
+  ],
+  "commits": {
+    "persistent_conditions": "2d2cf26",
+    "closed_door_and_static_goal": "a05ae99",
+    "condition_effect_target_builder": "466f616",
+    "condition_effect_semantic_set_and_candidate_mask": "8e7aac5"
+  },
+  "scene_count": 4,
+  "scenes_present": [
+    "apt_0",
+    "apt_5",
+    "habitat_three_floor_asset",
+    "i5noydFURQK"
+  ],
+  "note": "raw episodes stay on aslam; only hashes and paths are committed",
+  "official_dev_scenes": [
+    "g1_simple_two_floor_elevator",
+    "apt_5",
+    "WYY7iVyf5p8",
+    "v3_sc2_staging_18",
+    "v3_sc3_staging_18"
+  ],
+  "present_scene_count": 4,
+  "missing_official_dev_scenes": [
+    "g1_simple_two_floor_elevator",
+    "WYY7iVyf5p8",
+    "v3_sc2_staging_18",
+    "v3_sc3_staging_18"
+  ],
+  "coverage_note": "4 original task scenes are present; the 5 official DEV scene ids are not all covered yet. Do not claim full 5-scene coverage."
+}

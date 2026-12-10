@@ -13,6 +13,7 @@ from .feasibility_contract import (
     Boundary, Check, Condition, EntityContext, Fact, FactSource, SKILLS,
     CHANNELS, INTERACTION_SKILLS, TARGETLESS_SKILLS, CONTEXT_VERSION, conjunction,
 )
+from .closed_door_gate import closed_door_clear_check
 
 
 _MISSING = object()
@@ -53,6 +54,9 @@ class EvidenceBook:
     def used_facts(self):
         return tuple(row for path in sorted(self._used) for row in self._facts[path])
 
+    def has(self,path):
+        return tuple(path) in self._facts
+
     def check(self, path, predicate, *, expected=_MISSING, sources=OBSERVED, scope):
         value, hashes, reason = self.resolve(path, expected=expected, sources=sources, scope=scope)
         if value is _MISSING:
@@ -87,7 +91,10 @@ def _numeric(value):
 
 def _context(boundary, binding, book):
     path = ('binding', binding.binding_id, 'entity_identity')
-    identity, _, _ = book.resolve(path, sources=OBSERVED, scope='target_identity')
+    if binding.conflict_key.startswith('static_hint:'):
+        identity, _, _ = book.resolve(path, sources=COMPILER, scope='declared_target_identity')
+    else:
+        identity, _, _ = book.resolve(path, sources=OBSERVED, scope='target_identity')
     matchable = identity is not _MISSING
     if matchable:
         if (not isinstance(identity, dict) or set(identity) != {'target_id', 'identity', 'generation'}
@@ -184,6 +191,11 @@ def _reachable(snapshot, binding, robot, book):
     if any(c.value is not True for c in provenance):
         return Condition('unknown_value', scope, tuple(provenance), 'route_provenance_incomplete')
     checks = list(provenance)
+    if book.has(prefix+('observed_blockage_clear',)):
+        checks.append(book.check(prefix+('observed_blockage_clear',),_is_true,scope='route_admission'))
+    gate_check=closed_door_clear_check(book,prefix)
+    if gate_check is not None:
+        checks.append(gate_check)
     def clearance(values):
         if not all(_numeric(v) and v >= 0 for v in values):
             raise ValueError('invalid route clearance')
