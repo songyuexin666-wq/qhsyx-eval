@@ -15,7 +15,7 @@ from .condition_effect_targets import CONDITION_SHAPE
 
 
 PROBE_SHAPE = CONDITION_SHAPE
-PROBE_KEYS = ("condition_target", "condition_mask", "condition_entity_id")
+PROBE_KEYS = ("condition_target", "condition_mask", "condition_entity_id", "condition_query_id")
 CANDIDATE_KEYS = ("condition_candidate_row", "condition_candidate_skill",
                   "condition_candidate_required", "condition_hold_slot")
 
@@ -35,6 +35,7 @@ def probe_spaces(shape=PROBE_SHAPE, candidate_capacity=None):
         "condition_target": elements.Space(np.float32, shape),
         "condition_mask": elements.Space(bool, shape),
         "condition_entity_id": elements.Space(np.int32, (shape[0],)),
+        "condition_query_id": elements.Space(np.int32, (shape[0],)),
     }
     capacity = _candidate_capacity(candidate_capacity)
     if capacity is not None:
@@ -56,6 +57,7 @@ def dummy_step(shape=PROBE_SHAPE, candidate_capacity=None):
         "condition_target": np.zeros(shape, np.float32),
         "condition_mask": np.zeros(shape, bool),
         "condition_entity_id": np.zeros(shape[0], np.int32),
+        "condition_query_id": np.zeros(shape[0], np.int32),
     }
     capacity = _candidate_capacity(candidate_capacity)
     if capacity is not None:

@@ -226,7 +226,7 @@ policy action. No future true menu is provided during imagination.
             return
         path = self.writer.directory / 'condition_manifest.jsonl'
         payload = dict(
-            schema='condition_manifest_v1',
+            schema='condition_manifest_v3',
             episode_id=self.writer.episode_id,
             steps=len(self.condition_records),
             records_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -241,19 +241,23 @@ policy action. No future true menu is provided during imagination.
         from ..planning.feasibility_delivery import delivered_condition_frame
         from ..planning.feasibility_tensor import tensorize_frame, transition_supervision
         from .candidate_feasibility import build_candidate_condition_map
-        from .condition_effect_targets import entity_ids, pad_targets, zero_targets
+        from .condition_effect_targets import entity_ids, query_ids, emit_targets, zero_targets
 
         frame, _ = delivered_condition_frame(
             self.boundary, self.decision, step=self.condition_step,
-            include_task_goals=True)
+            include_task_goals=True, include_operator_queries=True)
         batch = tensorize_frame(frame)
+        if (self.condition_batch is not None
+                and self.condition_batch.audit['robot_ids'] != batch.audit['robot_ids']):
+            raise ValueError('condition replay requires a stable ordered robot roster')
         if self.condition_batch is None:
             target, mask = zero_targets(self.condition_shape)
         else:
             supervision = transition_supervision(self.condition_batch, batch)
-            target, mask = pad_targets(
-                supervision.labels, supervision.mask, self.condition_shape)
+            target, mask = emit_targets(
+                self.condition_batch, batch, supervision, self.condition_shape)
         identities = entity_ids(frame.contexts, self.condition_shape)
+        semantic_ids = query_ids(frame.contexts, self.condition_shape)
         mapping = build_candidate_condition_map(
             self.decision.plan_menu, frame.contexts,
             self.boundary.metadata['robot_ids'], self.encoder.max_plans)
@@ -269,6 +273,10 @@ policy action. No future true menu is provided during imagination.
         skill[:, :robots] = mapping.skill
         required[:, :robots] = mapping.required
         record = dict(
+            condition_replay_schema=3,
+            target_layout='current_contexts',
+            operator_query_schema='persistent_observed_operator_queries_v1',
+            entity_identity='sha256_int31_nonzero',
             step=self.condition_step,
             episode_id=self.boundary.metadata['episode_id'],
             observation_sha256=self.boundary.identity,
@@ -276,6 +284,7 @@ policy action. No future true menu is provided during imagination.
             information_cutoff=self.boundary.metadata.get('information_cutoff'),
             target_sha256=self._array_sha256({'target': target, 'mask': mask}),
             entity_id_sha256=self._array_sha256({'entity_id': identities}),
+            query_id_sha256=self._array_sha256({'query_id': semantic_ids}),
             candidate_mapping_sha256=self._array_sha256({
                 'row': row, 'skill': skill, 'required': required,
                 'hold_slot': mapping.hold_slot}),
@@ -291,6 +300,7 @@ policy action. No future true menu is provided during imagination.
         self.condition_step += 1
         return {'condition_target': target, 'condition_mask': mask,
                 'condition_entity_id': identities,
+                'condition_query_id': semantic_ids,
                 'condition_candidate_row': row,
                 'condition_candidate_skill': skill,
                 'condition_candidate_required': required,

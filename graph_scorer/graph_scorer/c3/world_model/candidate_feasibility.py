@@ -54,6 +54,9 @@ def build_candidate_condition_map(plans, contexts, robot_ids, capacity):
     # unmapped so the observed compiler mask is preserved instead of guessing.
     lookup = {}
     for index, context in enumerate(contexts):
+        # Auxiliary operator queries are not executable compiler bindings.
+        if getattr(context, 'binding_id', '').startswith('operator-query:'):
+            continue
         key = (context.target_id, context.skill)
         lookup.setdefault(key, []).append(index)
     row = np.full((capacity, len(robots)), -1, np.int32)

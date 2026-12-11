@@ -70,7 +70,8 @@ def _required_interaction_checks(skill, state):
     return []
 
 
-def delivered_condition_frame(observed, decision, *, step, include_task_goals=False):
+def delivered_condition_frame(observed, decision, *, step, include_task_goals=False,
+                              include_operator_queries=False):
     """Convert *current already delivered* data into conditions and receipts.
 
     Source receipts are returned for persistence alongside M2 Replay records.
@@ -307,4 +308,15 @@ def delivered_condition_frame(observed, decision, *, step, include_task_goals=Fa
                   rule_program='observed_dispatch_preconditions_v1',
                   rule_program_sha256=sha256_hex(dict(version='observed_dispatch_preconditions_v1',
                       missing_predicates_preserved=True)))
+    if include_operator_queries:
+        from .operator_query_conditions import append_operator_queries
+        proof = dict(schema='delivered_operator_admission_checks_v1',
+                     snapshot_id=snapshot.snapshot_id, revision=snapshot.revision,
+                     observation_sha256=observed.identity,
+                     records=decision.admission_evidence)
+        receipts['operator_admission'] = proof
+        receipts['operator_admission_sha256'] = sha256_hex(proof)
+        frame, definition = append_operator_queries(frame, receipts)
+        receipts['operator_queries'] = definition
+        receipts['operator_queries_sha256'] = sha256_hex(definition)
     return frame,receipts
