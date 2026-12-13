@@ -100,7 +100,9 @@ def select_history_rows(
     if not ordered:
         return []
     maximum = max(1, int(maximum))
-    budget = adaptive_history_budget(ordered, minimum=minimum, maximum=maximum) if adaptive else min(maximum, len(ordered))
+    if not adaptive:
+        return ordered[-maximum:]
+    budget = adaptive_history_budget(ordered, minimum=minimum, maximum=maximum)
     budget = max(1, min(budget, len(ordered)))
     keep_recent = max(0, min(int(keep_recent), budget, len(ordered)))
     selected: Dict[int, Dict[str, Any]] = {}

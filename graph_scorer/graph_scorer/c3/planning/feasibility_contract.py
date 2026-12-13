@@ -12,9 +12,9 @@ from .canonical import canonical_bytes, sha256_hex
 from .contracts import RequestArm
 
 
-SCHEMA_VERSION = 'entity_skill_feasibility_v2'
-CONTEXT_VERSION = 'delivered_entity_task_context_v2'
-EVIDENCE_VERSION = 'scoped_delivered_gate_evidence_v2'
+SCHEMA_VERSION = 'entity_skill_feasibility_v3'
+CONTEXT_VERSION = 'delivered_entity_task_context_v3'
+EVIDENCE_VERSION = 'scoped_delivered_gate_evidence_v3'
 CHANNELS = ('reachable', 'interactable', 'task_ready')
 SKILLS = tuple(arm.value for arm in RequestArm)
 INTERACTION_SKILLS = ('PRESS', 'PICK', 'PLACE', 'OPEN', 'CLOSE')
@@ -35,6 +35,7 @@ class FactSource(str, Enum):
     MANIFEST = 'complete_declared_robot_manifest'
     COMPILER = 'compiler_task_fact'
     RULE = 'scoped_rule_check_over_delivered_facts'
+    EMPIRICAL_KB = 'empirical_kb'
 
 
 @dataclass(frozen=True)
@@ -186,11 +187,13 @@ def schema_manifest():
                   states={k: list(v) for k, v in STATES.items()},
                   label_dtype='int8', mask_dtype='bool',
                   skill_avail_scope='robot_local_support_not_target_dispatch',
-                  reachable_scope='delivered_robot_route_admission',
+                  reachable_scope='delivered_single_robot_path_reachability',
                   interactable_scope='target_preconditions_excluding_navigation',
                   task_ready_scope='compiler_precedence_and_hard_readiness',
-                  source_vocab=[x.value for x in FactSource],
+                  source_vocab=[x.value for x in FactSource if x != FactSource.EMPIRICAL_KB],
                   normalizer='raw_condition_labels_v1',
                   target_offset_segments=1, joint_resource_complete=False,
+                  joint_resource_authority='original_hard_execution_gate',
+                  entity_families=['delivered_binding', 'compiler_task_goal'],
                   physical_execution_certified=False)
     return dict(result, schema_sha256=sha256_hex(result))

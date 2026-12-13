@@ -41,6 +41,12 @@ class PolicyAdapterTest(unittest.TestCase):
         self.assertEqual(command[command.index("--worker-gpu-offset") + 1], "1")
         self.assertIn("--holdout-audit-only", command)
 
+    def test_ppo_dev_evaluation_uses_v2_discount(self):
+        request = ExperimentRequest(method="ppo", stage="eval", eval_spec=Path("dev.json"),
+                                    checkpoint=Path("model.pkl"))
+        command = build_plan(request, self.root, now=self.now, git_sha="abcdef123456").command
+        self.assertEqual(float(command[command.index("--eval-gamma") + 1]), .997)
+
     def test_m1_dev_ablation_changes_only_the_slot_input(self):
         request = ExperimentRequest(method="dreamerv3_graph", steps=2000)
         baseline = build_plan(request, self.root, now=self.now, git_sha="abcdef123456")
@@ -126,7 +132,7 @@ class PolicyAdapterTest(unittest.TestCase):
             digest = write_json(protocol, dict(
                 schema='yuexin_formal_protocol_v1', frozen_tag='v2.1-nsr-frozen',
                 frozen_commit=git('rev-parse', 'HEAD'), candidate_abi='semantic_v2',
-                training_seeds=[1, 2, 3], training_steps=20000, evaluation_gamma=.99,
+                training_seeds=[1, 2, 3], training_steps=20000, evaluation_gamma=.997,
                 train_worker_spec_sha256=spec_sha,
                 suites=dict(suite_a=suite, suite_b=dict(suite, manifest_sha256='b' * 64))))
             request = ExperimentRequest(

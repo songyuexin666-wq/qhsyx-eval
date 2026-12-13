@@ -42,3 +42,11 @@ def test_teacher_skill_minimum_parser_is_strict():
         _parse_skill_minimums(['UNKNOWN=1'])
     with pytest.raises(ValueError):
         _parse_skill_minimums(['PICK=0'])
+
+
+
+def test_semantic_replay_import_is_explicitly_unsupported():
+    import pytest
+    from prepare_c3_teacher_replay import _teacher_skill_rows
+    with pytest.raises(ValueError,match='semantic teacher Replay importer'):
+        _teacher_skill_rows(dict(plan=np.zeros(2,np.int32),candidate_valid=np.ones((2,1),bool)))

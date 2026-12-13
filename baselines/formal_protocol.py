@@ -4,12 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-import math
 import re
 import subprocess
 
 
 SCHEMA = "yuexin_formal_protocol_v1"
+EVALUATION_GAMMA = 0.997  # episode_metrics_v2, independent of training gamma
 HOLDOUT_SCHEMA = "c3_frozen_observed_openloop"
 
 
@@ -58,8 +58,8 @@ def load_protocol(request, root: Path, git_sha: str) -> dict:
     if protocol.get("candidate_abi") != "semantic_v2":
         raise ValueError("本比较协议要求所有方法使用同一 semantic_v2 worker 观测。")
     gamma = protocol.get("evaluation_gamma")
-    if type(gamma) not in (float, int) or not math.isfinite(gamma) or not 0 < gamma <= 1:
-        raise ValueError("正式协议须绑定每决策段折扣系数 evaluation_gamma。")
+    if gamma != EVALUATION_GAMMA:
+        raise ValueError(f"episode_metrics_v2 要求 evaluation_gamma={EVALUATION_GAMMA}。")
     suites = protocol.get("suites", {})
     if set(suites) != {"suite_a", "suite_b"}:
         raise ValueError("正式协议必须同时封存 Suite-A 和 Suite-B。")

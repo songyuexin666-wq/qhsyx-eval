@@ -5,6 +5,7 @@ route memory and real PlanAction identities can feed the upstream learner withou
 pretending the privileged 16-fact prototype has the same observation contract.
 """
 from __future__ import annotations
+from ..planning.action_space import MENU_CONTRACT_VERSION
 from copy import deepcopy
 from dataclasses import dataclass
 import json
@@ -89,8 +90,26 @@ class ObservedBoundary:
         (directory/'observation.json').write_text(json.dumps(self.metadata,ensure_ascii=False,indent=2)+'\n')
 
 
+def validate_typed_semantics(typed_semantics,tracks,cutoff):
+    rows=deepcopy(list(typed_semantics)); seen=set()
+    for row in rows:
+        if not isinstance(row,Mapping) or set(row)!={'target_id','kind','track_version','capture_time','evidence_refs'}:
+            raise ValueError('invalid typed semantic evidence fields')
+        track=tracks.get(row['target_id'])
+        if (row['target_id'] in seen or track is None or track.status not in ('CONFIRMED','ATTACHED')
+                or row['kind'] not in ('door','button','object','receptacle')
+                or type(row['track_version']) is not int or row['track_version']!=track.track_version
+                or type(row['capture_time']) not in (int,float)
+                or row['capture_time']!=track.last_capture_time
+                or not math.isfinite(row['capture_time']) or not 0<=row['capture_time']<=cutoff
+                or not row['evidence_refs'] or tuple(row['evidence_refs'])!=tuple(track.evidence_refs)):
+            raise ValueError('typed evidence is not a delivered confirmed track')
+        seen.add(row['target_id'])
+    return rows
+
+
 def build_observed_boundary(policy_input, decision, delivered_rgbd, *, episode_id,
-                            skill_state=None):
+                            skill_state=None, typed_semantics=None):
     """Export the exact delivered policy input used to build this decision.
 
     Frames must match the producer's evidence hashes, IDs and delivery cutoff.
@@ -204,11 +223,18 @@ def build_observed_boundary(policy_input, decision, delivered_rgbd, *, episode_i
               'hetero_graph':graph.to_payload(),
               'plan_menu':[json.loads(canonical_bytes(p)) for p in decision.plan_menu],
               'action_table_sha256':decision.action_table_sha256,
+              'menu_contract_version':MENU_CONTRACT_VERSION,
               'tensor_sha256':{k:_array_sha256(v) for k,v in tensors.items()},
               'scope':('delivered observations plus noisy simulator semantic proxy; '
                        'no direct annotation pose or predicted outcomes'
                        if provenance.get('semantic_training_teacher') else
                        'delivered observations; no simulator facility truth or predicted outcomes')}
+    if typed_semantics is not None:
+        if not provenance.get('semantic_training_teacher'):
+            raise ValueError('typed proxy evidence requires declared semantic teacher')
+        tracks={t.global_track_id:t for t in cycle['semantic_belief'].tracks}
+        rows=validate_typed_semantics(typed_semantics,tracks,cutoff)
+        metadata['typed_semantics']=dict(schema='delivered_noisy_semantic_type_v1',rows=rows)
     metadata['observation_sha256']=sha256_hex(metadata)
     return ObservedBoundary(metadata,tensors)
 

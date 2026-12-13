@@ -34,61 +34,30 @@ def test_crossfloor_collector_counts_only_adjacent_directions():
 
 
 def test_independent_holdout_finalize_records_audit_and_new_hash(tmp_path):
-    from prepare_c3_independent_holdout import finalize
-    import hashlib
-
-    dataset = tmp_path / 'holdout'
-    replay = tmp_path / 'replay'
-    dataset.mkdir()
-    replay.mkdir()
-    episode = dataset / 'episode_000.npz'
-    episode.write_bytes(b'holdout episode bytes')
-    row = dict(file=episode.name, sha256=hashlib.sha256(
-        episode.read_bytes()).hexdigest(), observations=21, transitions=20,
-               scene_id='heldout_scene', variant_id='heldout_variant',
-               episode_seed=9001)
-    manifest = dict(schema='c3_frozen_observed_openloop', seed=7001,
-                    max_horizon=20, episodes=[row], training_replay_excluded=True)
-    manifest['frozen_sha256'] = hashlib.sha256(
-        json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()
-    ).hexdigest()
-    (dataset / 'manifest.json').write_text(json.dumps(manifest))
-    training_spec = tmp_path / 'training.json'
-    training_spec.write_text(json.dumps({
-        'exclude_scene_ids': ['heldout_scene'],
-        'exclude_task_variant_ids': []}))
-    result = finalize(dataset, training_spec, 7000, [replay])
-    assert result['independence']['status'] == 'verified'
-    locked = json.loads((dataset / 'manifest.json').read_text())
-    assert locked['independence']['episode_hash_overlap_count'] == 0
-    assert locked['frozen_sha256'] != manifest['frozen_sha256']
+    from test_holdout_audit_v2 import HoldoutAuditV2Tests
+    case = HoldoutAuditV2Tests()
+    try:
+        root, dataset, replay, run, ts, hs, finalize = case.fixture()
+        old = json.loads((dataset/'manifest.json').read_text())['frozen_sha256']
+        result = finalize()
+        assert result['independence']['status'] == 'verified'
+        assert result['frozen_sha256'] != old
+    finally:
+        case.doCleanups()
 
 
 def test_independent_holdout_rejects_training_replay_hash_overlap(tmp_path):
-    from prepare_c3_independent_holdout import finalize
-    import hashlib
-
-    dataset = tmp_path / 'holdout'
-    replay = tmp_path / 'replay'
-    dataset.mkdir()
-    replay.mkdir()
-    payload = b'episode bytes shared with training'
-    episode = dataset / 'episode_000.npz'
-    episode.write_bytes(payload)
-    (replay / 'same.npz').write_bytes(payload)
-    row = dict(file=episode.name, sha256=hashlib.sha256(payload).hexdigest(),
-               observations=21, transitions=20, scene_id='heldout_scene',
-               variant_id='heldout_variant', episode_seed=9001)
-    manifest = dict(schema='c3_frozen_observed_openloop', seed=7001,
-                    max_horizon=20, episodes=[row])
-    manifest['frozen_sha256'] = hashlib.sha256(
-        json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()
-    ).hexdigest()
-    (dataset / 'manifest.json').write_text(json.dumps(manifest))
-    training_spec = tmp_path / 'training.json'
-    training_spec.write_text(json.dumps({'exclude_scene_ids': ['heldout_scene']}))
-    with pytest.raises(ValueError, match='occur in training replay'):
-        finalize(dataset, training_spec, 7000, [replay])
+    from test_holdout_audit_v2 import HoldoutAuditV2Tests
+    case = HoldoutAuditV2Tests()
+    try:
+        root, dataset, replay, run, ts, hs, finalize = case.fixture()
+        with np.load(dataset/'episode.npz', allow_pickle=False) as frozen:
+            values = {name.removeprefix('obs__'): frozen[name] for name in frozen.files}
+        np.savez(replay/'t-a-0-2.npz', **values)
+        with pytest.raises(ValueError, match='occurs in training replay'):
+            finalize()
+    finally:
+        case.doCleanups()
 
 
 def test_policy_candidate_audit_uses_current_skill_state_width():
@@ -804,6 +773,7 @@ def test_spawn_and_macro_endpoint_enforce_body_clearance():
     state = NS(position=np.asarray([.5,0.,.5]))
     agent = NS(get_state=lambda:state,set_state=lambda updated:None)
     p = object.__new__(HabitatObservedProvider)
+    p.interaction_clearance_m = .05
     p.agents = {'g1':agent}
     p.sim = NS(pathfinder=pf)
     p.robot_floor_y = {'g1':0.}
@@ -851,6 +821,7 @@ def test_interaction_contact_detour_uses_delivered_cells_or_reports_block(detour
     state = NS(position=np.asarray([1.5,0.,1.5]))
     agent = NS(get_state=lambda:state,set_state=lambda updated:None)
     provider = object.__new__(HabitatObservedProvider)
+    provider.interaction_clearance_m = .05
     provider.agents = {'g1':agent}
     provider.sim = NS(pathfinder=Pathfinder())
     provider.producer = NS(grid=grid,origin_xy=(0.,0.),resolution_m=1.,map_revision=1)
@@ -895,6 +866,7 @@ def test_contact_detour_accepts_another_observed_approach_endpoint():
     grid[1,4]=1  # the original endpoint is unavailable after contact
     state=NS(position=np.asarray([1.5,0.,1.5]),rotation=None)
     provider=object.__new__(HabitatObservedProvider)
+    provider.interaction_clearance_m = .05
     provider.agents={'g1':NS(get_state=lambda:state,set_state=lambda updated:None)}
     provider.sim=NS(pathfinder=Pathfinder())
     provider.producer=NS(grid=grid,origin_xy=(0.,0.),resolution_m=1.,map_revision=1)
@@ -920,6 +892,7 @@ def test_contact_detour_prefers_close_observed_approach_when_available():
     from c3_dreamerv3_habitat_env import HabitatObservedProvider
 
     provider=object.__new__(HabitatObservedProvider)
+    provider.interaction_clearance_m = .05
     provider.producer=NS(grid=np.zeros((7,7),np.int8),origin_xy=(0.,0.),
                          resolution_m=1.,map_revision=1)
     provider.robot_floor_id={'g1':0}
@@ -947,6 +920,7 @@ def test_interaction_commit_checks_clearance_between_waypoints():
     grid[1,1:5]=0
     state=NS(position=np.asarray([1.5,0.,1.5]),rotation=None)
     provider=object.__new__(HabitatObservedProvider)
+    provider.interaction_clearance_m = .05
     provider.agents={'g1':NS(get_state=lambda:state,set_state=lambda updated:None)}
     provider.sim=NS(pathfinder=Pathfinder())
     provider.producer=NS(grid=grid,origin_xy=(0.,0.),resolution_m=1.,map_revision=1)
@@ -1281,31 +1255,22 @@ def test_delivered_astar_searches_longer_clearance_safe_route():
 
 
 def test_frozen_holdout_gate_verifies_episode_bytes(tmp_path):
-    import hashlib
+    from test_holdout_audit_v2 import HoldoutAuditV2Tests
     from train_c3_dreamerv3_official import verify_frozen_holdout
-    frozen = tmp_path/'frozen'
-    frozen.mkdir()
-    episode = frozen/'episode_000.npz'
-    episode.write_bytes(b'fixed-evaluation-bytes')
-    manifest = dict(
-        schema='c3_frozen_observed_openloop',seed=22,max_horizon=20,
-        training_replay_excluded=True,
-        episodes=[dict(file=episode.name,sha256=hashlib.sha256(
-            episode.read_bytes()).hexdigest(),scene_id='heldout',variant_id=None,
-            episode_seed=33)])
-    payload=json.dumps(manifest,sort_keys=True,separators=(',',':'),
-                       ensure_ascii=False).encode()
-    manifest['frozen_sha256']=hashlib.sha256(payload).hexdigest()
-    (frozen/'manifest.json').write_text(json.dumps(manifest))
-    result=verify_frozen_holdout(
-        frozen,training_seed=11,logdir=tmp_path/'run',
-        training_spec={'exclude_scene_ids':['heldout']})
-    assert result['files_verified']==1
-    episode.write_bytes(b'mutated')
-    with pytest.raises(ValueError,match='episode hash mismatch'):
-        verify_frozen_holdout(
-            frozen,training_seed=11,logdir=tmp_path/'run',
-            training_spec={'exclude_scene_ids':['heldout']})
+    case = HoldoutAuditV2Tests()
+    try:
+        root, dataset, replay, run, ts, hs, finalize = case.fixture()
+        finalize()
+        spec = json.loads(ts.read_text())
+        result = verify_frozen_holdout(dataset, training_seed=1,
+                                       logdir=root/'future-run', training_spec=spec)
+        assert result['files_verified'] == 1
+        (dataset/'episode.npz').write_bytes(b'mutated')
+        with pytest.raises(ValueError, match='episode hash mismatch'):
+            verify_frozen_holdout(dataset, training_seed=1,
+                                  logdir=root/'future-run', training_spec=spec)
+    finally:
+        case.doCleanups()
 
 
 def test_trajectory_audit_rejects_same_first_segments(tmp_path):

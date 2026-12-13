@@ -18,6 +18,8 @@ import numpy as np
 from graph_scorer.c3.world_model.crossfloor_data import (
     directional_targets_reached, floor_transitions)
 from evaluate_c3_policy import make_agent
+from c3_evaluation_contract import pin_checkpoint
+from c3_training_provenance import freeze_worker_spec, teacher_generator, actual_reset
 from evaluate_c3_world_model import file_sha256
 from train_c3_dreamerv3_official import (
     WorkerEnv, _scene_pool, verify_upstream, worker_specs)
@@ -72,6 +74,8 @@ def collect(args):
     original = json.loads(args.worker_spec.read_text())
     if original.get('qualification') != 'habitat_observed_exploration':
         raise ValueError('collector requires the formal Habitat training spec')
+    if original.get('kwargs', {}).get('candidate_abi', 'legacy_v1') != 'legacy_v1':
+        raise ValueError('semantic teacher Replay collector/importer is unavailable')
     matches = [row for row in _scene_pool(original)
                if row['scene_id'] == args.scene_id]
     if len(matches) != 1 or matches[0]['scene_category'] != 'elevator_multifloor':
@@ -93,6 +97,7 @@ def collect(args):
     spec.pop('exclude_task_variant_ids', None)
     spec['worker_scenes'] = [assignment]
     spec['kwargs']['seed'] = args.seed
+    spec = freeze_worker_spec(args.worker_spec, output, resolved=spec)
     worker_spec = worker_specs(spec, 1, 1, 0,
                                output_root=output / 'habitat')[0]
     worker = WorkerEnv(str(args.worker_python), worker_spec,
@@ -102,8 +107,9 @@ def collect(args):
         upstream = verify_upstream(args.upstream)
         import sys
         sys.path.insert(0, str(upstream))
+        pinned = pin_checkpoint(args.run.resolve(), output)
         agent, obs_space, agent_sha = make_agent(
-            args.run.resolve(), output, worker, 'greedy', 'cpu')
+            args.run.resolve(), output, worker, 'greedy', 'cpu', pinned=pinned)
         spaces = {key:dict(dtype=value.dtype.str, shape=list(value.shape))
                   for key, value in obs_space.items()}
         action_space = worker.act_space['plan']
@@ -112,12 +118,11 @@ def collect(args):
         metadata = dict(schema='c3_training_crossfloor_replay_v2',
             source='training_scene_only', scene_id=args.scene_id,
             selected_variant_id=args.variant_id,
-            worker_spec_sha256=file_sha256(args.worker_spec),
+            worker_spec_path=str(output / 'worker_spec.json'),
+            worker_spec_sha256=file_sha256(output / 'worker_spec.json'),
+            worker_spec_inputs_path=str(output / 'worker_spec_inputs.json'),
             environment_source_sha256=file_sha256(environment_source),
-            source_checkpoint_config_sha256=file_sha256(args.run / 'config.yaml'),
-            source_checkpoint_agent_sha256=file_sha256(
-                args.run / 'ckpt' / (args.run / 'ckpt/latest').read_text().strip()
-                / 'agent.pkl'),
+            **teacher_generator(pinned),
             policy_impl_sha256=agent_sha,
             behavior='observed_task_progress_teacher_v1',
             seed=args.seed,
@@ -189,6 +194,8 @@ def collect(args):
                 floor_transitions=transitions,
                 final_floor_coverage=selected_rewards[-1]['floor_coverage_fraction'],
                 failure_reason=selected_rewards[-1]['failure_reason'])
+            row.update(actual_reset(dict(worker.worker_info,
+                scene_id=args.scene_id, variant_id=assignment_info.get('variant_id'))))
             episodes.append(row)
             _write_manifest(output, metadata, episodes)
             print(json.dumps(dict(index=index, **row), ensure_ascii=False), flush=True)

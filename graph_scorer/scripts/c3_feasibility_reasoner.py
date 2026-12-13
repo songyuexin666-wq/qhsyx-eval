@@ -1,0 +1,41 @@
+"""Independent pure JAX rule scores; empirical correction stays explicit."""
+import jax.numpy as jnp
+
+class DifferentiableFeasibilityReasoner:
+    """Gather complete controls using routing indices, never menu features.
+
+    Unknown applicability remains an uncertain factor; known N/A is neutral.
+    A witnessed false conjunct decides known-false even with missing others.
+    HOLD/KEEP have no entity conditions; local skill support is still checked.
+    """
+    def __call__(self, probability, applicable, applicability_known, known,
+                 entity, skill, mapped, skill_avail, skill_known,
+                 kappa=1., residual=0.):
+        e, r = probability.shape[-4:-2]
+        prefix = probability.shape[:-4]
+        k = entity.shape[-2]
+        def gather(array):
+            flat=array.reshape((-1,e,r,10,3))
+            en=entity.reshape((-1,k,r)); sk=skill.reshape((-1,k,r))
+            return flat[jnp.arange(flat.shape[0])[:,None,None],jnp.clip(en,0,e-1),
+                        jnp.arange(r)[None,None,:],jnp.clip(sk,0,9)].reshape((*prefix,k,r,3))
+        p, app, ak, kn = map(gather,(probability,applicable,applicability_known,known))
+        targetless=(skill==2)|(skill==3)
+        routed=mapped & (entity>=0) & (entity<e) & (skill>=0) & (skill<10)
+        na=ak & ~app
+        factors=jnp.where(targetless[...,None]|na,1.,jnp.where(routed[...,None],p,.5))
+        ck=targetless[...,None]|(routed[...,None] & (na | (ak & kn)))
+        sf=skill_avail.reshape((-1,r,10)); skn=skill_known.reshape((-1,r,10))
+        s=skill.reshape((-1,k,r)); b=jnp.arange(sf.shape[0])[:,None,None]; rr=jnp.arange(r)[None,None,:]
+        support=sf[b,rr,jnp.clip(s,0,9)].reshape((*prefix,k,r))
+        support_known=skn[b,rr,jnp.clip(s,0,9)].reshape((*prefix,k,r)) & (skill>=0)&(skill<10)
+        support=jnp.where(support_known,support,.5)
+        rule=jnp.prod(factors,(-1,-2))*jnp.prod(support,-1)
+        known_false=jnp.any(ck & (factors==0),(-1,-2))|jnp.any(support_known & (support==0),-1)
+        certain=known_false | (jnp.all(ck,(-1,-2)) & jnp.all(support_known,-1))
+        # Odds correction written without logit(kappa) or logit(rule): safe at endpoints.
+        base=jnp.clip(jnp.asarray(kappa),0.,1.)
+        odds=jnp.exp(jnp.clip(jnp.asarray(residual),-30.,30.))
+        success=rule*(base*odds/(1-base+base*odds))
+        return dict(rule_prob=rule,known=certain,channel_contribution=jnp.prod(factors,-2),
+                    success_prob=success)

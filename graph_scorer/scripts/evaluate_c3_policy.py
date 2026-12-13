@@ -6,6 +6,7 @@ open-loop prediction score and never adds holdout transitions to replay.
 """
 from __future__ import annotations
 
+import time
 import argparse
 from collections import Counter
 import hashlib
@@ -14,25 +15,17 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 
 import numpy as np
 
 from evaluate_c3_world_model import choose_observed_plan, file_sha256, verify_dataset
+from c3_evaluation_contract import (DISCOUNT_GAMMA, pin_checkpoint, verify_checkpoint,
+    load_checkpoint, validate_checkpoint_audit, episode_metrics_v2, code_identity,
+    observation_sha256)
 from train_c3_dreamerv3_official import WorkerEnv, worker_specs, verify_upstream
 
 SKILL_STATE_WIDTH = 26
 
-
-def observation_sha256(observation, keys):
-    digest = hashlib.sha256()
-    for key in sorted(keys):
-        value = np.ascontiguousarray(observation[key])
-        digest.update(key.encode() + b'\0')
-        digest.update(value.dtype.str.encode() + b'\0')
-        digest.update(json.dumps(value.shape).encode() + b'\0')
-        digest.update(value.tobytes())
-    return digest.hexdigest()
 
 
 def verify_episode_start(dataset, reference, spaces, actual_hash):
@@ -88,31 +81,21 @@ def observed_candidate_audit(observation):
                 call_slots=call, select_slots=select)
 
 
-def resolve_actor_checkpoint(run, checkpoint_id=None):
-    checkpoint_id = checkpoint_id or (run / 'ckpt/latest').read_text().strip()
-    if not checkpoint_id or Path(checkpoint_id).name != checkpoint_id or checkpoint_id in {'.', '..'}:
-        raise ValueError('invalid checkpoint ID')
-    directory = run / 'ckpt' / checkpoint_id
-    return directory, file_sha256(directory / 'agent.pkl'), file_sha256(run / 'config.yaml')
-
-
-def make_agent(run, output, worker, action_selection, policy_platform, checkpoint_binding=None):
+def make_agent(run, output, worker, action_selection, policy_platform, pinned=None):
     import elements
     import c3_dreamerv3_graph_agent as agent_module
 
-    checkpoint_dir, checkpoint_sha256, config_sha256 = (
-        resolve_actor_checkpoint(run) if checkpoint_binding is None else checkpoint_binding)
 
+    pinned = pinned if pinned is not None else pin_checkpoint(run, output)
+    verify_checkpoint(pinned)
     obs_space = {key: value for key, value in worker.obs_space.items()
                  if not key.startswith('log/')}
     act_space = {key: value for key, value in worker.act_space.items()
                  if key != 'reset'}
-    config = elements.Config.load(str(run / 'config.yaml')).update(
+    config = elements.Config.load(pinned['config_path']).update(
         logdir=str(output),
         **{'jax.platform': policy_platform, 'jax.prealloc': False,
            'jax.profiler': False})
-    if file_sha256(run / 'config.yaml') != config_sha256:
-        raise ValueError('actor config changed during loading')
     nested = dict(config)
     nested['jax'] = dict(config.jax)
     nested['jax']['precompile'] = False
@@ -128,45 +111,58 @@ def make_agent(run, output, worker, action_selection, policy_platform, checkpoin
         batch_length=config.batch_length,
         replay_context=config.replay_context,
         report_length=config.report_length, replica=0, replicas=1))
-    checkpoint = elements.Checkpoint(elements.Path(str(run / 'ckpt')))
-    checkpoint.agent = agent
-    checkpoint.load(path=str(checkpoint_dir), keys=['agent'])
-    if file_sha256(checkpoint_dir / 'agent.pkl') != checkpoint_sha256:
-        raise ValueError('actor checkpoint changed during loading')
+    load_checkpoint(elements, agent, pinned)
     return agent, obs_space, file_sha256(Path(agent_module.__file__))
 
 
 def evaluate(args):
+    if getattr(args,'nsr_explanations',False) and (args.method!='actor' or args.action_selection!='greedy'):
+        raise ValueError('NSR explanations require greedy actor evaluation with origin belief logs')
     os.environ['JAX_PLATFORMS'] = args.policy_platform
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
     output = args.output.resolve()
     if output.exists() and any(output.iterdir()):
         raise FileExistsError(f'evaluation output must be new and empty: {output}')
     output.mkdir(parents=True, exist_ok=True)
-    if args.method == 'actor' and args.run is None:
+    if getattr(args, 'method', 'actor') == 'actor' and args.run is None:
         raise ValueError('actor evaluation requires --run')
-    run = args.run.resolve() if args.method == 'actor' else None
-    checkpoint_id = checkpoint_sha256 = config_sha256 = checkpoint_dir = None
-    if run is not None:
-        checkpoint_dir, checkpoint_sha256, config_sha256 = resolve_actor_checkpoint(
-            run, args.checkpoint_id)
-        checkpoint_id = checkpoint_dir.name
-        if args.checkpoint_sha256 and checkpoint_sha256 != args.checkpoint_sha256:
-            raise ValueError('checkpoint digest differs from the declared run')
-        if args.config_sha256 and config_sha256 != args.config_sha256:
-            raise ValueError('config digest differs from the declared run')
+    run = args.run.resolve() if args.run is not None else None
     _, frozen = verify_dataset(args.dataset)
-    if (args.require_independent and
-            (frozen.get('independence') or {}).get('status') != 'verified'):
-        raise ValueError('dataset has no verified independent holdout audit')
+    audit = None
+    if args.require_independent:
+        from c3_holdout_audit import validate_independence
+        audit = validate_independence(frozen, required_scope=args.independence_scope)
+        if str(args.dataset.resolve()) != audit['dataset']:
+            raise ValueError('audit belongs to another holdout dataset')
+        if args.method == 'actor' and str(run) not in audit['source_runs']:
+            raise ValueError('evaluated run is not covered by the independence audit')
     if (frozen.get('schema') != 'c3_frozen_observed_openloop'
             or not frozen.get('training_replay_excluded')
             or file_sha256(args.worker_spec) != frozen['worker_spec_sha256']):
         raise ValueError('holdout spec or manifest mismatch')
+    pinned = pin_checkpoint(run, output, getattr(args, 'checkpoint_id', None)) if args.method == 'actor' else None
+    if pinned is not None:
+        for name, field in (('checkpoint_sha256', 'agent_sha256'), ('config_sha256', 'config_sha256')):
+            expected_digest = getattr(args, name, None)
+            if expected_digest is not None and pinned[field] != expected_digest:
+                raise ValueError(f'{name} differs from the declared run')
+    if pinned is not None and audit is not None:
+        validate_checkpoint_audit(pinned, audit)
+    identity = code_identity()
+    evaluation_config = dict(method=args.method, max_segments=args.max_segments,
+        action_selection=args.action_selection, worker_spec_sha256=frozen['worker_spec_sha256'])
+    config_sha256 = hashlib.sha256(json.dumps(evaluation_config, sort_keys=True).encode()).hexdigest()
     expected = frozen['episodes'][args.start_index:args.start_index + args.episodes]
     if len(expected) != args.episodes:
         raise ValueError('requested more episodes than the fixed holdout contains')
     spec = json.loads(args.worker_spec.read_text())
+    stress=spec.get('kwargs',{}).get('nsr_stress_protocol')
+    if bool(stress)!=bool(getattr(args,'nsr_stress_arm',None)):
+        raise ValueError('stress worker and explicit stress arm must be supplied together')
+    if stress:
+        from c3_nsr_stress import validate_protocol
+        validate_protocol(stress)
+        if args.method!='actor': raise ValueError('stress comparison requires NSR actor')
     spec = worker_specs(spec, 1, 1, args.worker_gpu_offset,
                         output_root=output / 'habitat')[0]
     worker = WorkerEnv(str(args.worker_python), spec, timeout=args.worker_timeout,
@@ -183,12 +179,8 @@ def evaluate(args):
         for _ in range(args.start_index):
             worker.step({'reset': True, 'plan': np.int32(0)})
         agent = obs_space = agent_source_sha256 = None
-        if args.method == 'actor':
-            upstream = verify_upstream(args.upstream)
-            sys.path.insert(0, str(upstream))
-            agent, obs_space, agent_source_sha256 = make_agent(
-                run, output, worker, args.action_selection,
-                args.policy_platform, (checkpoint_dir, checkpoint_sha256, config_sha256))
+        nsr_model_identity=None
+        nsr_audit=None; kb_resets=[]
         reward_path = output / 'habitat' / 'worker_000' / 'segment_rewards.jsonl'
         reward_rows_seen = 0
         episodes = []
@@ -202,34 +194,80 @@ def evaluate(args):
             if actual != wanted:
                 raise ValueError(f'holdout episode {index} changed: {actual} != {wanted}')
             start_hash = observation_sha256(observation, actual_spaces)
-            if args.require_independent:
-                verify_episode_start(args.dataset, reference, actual_spaces, start_hash)
+            verify_episode_start(args.dataset, reference, actual_spaces, start_hash)
+            if 'kb_reliability' in observation:
+                from c3_nsr_evaluation import audit_kb_reset
+                kb_resets.append(audit_kb_reset(worker.worker_info['nsr_directory'],observation))
+            if args.method == 'actor' and agent is None:
+                upstream = verify_upstream(args.upstream)
+                sys.path.insert(0, str(upstream))
+                agent, obs_space, agent_source_sha256 = make_agent(
+                    run, output, worker, args.action_selection,
+                    args.policy_platform, pinned=pinned)
+                if getattr(agent.model,'nsr_enabled',False):
+                    from c3_nsr_evaluation import validate_binding
+                    import elements
+                    nsr_audit=validate_binding(run,pinned,getattr(args,'nsr_experiment',None),frozen,
+                        dict(elements.Config.load(pinned['config_path']).agent))
+                    if stress:
+                        if not agent.model.kb_enabled: raise ValueError('stress three arms require common KB checkpoint')
+                        if args.nsr_stress_arm in ('static_rules','dynamic_kb'): agent.model.lambda_res=0.
+                if getattr(args,'nsr_explanations',False):
+                    from c3_nsr_diagnostics import model_snapshot_identity
+                    if not getattr(agent.model,'nsr_enabled',False):
+                        raise ValueError('NSR explanations require an NSR checkpoint')
+                    nsr_model_identity=model_snapshot_identity(agent.params,dict(agent.model.config),
+                        training_state=('trained' if int(agent.n_updates)>0 else 'untrained'),
+                        source_files=[Path(__file__).with_name(name) for name in
+                            ('c3_dreamerv3_graph_agent.py','c3_nsr_policy.py','c3_condition_effect.py')])
+
             with (output / 'episode_starts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(index=index, scene_id=actual[0],
                     episode_seed=actual[2], observation_sha256=start_hash)) + '\n')
             carry = agent.init_policy(1) if agent is not None else None
-            total_reward = 0.0
-            discounted_return = 0.0
+            rewards = []
             steps = 0
-            decision_times = []
+            stress_attempted=0; stress_alternatives=0
+            stage_latency=[]
             for step in range(args.max_segments):
-                started = time.perf_counter()
+                decision_start=time.perf_counter()
                 if agent is None:
                     slot = choose_observed_plan(observation, step, 1,
                                                 int(frozen['seed']) + index)
                 else:
-                    batch = {key: np.asarray(observation[key])[None]
+                    policy_observation=observation
+                    if stress:
+                        from c3_nsr_stress import policy_inputs
+                        policy_observation=policy_inputs(observation,stress,args.nsr_stress_arm)
+                    batch = {key: np.asarray(policy_observation[key])[None]
                              for key in obs_space}
                     mode = 'eval' if args.action_selection == 'greedy' else 'train'
                     carry, action, policy_out = agent.policy(carry, batch, mode=mode)
                     slot = int(np.asarray(action['plan'])[0])
-                decision_times.append((time.perf_counter() - started) * 1000)
+                if agent is not None:
+                    from profile_c3_latency_and_menu import synchronize_tree
+                    synchronize_tree((carry,action,policy_out))
+                policy_ms=(time.perf_counter()-decision_start)*1000
                 if agent is not None and any(bool(np.asarray(policy_out.get(key, False)).any())
                         for key in ('log/empty_candidates', 'log/unresolved_semantic_tie')):
                     raise ValueError('semantic policy has no unique valid physical selection')
                 mask_key = 'candidate_valid' if 'candidate_valid' in observation else 'candidatevalid'
                 if not np.asarray(observation[mask_key])[slot]:
                     raise ValueError(f'policy selected invalid plan {slot}')
+                if nsr_model_identity is not None:
+                    from c3_nsr_diagnostics import export_policy_explanation
+                    export_policy_explanation(worker.worker_info['nsr_directory'],step,slot,policy_out,
+                        output/'explanations'/f'episode_{index:03d}_step_{step:06d}.json',
+                        model_identity=nsr_model_identity)
+                if stress:
+                    from explain_c3_feasibility import plan_from_dict
+                    from c3_nsr_diagnostics import action_identity
+                    menu=[plan_from_dict(p) for p in json.loads((Path(worker.worker_info['nsr_directory'])/
+                        f'menu_{step:06d}.json').read_text())]
+                    chosen=menu[slot]
+                    stress_attempted+=any((c.robot_id,c.arm.value,c.target_id)==
+                        (stress['robot_id'],stress['skill'],stress['target_id']) for c in chosen.controls)
+                    stress_alternatives+=any(action_identity(p) in stress['alternatives'] for p in menu)
                 candidate_audit = observed_candidate_audit(observation)
                 ranking = None
                 if agent is not None and args.action_selection == 'greedy':
@@ -247,12 +285,13 @@ def evaluate(args):
                         select_margin=(selected_logit - float(logits[best_select])
                                        if best_select is not None else None),
                         select_decoder_logits={str(index): float(decoder_logits[index])
-                                               for index in select_slots})
+                                               for index in select_slots} if decoder_logits is not None else None)
                 with (output / 'actions.jsonl').open('a') as stream:
                     stream.write(json.dumps(dict(index=index,
                         decision_step=step + 1, plan_slot=slot,
                         candidate_audit=candidate_audit,
                         ranking=ranking)) + '\n')
+                worker_start=time.perf_counter()
                 try:
                     observation = worker.step({'reset': False,
                                                'plan': np.int32(slot)})
@@ -270,9 +309,9 @@ def evaluate(args):
                     (output / 'failure.json').write_text(
                         json.dumps(failure, indent=2, ensure_ascii=False) + '\n')
                     raise
-                reward = float(observation['reward'])
-                total_reward += reward
-                discounted_return += args.gamma ** steps * reward
+                stage_latency.append(dict(step=step,policy_ms=policy_ms,worker_ms=(time.perf_counter()-worker_start)*1000,
+                    includes_lazy_compile=(index==0 and step==0 and agent is not None)))
+                rewards.append(float(observation['reward']))
                 steps += 1
                 if bool(observation['is_last']):
                     break
@@ -292,13 +331,6 @@ def evaluate(args):
                                               for v in current)),
                        task_failed=bool(sum(v['raw']['task_failure']
                                             for v in current)),
-                       return_=total_reward,
-                       discounted_return=discounted_return,
-                       gamma=args.gamma,
-                       simulated_time_s=sum(v['raw']['time_s'] for v in current),
-                       collision_count=sum(v['raw']['collision_count'] for v in current),
-                       energy_wh=sum(v['raw']['energy_wh'] for v in current),
-                       decision_latency_p95_ms=float(np.percentile(decision_times, 95)),
                        coverage_fraction=last['coverage_fraction'],
                        minimum_floor_coverage_fraction=(
                            last['minimum_floor_coverage_fraction']),
@@ -306,23 +338,53 @@ def evaluate(args):
                        task_completion_order=last.get('task_completion_order'),
                        task_order_rejected=last.get('task_order_rejected'),
                        failure_reason=last['failure_reason'])
+            row = episode_metrics_v2(rewards, current, **row,
+                reset_seed=actual[2],
+                reset=dict(episode_seed=actual[2], worker_seed=worker.worker_info.get('seed'),
+                    spawn_resolution_distance_m=worker.worker_info.get('spawn_resolution_distance_m')),
+                condition_id=assignment.get('condition_id', actual[1]),
+                scene_assignment_sha256=hashlib.sha256(json.dumps(
+                    assignment, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
+                frozen_sha256=frozen['frozen_sha256'],
+                episode_data_sha256=reference['sha256'],
+                worker_spec_sha256=frozen['worker_spec_sha256'],
+                config_sha256=config_sha256, evaluation_config=evaluation_config,
+                checkpoint=pinned, **identity)
+            if stress:
+                from c3_nsr_stress import summarize
+                fault_path=Path(worker.worker_info['nsr_directory'])/'stress_faults.json'
+                faults=json.loads(fault_path.read_text())['events'] if fault_path.exists() else []
+                row['nsr_stress']=summarize(stress,faults,attempted=stress_attempted,
+                    alternatives_available=stress_alternatives)
+            row['stage_latency']=stage_latency
+            # Keep prior Dev report fields as aliases of the v2 accounting.
+            totals = row['physical_totals']
+            row.update(gamma=row['discount_gamma'], simulated_time_s=totals['time_s'],
+                       collision_count=totals['collision_count'], energy_wh=totals['energy_wh'],
+                       decision_latency_p95_ms=float(np.percentile(
+                           [stage['policy_ms'] for stage in stage_latency], 95)))
             episodes.append(row)
             # A long Habitat run may hit its scheduler limit before all held-out
             # episodes finish. Keep completed episode outcomes reviewable.
-            with (output / 'episodes.jsonl').open('a') as stream:
-                stream.write(json.dumps(row, ensure_ascii=False) + '\n')
+            for filename in ('episode_metrics_v2.jsonl', 'episodes.jsonl'):
+                with (output / filename).open('a') as stream:
+                    stream.write(json.dumps(row, ensure_ascii=False) + '\n')
             print(json.dumps(row, ensure_ascii=False), flush=True)
+        if pinned is not None:
+            verify_checkpoint(pinned)
         report = dict(schema='c3_frozen_closedloop_report', method=args.method,
                       action_selection=(args.action_selection if agent is not None
                                         else 'priority'),
                       policy_platform=(args.policy_platform if agent is not None
                                        else None),
                       policy_impl_sha256=agent_source_sha256,
-                      checkpoint_id=checkpoint_id,
-                      checkpoint_agent_sha256=checkpoint_sha256,
-                      config_sha256=config_sha256,
+                      checkpoint_id=pinned['id'] if pinned else None,
+                      checkpoint_agent_sha256=pinned['agent_sha256'] if pinned else None,
+                      checkpoint=pinned, discount_gamma=DISCOUNT_GAMMA,
+                      config_sha256=config_sha256, evaluation_config=evaluation_config, nsr_audit=nsr_audit,kb_resets=kb_resets, **identity,
                       frozen_sha256=frozen['frozen_sha256'],
                       independence=frozen.get('independence'),
+                      nsr_stress=dict(protocol=stress,arm=args.nsr_stress_arm) if stress else None,
                       episode_count=len(episodes),
                       completion_rate=float(np.mean([v['task_complete']
                                                      for v in episodes])),
@@ -331,8 +393,8 @@ def evaluate(args):
                       mean_minimum_floor_coverage_fraction=float(np.mean([
                           v['minimum_floor_coverage_fraction'] for v in episodes])),
                       mean_return=float(np.mean([v['return_'] for v in episodes])),
-                      mean_discounted_return=float(np.mean(
-                          [v['discounted_return'] for v in episodes])),
+                      mean_discounted_return=float(np.mean([v['discounted_return'] for v in episodes])),
+                      mean_undiscounted_return=float(np.mean([v['undiscounted_return'] for v in episodes])),
                       failure_reasons=dict(Counter(v['failure_reason']
                                                    for v in episodes if v['failure_reason'])),
                       episodes=episodes)
@@ -345,10 +407,12 @@ def evaluate(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run', type=Path)
-    parser.add_argument('--checkpoint-id')
+    parser.add_argument('--run', type=Path, help='required for actor evaluation')
     parser.add_argument('--checkpoint-sha256')
     parser.add_argument('--config-sha256')
+    parser.add_argument('--gamma', type=float, choices=(DISCOUNT_GAMMA,), default=DISCOUNT_GAMMA,
+                        help='verify the fixed episode_metrics_v2 discount')
+    parser.add_argument('--checkpoint-id', help='completed save id; defaults to latest selected once')
     parser.add_argument('--dataset', type=Path, required=True)
     parser.add_argument('--worker-spec', type=Path, required=True)
     parser.add_argument('--worker-python', type=Path, required=True)
@@ -363,17 +427,19 @@ def main():
     parser.add_argument('--start-index', type=int, default=0)
     parser.add_argument('--episodes', type=int, default=10)
     parser.add_argument('--max-segments', type=int, default=64)
-    parser.add_argument('--gamma', type=float, default=1 - 1 / 333,
-                        help='discount per decision segment for reported Return')
     parser.add_argument('--worker-timeout', type=int, default=900)
     parser.add_argument('--worker-gpu-offset', type=int, default=0,
                         help='place Habitat on another allocated GPU while the policy uses GPU 0')
+    parser.add_argument('--independence-scope', choices=('scene_disjoint', 'task_disjoint'),
+                        default='scene_disjoint')
     parser.add_argument('--require-independent', action='store_true',
                         help='reject a holdout without the SHA-256 independence audit')
+    parser.add_argument('--nsr-experiment',type=Path)
+    parser.add_argument('--nsr-stress-arm',choices=('static_rules','dynamic_kb','kb_residual'))
+    parser.add_argument('--nsr-explanations',action='store_true',help='Persist bound model/check attribution per decision')
     args = parser.parse_args()
     if (min(args.episodes, args.max_segments, args.worker_timeout) < 1
-            or min(args.start_index, args.worker_gpu_offset) < 0
-            or not 0. < args.gamma <= 1.):
+            or min(args.start_index, args.worker_gpu_offset) < 0):
         parser.error('episodes, max-segments and worker-timeout must be positive')
     evaluate(args)
 

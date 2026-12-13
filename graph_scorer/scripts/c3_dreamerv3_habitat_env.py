@@ -28,6 +28,7 @@ from graph_scorer.c3.world_model.decision import ObservedDecisionBuilder
 from graph_scorer.c3.planning.canonical import sha256_hex
 from graph_scorer.c3.planning.delivered_route_facts import (
     DeliveredOccupancyRouteFactsBuilder, build_delivered_astar_route)
+from graph_scorer.c3.planning.closed_door_gate import GateAwareRouteFactsBuilder
 from graph_scorer.c3.planning.habitat_rgbd_belief import DeliveredRgbdBeliefProducer
 from graph_scorer.c3.world_state.traversed_topology import append_executed_route
 from graph_scorer.c3.world_model.observations import build_observed_boundary
@@ -350,7 +351,8 @@ class HabitatObservedProvider:
                  scene_dataset_config=None,
                  instruction='探索当前楼层', taskir=None, skill_targets=(),
                  spawn_center_xyz=None, task_variants=(), scene_schedule=(),
-                 episode_index_offset=0,
+                 episode_index_offset=0, schedule_semantics="legacy_global_v1",
+                 interaction_failure_probability=0., nsr_stress_protocol=None,
                  gpu_device_id=0,
                  max_plan_actions=64, max_atoms_per_robot=8,
                  episode_segments=128, segment_ticks=60, control_hz=10,
@@ -364,6 +366,7 @@ class HabitatObservedProvider:
                  semantic_miss_probability=.15, semantic_position_std_m=.08,
                  semantic_confidence_mean=.85, semantic_confidence_std=.08,
                  semantic_max_delay_segments=2, semantic_stale_after_segments=8,
+                 emit_m2_evidence=False,
                  adaptive_history=False, history_budget_min=8,
                  history_budget_max=32):
         import habitat_sim as hs
@@ -371,6 +374,9 @@ class HabitatObservedProvider:
         self.hs, self.quat_rotate = hs, quat_rotate_vector
         self.quat_from_angle_axis = quat_from_angle_axis
         self.seed, self.output = seed, Path(output)
+        if type(emit_m2_evidence) is not bool:
+            raise ValueError('emit_m2_evidence must be bool')
+        self.emit_m2_evidence=emit_m2_evidence
         self.gpu_device_id = int(gpu_device_id)
         if self.gpu_device_id < 0:
             raise ValueError('gpu_device_id must be nonnegative')
@@ -380,6 +386,21 @@ class HabitatObservedProvider:
             spawn_center_xyz=spawn_center_xyz,
             task_variants=tuple(deepcopy(dict(row)) for row in task_variants))
         self.scene_schedule = tuple(dict(row) for row in scene_schedule)
+        if schedule_semantics not in ("legacy_global_v1", "benchmark_per_scene_v1"):
+            raise ValueError("unknown scene schedule semantics")
+        self.schedule_semantics = schedule_semantics
+        self.nsr_stress=None
+        if nsr_stress_protocol is not None:
+            from c3_nsr_stress import PostAdmissionFault
+            from c3_evaluation_contract import file_sha256
+            self.nsr_stress=PostAdmissionFault(nsr_stress_protocol)
+            if nsr_stress_protocol['scene_sha256']!=file_sha256(scene):
+                raise ValueError('stress scene asset mismatch')
+            if scene_schedule or task_variants or interaction_failure_probability:
+                raise ValueError('stress requires fixed scene and its own exclusive fault stream')
+        self.base_interaction_failure_probability = float(interaction_failure_probability)
+        if not 0 <= self.base_interaction_failure_probability <= 1:
+            raise ValueError("interaction failure probability must be in [0,1]")
         self.episode_index_offset = int(episode_index_offset)
         if self.episode_index_offset < 0:
             raise ValueError('episode_index_offset must be nonnegative')
@@ -393,6 +414,7 @@ class HabitatObservedProvider:
             confidence_std=float(semantic_confidence_std),
             max_delay_segments=int(semantic_max_delay_segments),
             stale_after_segments=int(semantic_stale_after_segments)).validate()
+        self.base_semantic_noise = self.semantic_noise
         self.adaptive_history = bool(adaptive_history)
         self.history_budget_min = max(1, int(history_budget_min))
         self.history_budget_max = max(
@@ -455,13 +477,36 @@ class HabitatObservedProvider:
         self.episode_count = 0
 
     def _activate_scene(self, episode_index):
-        assignment = (self.scene_schedule[int(episode_index)%len(self.scene_schedule)]
+        absolute = self.episode_index_offset + int(episode_index)
+        version = getattr(self, 'schedule_semantics', 'legacy_global_v1')
+        scene_index = absolute if version == 'benchmark_per_scene_v1' else int(episode_index)
+        assignment = (self.scene_schedule[scene_index % len(self.scene_schedule)]
                       if self.scene_schedule else self.base_assignment)
         assignment = deepcopy(dict(assignment))
-        variants = tuple(assignment.get('task_variants',()))
+        variants = tuple(assignment.get('task_variants', ()))
         if variants:
-            assignment.update(deepcopy(dict(
-                variants[(self.episode_index_offset+int(episode_index))%len(variants)])))
+            index = absolute % len(variants)
+            if version == 'benchmark_per_scene_v1':
+                index = absolute // max(1, len(self.scene_schedule))
+                if index >= len(variants):
+                    raise ValueError('benchmark episode schedule exhausted')
+            assignment.update(deepcopy(dict(variants[index])))
+        if version == 'benchmark_per_scene_v1':
+            if not variants:
+                raise ValueError('benchmark schedule requires explicit variants')
+            for name in ('reset_seed', 'semantic_seed', 'interaction_failure_seed'):
+                value = assignment.get(name)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError(f'benchmark requires nonnegative integer {name}')
+        noise = self.base_semantic_noise.canonical()
+        noise.update({key: assignment['semantic_' + key] for key in noise
+                      if 'semantic_' + key in assignment})
+        self.semantic_noise = SemanticNoiseConfig(**noise).validate()
+        self.semantic_sensor = NoisySimulatorSemanticSensor(self.semantic_noise)
+        self.interaction_failure_probability = float(assignment.get(
+            'interaction_failure_probability', self.base_interaction_failure_probability))
+        if not 0 <= self.interaction_failure_probability <= 1:
+            raise ValueError('interaction failure probability must be in [0,1]')
         base = self.base_assignment
         self.current_scene_assignment = dict(assignment)
         self.scene = Path(assignment.get('scene',base['scene'])).resolve()
@@ -514,13 +559,20 @@ class HabitatObservedProvider:
         self.sim = hs.Simulator(hs.Configuration(cfg, configs))
         if not self.sim.pathfinder.load_nav_mesh(str(self.navmesh)):
             raise ValueError('failed to load collision navmesh')
-        episode_seed = int(np.random.SeedSequence(
-            [int(self.seed),self.episode_index_offset+self.episode_count]).generate_state(1)[0])
+        episode_seed = int(self.current_scene_assignment.get('reset_seed',
+            int(np.random.SeedSequence(
+                [int(self.seed), self.episode_index_offset+self.episode_count]).generate_state(1)[0])))
+        self.semantic_seed = int(self.current_scene_assignment.get('semantic_seed', episode_seed))
+        self.interaction_failure_seed = int(self.current_scene_assignment.get(
+            'interaction_failure_seed', episode_seed))
+        self.interaction_failure_rng = np.random.default_rng(np.random.SeedSequence(
+            [self.interaction_failure_seed, 0xC3FA17]))
         self.sim.pathfinder.seed(episode_seed)
         self.episode_count += 1
         self.episode_seed = episode_seed
         self.episode_id = f'habitat-observed:{uuid.uuid4().hex}'
         self.tick = self.segment = 0
+        if getattr(self,'nsr_stress',None) is not None: self.nsr_stress.reset()
         self.only_hold_streak = 0
         self.agents = {r: self.sim.initialize_agent(i) for i,r in enumerate(self.robots)}
         spawn_clearance = _navmesh_extra_clearance(
@@ -582,12 +634,16 @@ class HabitatObservedProvider:
         self.floor_producers = {0:self.producer}
         self.battery_wh = {r: 100. for r in self.robots}
         self.skills = HighLevelSkillExecutor(self.skill_target_specs)
-        self.semantic_sensor.reset(episode_seed)
+        self.actual_spawn_center_xyz = [float(v) for v in start]
+        self.robot_spawns_xyz = {robot: [float(v) for v in agent.get_state().position]
+                                 for robot, agent in self.agents.items()}
+        self.semantic_sensor.reset(self.semantic_seed)
         task_ir_pipeline = None if self.taskir is None else _CompiledTaskIR(self.instruction,self.taskir)
         self.runtime = ObservedDecisionBuilder(self.instruction, {
             robot:PerceptionCapability(True,robot=='g1',robot=='g1',
                 manip_reach=ROBOT_PROFILES[robot]['continuous_capability'][4],
                 skill_profile=executor_skill_profile(robot),
+                roles=frozenset({'executor'}),
                 continuous_capability=ROBOT_PROFILES[robot]['continuous_capability'],
                 sensor_profile=(128.,96.,90.,float(1./self.dt)))
             for robot in self.robots},task_ir_pipeline=task_ir_pipeline,
@@ -790,7 +846,10 @@ class HabitatObservedProvider:
             **kw,
             frontier_min_cluster_size=self.frontier_min_cluster_size,
             completed_task_ids=self.task_order.completed_task_ids,
-            route_facts_builder=DeliveredOccupancyRouteFactsBuilder(
+            static_hints=tuple(self.skill_target_specs),
+            route_facts_builder=GateAwareRouteFactsBuilder(
+            collect_blockage_certificates=self.emit_m2_evidence,
+            door_targets=lambda: self.skills.targets.values(),
             required_clearance_m_by_robot={r:ROBOT_PROFILES[r]['radius_m'] for r in self.robots},
             frontier_goal_tolerance_m=.6,
             # Route planning and task-level skill reach both use X/Z distance.
@@ -841,6 +900,7 @@ class HabitatObservedProvider:
                             and decision_routes[(robot,control.binding_id)].world_waypoints_xy)
                 for robot in facility['required_occupants']}
             active_checks.append(check('passenger_boarding_routes', all(passenger_routes.values()),
+                                       robot_id=control.robot_id, target_id=control.target_id,
                                        passenger_routes=passenger_routes))
             return all(
                 bool(decision_routes.get((robot,control.binding_id),None)
@@ -885,7 +945,45 @@ class HabitatObservedProvider:
                                 admission_evidence=tuple(evidence))
         self.boundary = build_observed_boundary(policy, self.decision,
             self.producer.delivered_rgbd(information_cutoff=cutoff), episode_id=self.episode_id,
-            skill_state=self.skills.policy_state())
+            skill_state=self.skills.policy_state(),typed_semantics=[dict(
+                target_id=row['global_track_id'],kind=row['target_kind'],
+                track_version=row['track_version'],capture_time=row['last_capture_time'],
+                evidence_refs=row['evidence_refs']) for row in semantic_rows
+                if row['global_track_id'] in {t.global_track_id for t in tracks}
+                and row['status'] in ('CONFIRMED','ATTACHED')] if self.emit_m2_evidence else None)
+        if getattr(self, 'nsr_enabled', False):
+            from graph_scorer.c3.planning.feasibility_contract import Boundary
+            from graph_scorer.c3.world_model.nsr_delivered import delivered_frame
+            snapshot = self.decision.planning_snapshot
+            nsr_boundary = Boundary(self.episode_id,self.segment,
+                                    snapshot.snapshot_id,snapshot.revision)
+            declarations = {}
+            for robot,capability in self.runtime.perception_capabilities.items():
+                declarations[robot] = dict(
+                    navigation_supported=True,
+                    skill_profile=sorted(capability.skill_profile),
+                    capability_values=dict(roles=sorted(capability.roles),
+                        supports_open_vocab_instance=capability.supports_open_vocab_instance,
+                        supports_dual_arm_grasp=capability.supports_dual_arm_grasp,
+                        manip_reach=capability.manip_reach))
+            # All three agents were initialized in reset and are alive in the
+            # delivered telemetry rows. No dataclass default is used as proof.
+            self.nsr_frame = delivered_frame(snapshot,nsr_boundary,
+                robot_ids=self.robots,
+                telemetry={row[0]:dict(alive=row[5]) for row in rows},
+                robot_manifest=declarations,
+                compiler_receipt=dict(boundary=nsr_boundary,
+                    mission=self.runtime.parse_result.mission,
+                    completed_task_ids=sorted(self.task_order.completed_task_ids)),
+                delivered_tracks=[row for row in semantic_rows
+                                  if row['global_track_id'] in self.delivered_track_xy],
+                skill_state=self.boundary.metadata['skill_state'],
+                information_cutoff=cutoff,
+                route_receipt=dict(boundary=nsr_boundary,
+                    contract_version=snapshot.route_contract_version,
+                    routes=snapshot.robot_binding_routes,
+                    map_evidence_id=self.decision.cycle_result['map_evidence'].map_evidence_id,
+                    map_revision=self.decision.cycle_result['map_evidence'].revision))
         return self.boundary, self.decision
 
     def observed_teacher_plan(self, *, seed, step):
@@ -1347,6 +1445,9 @@ class HabitatObservedProvider:
                     last_block_reason=(blocked[0] if blocked else ''),
                     last_blocked_waypoint_xyz=(blocked[1].tolist()
                                                if blocked else None))
+            self.route_execution_details.setdefault(robot,{})["endpoint_completed"] = bool(
+                control.arm in {RequestArm.ASSIGN_FRONTIER,RequestArm.ASSIGN_STATIC}
+                and robot not in failures and np.linalg.norm(point[[0,2]]-original_goal)<=.15)
             state = self.agents[robot].get_state()
             moved = np.linalg.norm(
                 np.asarray(state.position,dtype=float)-point) > 1e-6
@@ -1507,6 +1608,7 @@ class HabitatObservedProvider:
         cutoff = (self.tick+1)*self.dt
         completed_queries = set()
         skill_receipts = {}
+        native_skill_status = {}
         binding_by_id = {row.binding_id:row for row in self.decision.planning_snapshot.bindings}
         for control in plan.controls:
             position = self.agents[control.robot_id].get_state().position
@@ -1551,6 +1653,14 @@ class HabitatObservedProvider:
                 execution_checks.extend(endpoint_checks)
                 if not all(row['passed'] for row in endpoint_checks):
                     raise ValueError('navigation_endpoint_outside_skill_precondition')
+                if getattr(self,'nsr_stress',None) is not None:
+                    injected=self.nsr_stress.decide(control.robot_id,control.arm.value,control.target_id,self.segment-1)
+                    (self.output/'nsr_stress_faults.json').write_text(json.dumps(dict(
+                        protocol=self.nsr_stress.protocol,events=self.nsr_stress.rows))+'\n')
+                    if injected: raise ValueError('injected_interaction_failure')
+                if (self.interaction_failure_probability > 0 and
+                        self.interaction_failure_rng.random() < self.interaction_failure_probability):
+                    raise ValueError('injected_interaction_failure')
                 receipt = self.skills.execute(
                     control.robot_id,control.robot_id,control.arm,control.target_id,position,
                     team_robot_positions=self._team_positions())
@@ -1561,8 +1671,11 @@ class HabitatObservedProvider:
                         receipt['effect']=='shared_door_route_enabled')
                 if receipt['effect'] == 'shared_elevator_floor_transition':
                     self._apply_elevator_transition(receipt,traces)
+                # Explicit completion attestation at the successful commit branch.
+                native_skill_status[control.robot_id]='completed'
             except ValueError as error:
                 self.skills = skill_checkpoint
+                native_skill_status[control.robot_id]='failed'
                 receipt = dict(robot_id=control.robot_id,embodiment=control.robot_id,
                     skill=public_skill,target_id=control.target_id,effect='',
                     controller='atomic_high_level_skill',status='failed',
@@ -1580,6 +1693,7 @@ class HabitatObservedProvider:
             with (self.output/'skill_receipts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(episode_id=self.episode_id,segment=self.segment,
                                              receipts=skill_receipts))+'\n')
+        self.last_execution_receipts={}
         for control in plan.controls:
             robot = control.robot_id
             self.battery_wh[robot] = max(0., self.battery_wh[robot]-energy[robot])
@@ -1590,6 +1704,18 @@ class HabitatObservedProvider:
                            high_level_skill=skill_receipts.get(robot),
                            navigation_failure=navigation_failures.get(robot,''),
                            route_execution=self.route_execution_details.get(robot))
+            native=skill_receipts.get(robot,{})
+            nav= self.route_execution_details.get(robot,{})
+            native_status=(native_skill_status.get(robot,"unknown") if control.arm in INTERACTION_REQUEST_ARMS
+                else "failed" if robot in navigation_failures
+                else "completed" if nav.get("endpoint_completed") is True else "unknown")
+            delivered=dict(episode_id=self.episode_id,robot_id=robot,plan_id=plan.plan_id,
+                binding_id=control.binding_id,target_id=control.target_id,skill=control.arm.value,observation_sha256=before.identity,
+                before_step=self.segment-1,delivered_step=self.segment,
+                receipt_id=f"{self.episode_id}:{self.segment}:{robot}",capture_time=cutoff,
+                status=native_status,failure_reason=navigation_failures.get(robot) or native.get("failure_reason",""),
+                collision_count=int(collisions[robot]),native_receipt=receipt)
+            self.last_execution_receipts[robot]=dict(delivered,receipt_sha256=sha256_hex(delivered))
             receipt_sha = sha256_hex(receipt)
             row = dict(run_id=self.episode_id, scene_id=str(self.scene), episode_id=self.episode_id,
                 segment_instance_id=f'{self.episode_id}:{self.segment}', decision_tick_id=self.segment,
@@ -1615,6 +1741,10 @@ class HabitatObservedProvider:
             self.output.mkdir(parents=True, exist_ok=True)
             with (self.output/'execution_receipts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(**receipt, receipt_sha256=receipt_sha))+'\n')
+        if getattr(self,'nsr_enabled',False):
+            with (self.output/'nsr_native_receipts.jsonl').open('a') as stream:
+                for delivered_receipt in self.last_execution_receipts.values():
+                    stream.write(json.dumps(delivered_receipt)+'\n')
         self.last_execution_evidence = dict(
             schema_version=EVIDENCE_SCHEMA, episode_id=self.episode_id,
             observation_sha256=before.identity,
@@ -1756,10 +1886,27 @@ class HabitatObservedProvider:
 
 def make_env(*, output, scene, navmesh, max_plans=64, max_nodes=32,
              max_frontiers=256, max_edges=4096, max_topology=192,
-             candidate_abi='legacy_v1', **kwargs):
+             candidate_abi='legacy_v1', nsr_enabled=False, nsr_entity_capacity=128, kb_enabled=False,
+             condition_effect_targets=False, condition_shape=(32, 4, 10, 3),
+             memory_ablation=None,
+             include_history=None, include_topology=None,
+             adaptive_history_enabled=None, adaptive_history=None,
+             history_budget_min=8, history_budget_max=32, **kwargs):
+    if adaptive_history is not None and adaptive_history_enabled is not None and adaptive_history != adaptive_history_enabled:
+        raise ValueError('adaptive_history alias contradicts adaptive_history_enabled')
+    adaptive = bool(adaptive_history if adaptive_history_enabled is None else adaptive_history_enabled)
     torch.set_num_threads(int(os.environ.get('OMP_NUM_THREADS','1')))
+    if condition_effect_targets:
+        if kwargs.get('emit_m2_evidence') is False:
+            raise ValueError('condition targets require delivered M2 evidence')
+        kwargs['emit_m2_evidence'] = True
     provider = HabitatObservedProvider(scene=scene,navmesh=navmesh,output=output,
         max_plan_actions=max_plans,**kwargs)
     return ObservedPlanEnv(provider, output=Path(output)/'episodes',
+        nsr_enabled=nsr_enabled,nsr_entity_capacity=nsr_entity_capacity,kb_enabled=kb_enabled,
+        condition_effect_targets=condition_effect_targets, condition_shape=condition_shape,
         max_plans=max_plans,max_nodes=max_nodes,max_frontiers=max_frontiers,
-        max_edges=max_edges,max_topology=max_topology,candidate_abi=candidate_abi)
+        max_edges=max_edges,max_topology=max_topology,candidate_abi=candidate_abi,
+        memory_ablation=memory_ablation, include_history=include_history,
+        include_topology=include_topology, adaptive_history_enabled=adaptive,
+        history_budget_min=history_budget_min, history_budget_max=history_budget_max)

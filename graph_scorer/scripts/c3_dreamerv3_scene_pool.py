@@ -368,6 +368,9 @@ def load_scene_pool(manifest_path):
                 row['task_variants'] = list(variants)
             if name == 'general_physical':
                 row.update(_autonomous_exploration_task())
+            row['program_contract_version'] = 'c3_generated_task_program_v2'
+            for variant in row.get('task_variants', ()):
+                variant['program_contract_version'] = 'c3_generated_task_program_v2'
             rows.append(row)
         resolved.append(rows)
     if int(manifest.get('total_scenes', -1)) != declared_total:

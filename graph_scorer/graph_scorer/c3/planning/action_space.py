@@ -1,5 +1,7 @@
 from __future__ import annotations
 import itertools
+import math
+from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from .canonical import sha256_hex
 from .contracts import (
@@ -10,6 +12,9 @@ from .contracts import (
 from .precedence import filter_precedence_ready
 from .semantic import check_semantic_gate
 from .route import check_route_gate
+
+MENU_CONTRACT_VERSION = "strict_legal_diverse_menu_v2"
+
 
 def _robot_map(snapshot: PlanningSnapshot) -> Dict[str, RobotCapability]:
     return {r.robot_id: r for r in snapshot.robots}
@@ -64,11 +69,11 @@ def _incumbent_by_robot(snapshot: PlanningSnapshot) -> Dict[str, PlanControl]:
 
 
 def _complete_controls(
-    snapshot: PlanningSnapshot, members: Sequence[AtomicAssignment]
+    snapshot: PlanningSnapshot, members: Sequence[AtomicAssignment], incumbents=None
 ) -> Tuple[PlanControl, ...]:
     """Materialize one ASSIGN/KEEP/HOLD row for every alive robot."""
     assigned = {member.robot_id: member for member in members}
-    incumbents = _incumbent_by_robot(snapshot)
+    incumbents = _incumbent_by_robot(snapshot) if incumbents is None else incumbents
     controls: List[PlanControl] = []
     for robot in sorted(snapshot.robots, key=lambda value: value.robot_id):
         if not robot.alive:
@@ -92,11 +97,11 @@ def _complete_controls(
         )
     return tuple(controls)
 
-def _plan_conflicts(snapshot: PlanningSnapshot, members: Sequence[AtomicAssignment]) -> bool:
+def _plan_conflicts(snapshot: PlanningSnapshot, members: Sequence[AtomicAssignment], bmap=None) -> bool:
     # one assignment per robot
     if len({m.robot_id for m in members}) != len(members):
         return True
-    bmap = _binding_by_id(snapshot)
+    bmap = _binding_by_id(snapshot) if bmap is None else bmap
     groups: Dict[str, List[AtomicAssignment]] = {}
     for member in members:
         groups.setdefault(member.binding_id, []).append(member)
@@ -120,12 +125,12 @@ def _plan_conflicts(snapshot: PlanningSnapshot, members: Sequence[AtomicAssignme
 
 
 def _make_plan(
-    snapshot: PlanningSnapshot, members: Sequence[AtomicAssignment]
+    snapshot: PlanningSnapshot, members: Sequence[AtomicAssignment], bmap=None, incumbents=None
 ) -> PlanAction:
     ordered = tuple(sorted(members, key=lambda m: (m.robot_id, m.binding_id)))
-    bmap = _binding_by_id(snapshot)
+    bmap = _binding_by_id(snapshot) if bmap is None else bmap
     keys = tuple(sorted({bmap[member.binding_id].conflict_key for member in ordered}))
-    controls = _complete_controls(snapshot, ordered)
+    controls = _complete_controls(snapshot, ordered, incumbents)
     body = {
         "members": [
         {
@@ -177,36 +182,34 @@ def _make_status_quo_plan(snapshot: PlanningSnapshot) -> PlanAction:
     )
 
 
-def build_plan_from_members(
-    snapshot: PlanningSnapshot,
-    members: Sequence[AtomicAssignment],
-) -> PlanAction:
-    """Build one canonical, hard-legal plan from externally selected atoms.
+class _LegalPlanBuilder:
+    """Snapshot-local legality cache shared by proposals and menu enumeration."""
+    def __init__(self, snapshot):
+        self.snapshot = snapshot
+        self.atoms = frozenset(legal_atomic_assignments(snapshot))
+        self.bindings = _binding_by_id(snapshot)
+        self.incumbents = _incumbent_by_robot(snapshot)
 
-    Candidate generators are not an authority over action legality.  This
-    public builder rechecks every selected atom against the exact snapshot and
-    applies the same coalition/conflict rules as exhaustive menu generation.
-    An empty selection denotes the explicit KEEP/HOLD status quo.
-    """
-
-    selected = tuple(members)
-    if not selected:
-        return _make_status_quo_plan(snapshot)
-    legal = set(legal_atomic_assignments(snapshot))
-    unknown = [member for member in selected if member not in legal]
-    if unknown:
-        raise ValueError("proposal selected an atom outside the hard-legal action set")
-    if _plan_conflicts(snapshot, selected):
-        raise ValueError("proposal selected mutually conflicting assignments")
-    binding_map = _binding_by_id(snapshot)
-    group_sizes: Dict[str, int] = {}
-    for member in selected:
-        group_sizes[member.binding_id] = group_sizes.get(member.binding_id, 0) + 1
-    for binding_id, count in group_sizes.items():
-        binding = binding_map[binding_id]
-        if binding.coalition_required and count != 2:
+    def build(self, members):
+        selected = tuple(members)
+        if not selected:
+            return _make_status_quo_plan(self.snapshot)
+        if any(member not in self.atoms for member in selected):
+            raise ValueError("proposal selected an atom outside the hard-legal action set")
+        if _plan_conflicts(self.snapshot, selected, self.bindings):
+            raise ValueError("proposal selected mutually conflicting assignments")
+        counts = {}
+        for member in selected:
+            counts[member.binding_id] = counts.get(member.binding_id, 0) + 1
+        if any(self.bindings[key].coalition_required and count != 2
+               for key, count in counts.items()):
             raise ValueError("hard coalition binding requires exactly two members")
-    return _make_plan(snapshot, selected)
+        return _make_plan(self.snapshot, selected, self.bindings, self.incumbents)
+
+
+def build_plan_from_members(snapshot, members):
+    """Build a canonical hard-legal proposal; empty means witnessed KEEP/HOLD."""
+    return _LegalPlanBuilder(snapshot).build(members)
 
 
 def validate_plan_action(
@@ -231,150 +234,150 @@ def explicit_plan_menu_digest(
         raise ValueError("explicit plan menu cannot be empty")
     return sha256_hex(
         {
+            "menu_contract_version": MENU_CONTRACT_VERSION,
             "plans": tuple(plans),
             "provenance": dict(sorted((provenance or {}).items())),
         }
     )
 
-def build_plan_menu(
-    snapshot: PlanningSnapshot,
-    max_pair_coalition: int = 2,
-    max_plan_actions: int = 64,
-    max_atoms_per_robot: Optional[int] = None,
-) -> List[PlanAction]:
-    atoms = legal_atomic_assignments(snapshot)
+class MenuEnumerationIncomplete(ValueError):
+    """A capped prefix must never masquerade as an exhaustive menu."""
+
+
+def _positive_limit(value, name):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(name + " must be a positive integer")
+    return value
+
+
+def _diverse_order(rows, arms, targets, distance, identity, status=lambda row: False, tier=lambda row: 0):
+    """Cover interaction arms, then targets, then shortest actual route."""
+    remaining = list(rows)
+    seen_arms, seen_targets = set(), set()
+    facts = {id(row): (set(arms(row)), set(targets(row)), distance(row), identity(row))
+             for row in remaining}
+    if any(not math.isfinite(fact[2]) or fact[2] < 0 for fact in facts.values()):
+        raise ValueError('menu route distance must be finite and nonnegative')
+    all_arms = set().union(*(fact[0] for fact in facts.values()))
+    all_targets = set().union(*(fact[1] for fact in facts.values()))
+    while remaining:
+        if seen_arms == all_arms and seen_targets == all_targets:
+            yield from sorted(remaining, key=lambda row: (
+                not status(row), tier(row), facts[id(row)][2], facts[id(row)][3]))
+            return
+        def priority(row):
+            arm_set, target_set, length, tie = facts[id(row)]
+            return (not status(row), not bool(arm_set - seen_arms), tier(row),
+                    not bool(target_set - seen_targets), length, tie)
+        row = min(remaining, key=priority)
+        remaining.remove(row)
+        arm_set, target_set, _, _ = facts[id(row)]
+        seen_arms.update(arm_set)
+        seen_targets.update(target_set)
+        yield row
+
+
+def _pruned_atoms(builder, max_atoms_per_robot):
     if max_atoms_per_robot is not None:
-        if isinstance(max_atoms_per_robot,bool) or int(max_atoms_per_robot)<1:
-            raise ValueError('max_atoms_per_robot must be positive')
-        bmap=_binding_by_id(snapshot)
-        selected=[]
-        for robot in sorted({atom.robot_id for atom in atoms}):
-            rows=[atom for atom in atoms if atom.robot_id==robot]
-            def priority(atom):
-                binding=bmap[atom.binding_id]
-                route=snapshot.route_for(atom.robot_id,atom.binding_id)
-                return (0 if binding.coalition_required else
-                        1 if atom.request_arm in INTERACTION_REQUEST_ARMS else 2,
-                        float(route.distance_m),sha256_hex(atom))
-            selected.extend(sorted(rows,key=priority)[:int(max_atoms_per_robot)])
-        atoms=selected
-
-    plans: List[PlanAction] = [_make_status_quo_plan(snapshot)]
-
-    # Singles. A hard coalition binding is never silently downgraded to solo.
-    bmap = _binding_by_id(snapshot)
-    for a in atoms:
-        b = bmap[a.binding_id]
-        if not b.coalition_required:
-            plans.append(_make_plan(snapshot, (a,)))
-
-    # Complete conflict-free joint plans for the alive roster.  A hyperedge
-    # may contain at most two robots, while a whole plan may contain several
-    # independent hyperedges (e.g. three robots on three frontier patches).
-    max_members = sum(1 for robot in snapshot.robots if robot.alive)
-    if max_members >= 2:
-        for size in range(2, max_members + 1):
-          for members in itertools.combinations(atoms, size):
-            if _plan_conflicts(snapshot, members):
-              continue
-            group_sizes: Dict[str, int] = {}
-            for member in members:
-              group_sizes[member.binding_id] = group_sizes.get(member.binding_id, 0) + 1
-            if any(count > max_pair_coalition for count in group_sizes.values()):
-              continue
-            plans.append(_make_plan(snapshot, members))
-
-    # Keep every bounded atomic treatment representable before spending the
-    # remaining slots on combinatorial joint plans.  Hash-only truncation can
-    # otherwise fill the menu with frontier combinations and remove a rare
-    # legal interaction such as elevator SELECT entirely.
-    unique = {sha256_hex(p): p for p in plans}
-    def menu_priority(plan: PlanAction) -> Tuple[int, str]:
-        if plan.status_quo:
-            group = 0
-        elif len(plan.members) == 1:
-            group = 1 if plan.members[0].request_arm in INTERACTION_REQUEST_ARMS else 2
-        else:
-            group = 3 if any(member.request_arm in INTERACTION_REQUEST_ARMS
-                             for member in plan.members) else 4
-        return group, sha256_hex(plan)
-    ordered = sorted(unique.values(), key=menu_priority)
-    if max_plan_actions <= 0:
-        raise ValueError("max_plan_actions must be positive")
-    return ordered[: int(max_plan_actions)]
+        _positive_limit(max_atoms_per_robot, 'max_atoms_per_robot')
+    by_robot = {}
+    for atom in builder.atoms:
+        by_robot.setdefault(atom.robot_id, []).append(atom)
+    for robot, rows in by_robot.items():
+        ordered = _diverse_order(rows,
+            arms=lambda a: [a.request_arm] if a.request_arm in INTERACTION_REQUEST_ARMS else [],
+            targets=lambda a: [a.target_id],
+            distance=lambda a: float(builder.snapshot.route_for(a.robot_id, a.binding_id).distance_m),
+            identity=sha256_hex)
+        by_robot[robot] = list(itertools.islice(ordered, max_atoms_per_robot))
+    return by_robot
 
 
-def build_exhaustive_collection_menu(
-    snapshot: PlanningSnapshot,
-    *,
-    include_sparse_joint: bool = True,
-    max_joint_members: int = 3,
-) -> List[PlanAction]:
-    """Build the untruncated formal collection menu for one before-state."""
-    if isinstance(max_joint_members, bool) or int(max_joint_members) < 2:
-        raise ValueError("max_joint_members must be at least two")
-
-    bmap = _binding_by_id(snapshot)
-    # Formal collection includes every hard-legal treatment.  Restricting
-    # this menu to frontiers would make interaction controls representable
-    # online but impossible to supervise from exact-before-state branches.
-    atoms = list(legal_atomic_assignments(snapshot))
-    atoms.sort(
-        key=lambda atom: (
-            str(atom.target_id), str(atom.robot_id), str(atom.binding_id)
-        )
-    )
-
-    plans: List[PlanAction] = [_make_status_quo_plan(snapshot)]
-
-    # Retain every hard-reachable robot/frontier pair exactly once.
-    for atom in atoms:
-        plans.append(_make_plan(snapshot, (atom,)))
-
-    if include_sparse_joint and len(atoms) >= 2:
-        alive_count = sum(1 for robot in snapshot.robots if robot.alive)
-        upper = min(int(max_joint_members), alive_count)
-        for size in range(2, upper + 1):
-            for members in itertools.combinations(atoms, size):
-                if len({member.robot_id for member in members}) != size:
+def _iter_builder_plans(builder, by_robot, max_pair_coalition):
+    yield builder.build(())
+    robots = sorted(by_robot)
+    for size in range(1, len(robots) + 1):
+        for selected_robots in itertools.combinations(robots, size):
+            for members in itertools.product(*(by_robot[r] for r in selected_robots)):
+                if max_pair_coalition < 2 and any(builder.bindings[m.binding_id].coalition_required for m in members):
                     continue
-                if len({member.target_id for member in members}) == 1 and not all(
-                    bmap[member.binding_id].coalition_required for member in members
-                ):
+                try:
+                    plan = builder.build(members)
+                except ValueError:
                     continue
-                if _plan_conflicts(snapshot, members):
-                    continue
-                plans.append(_make_plan(snapshot, members))
+                yield plan
 
-    unique = {sha256_hex(plan): plan for plan in plans}
-    return sorted(
-        unique.values(),
-        key=lambda plan: (
-            not plan.status_quo,
-            tuple(
-                (control.robot_id, control.arm.value, control.binding_id)
-                for control in plan.controls
-            ),
-            plan.plan_id,
-        ),
-    )
 
-def menu_digest(
-    snapshot: PlanningSnapshot,
-    max_pair_coalition: int = 2,
-    max_plan_actions: int = 64,
-    *,
-    collection_mode: bool = False,
-) -> str:
-    menu = (
-        build_exhaustive_collection_menu(snapshot)
-        if collection_mode
-        else build_plan_menu(
-            snapshot,
-            max_pair_coalition=max_pair_coalition,
-            max_plan_actions=max_plan_actions,
-        )
-    )
-    return sha256_hex(
-        menu
-    )
+def iter_legal_plans(snapshot, *, max_atoms_per_robot=None, max_candidates=None,
+                     max_pair_coalition=2):
+    """Shared strict domain; cap raises after yielding the allowed prefix.
+
+    None disables atomic pruning, as required by the exhaustive oracle.
+    """
+    if max_candidates is not None:
+        _positive_limit(max_candidates, 'max_candidates')
+    _positive_limit(max_pair_coalition, 'max_pair_coalition')
+    builder = _LegalPlanBuilder(snapshot)
+    atoms = _pruned_atoms(builder, max_atoms_per_robot)
+    for count, plan in enumerate(_iter_builder_plans(builder, atoms, max_pair_coalition)):
+        if max_candidates is not None and count >= max_candidates:
+            raise MenuEnumerationIncomplete('max_candidates reached; full denominator unknown')
+        yield plan
+
+
+@dataclass(frozen=True)
+class LegalPlanEnumeration:
+    plans: Tuple[PlanAction, ...]
+    complete: bool
+    observed_candidates: int
+    total_candidates: Optional[int]
+    menu_contract_version: str = MENU_CONTRACT_VERSION
+
+
+def enumerate_legal_plans(snapshot, *, max_atoms_per_robot=None, max_candidates=None,
+                          max_pair_coalition=2):
+    plans = []
+    try:
+        plans.extend(iter_legal_plans(snapshot, max_atoms_per_robot=max_atoms_per_robot,
+            max_candidates=max_candidates, max_pair_coalition=max_pair_coalition))
+    except MenuEnumerationIncomplete:
+        return LegalPlanEnumeration(tuple(plans), False, len(plans) + 1, None)
+    return LegalPlanEnumeration(tuple(plans), True, len(plans), len(plans))
+
+
+def rank_plan_menu(snapshot, plans):
+    """Deterministic ordering is a versioned contract, not a slot identity."""
+    routes = {(m.robot_id, m.binding_id): snapshot.route_for(m.robot_id, m.binding_id)
+              for p in plans for m in p.members}
+    return list(_diverse_order(plans,
+        arms=lambda p: [m.request_arm for m in p.members if m.request_arm in INTERACTION_REQUEST_ARMS],
+        targets=lambda p: [m.target_id for m in p.members],
+        distance=lambda p: sum(float(routes[m.robot_id, m.binding_id].distance_m) for m in p.members),
+        identity=sha256_hex, status=lambda p: p.status_quo,
+        # Keep all bounded atomic treatments representable before spending
+        # slots on independent joint combinations. A hard pair is one treatment.
+        tier=lambda p: len({m.binding_id for m in p.members}) > 1))
+
+
+def build_plan_menu(snapshot, max_pair_coalition=2, max_plan_actions=64,
+                    max_atoms_per_robot=None, *, max_candidates=None):
+    _positive_limit(max_plan_actions, 'max_plan_actions')
+    plans = list(iter_legal_plans(snapshot, max_atoms_per_robot=max_atoms_per_robot,
+        max_candidates=max_candidates, max_pair_coalition=max_pair_coalition))
+    return rank_plan_menu(snapshot, plans)[:max_plan_actions]
+
+
+def build_exhaustive_collection_menu(snapshot, *, include_sparse_joint=True,
+                                     max_joint_members=None, max_candidates=None):
+    """Strict untruncated online domain; former sparse approximations rejected."""
+    alive = sum(robot.alive for robot in snapshot.robots)
+    if not include_sparse_joint or (max_joint_members is not None and max_joint_members < alive):
+        raise ValueError('exhaustive collection cannot restrict the legal joint domain')
+    return rank_plan_menu(snapshot, list(iter_legal_plans(snapshot, max_candidates=max_candidates)))
+
+
+def menu_digest(snapshot, max_pair_coalition=2, max_plan_actions=64, *, collection_mode=False):
+    menu = (build_exhaustive_collection_menu(snapshot) if collection_mode else
+            build_plan_menu(snapshot, max_pair_coalition=max_pair_coalition,
+                            max_plan_actions=max_plan_actions))
+    return explicit_plan_menu_digest(menu)

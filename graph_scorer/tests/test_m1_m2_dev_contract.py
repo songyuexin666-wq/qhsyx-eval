@@ -22,7 +22,21 @@ from graph_scorer.c3.planning.feasibility_tensor import read_record, tensorize_f
 
 
 class DevTrainingContractTest(unittest.TestCase):
-    def test_holdout_abi_must_match_except_for_named_exclusion_audit_use(self):
+    def test_ppo_and_actor_share_frozen_start_check(self):
+        from evaluate_c3_policy import observation_sha256, verify_episode_start
+        with TemporaryDirectory() as directory:
+            data = Path(directory)
+            observation = {"candidate_valid": np.array([True, False])}
+            np.savez(data / "episode.npz", obs__candidate_valid=observation["candidate_valid"][None])
+            ref = {"file": "episode.npz"}
+            digest = observation_sha256(observation, observation)
+            verify_episode_start(data, ref, observation, digest)
+            with self.assertRaisesRegex(ValueError, "initial observation"):
+                verify_episode_start(data, ref, observation, "changed")
+            with self.assertRaisesRegex(ValueError, "escapes"):
+                verify_episode_start(data, {"file": "../episode.npz"}, observation, digest)
+
+    def test_holdout_rejects_missing_v2_audit_and_changed_episode(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             data = root / "dev"
@@ -40,14 +54,26 @@ class DevTrainingContractTest(unittest.TestCase):
             manifest["frozen_sha256"] = sha256(content).hexdigest()
             (data / "manifest.json").write_text(json.dumps(manifest))
             spec = {"exclude_scene_ids": ["dev-room"]}
-            holdout = verify_frozen_holdout(data, 10, root / "training", spec)
-            current = {"candidate_valid": SimpleNamespace(dtype=np.dtype(bool), shape=(4,))}
-            with self.assertRaisesRegex(ValueError, "observation ABI differs"):
-                validate_frozen_observation_spaces(holdout, current)
-            validate_frozen_observation_spaces(dict(holdout, use="exclusion_audit_only"), current)
+            with self.assertRaisesRegex(ValueError, "v2 independence audit required"):
+                verify_frozen_holdout(data, 10, root / "training", spec)
             episode.write_bytes(b"changed fixture")
             with self.assertRaisesRegex(ValueError, "episode hash mismatch"):
                 verify_frozen_holdout(data, 10, root / "training", spec)
+
+    def test_verified_dev_holdout_exclusion_only(self):
+        from test_holdout_audit_v2 import HoldoutAuditV2Tests
+        fixture = HoldoutAuditV2Tests()
+        self.addCleanup(fixture.doCleanups)
+        root, data, _, _, training_spec, _, finalize = fixture.fixture()
+        finalize()
+        spec = json.loads(training_spec.read_text())
+        holdout = verify_frozen_holdout(data, 1, root / "training", spec)
+        with self.assertRaisesRegex(ValueError, "training seed"):
+            verify_frozen_holdout(data, 10, root / "training", spec)
+        current = {"candidate_valid": SimpleNamespace(dtype=np.dtype(bool), shape=(4,))}
+        with self.assertRaisesRegex(ValueError, "observation ABI differs"):
+            validate_frozen_observation_spaces(holdout, current)
+        validate_frozen_observation_spaces(dict(holdout, use="exclusion_audit_only"), current)
 
     def test_m2_replay_distinguishes_unlock_from_new_evidence(self):
         def batch(step, value):
@@ -69,7 +95,7 @@ class DevTrainingContractTest(unittest.TestCase):
                     elif channel == "reachable":
                         condition = conjunction(
                             [Check("route", value, ("b" * 64,) if value is not None else ())],
-                            "delivered_robot_route_admission")
+                            "delivered_single_robot_path_reachability")
                     elif channel == "interactable":
                         condition = Condition("not_applicable", "target_preconditions_excluding_navigation:dispatch",
                                               reason="navigation_not_interaction")

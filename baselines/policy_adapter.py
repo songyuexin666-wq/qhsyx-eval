@@ -18,7 +18,7 @@ import subprocess
 from typing import Mapping
 from zoneinfo import ZoneInfo
 
-from formal_protocol import load_protocol
+from formal_protocol import EVALUATION_GAMMA, load_protocol
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 DEFAULT_LEARNER_PYTHON = Path("/home/aslam/anaconda3/envs/c3-dreamer/bin/python")
@@ -72,10 +72,10 @@ METHODS: Mapping[str, MethodDefinition] = {
         "支持语义版 Dev 烟测和冻结协议下的训练与评估。"),
     "m2_blackbox": MethodDefinition(
         "m2_blackbox", "M2-BlackBox", "blocked", None,
-        "当前 main 只有 M2 条件契约/张量底座，尚无可训练的 BlackBox 正式入口。"),
+        "主线已有 blackbox 模式，尚未接入本入口的训练和评估。"),
     "lift_nsr": MethodDefinition(
         "lift_nsr", "LIFT-NSR", "blocked", None,
-        "必须等待 ConditionEffectHead、动态 KB、JAX 推理器及 v2.1-nsr-frozen。"),
+        "主线已有 NSR 模块，本入口尚未接入，正式主实验依赖 v2.1-nsr-frozen。"),
 }
 FORMAL_STAGES = {
     "priority": ("eval",),
@@ -317,7 +317,7 @@ def _command(
             "--worker-gpu-offset", "1", *budget,
         )
     if request.method == "ppo" and request.stage == "eval":
-        budget = (() if formal_binding is None else (
+        budget = (("--eval-gamma", str(EVALUATION_GAMMA)) if formal_binding is None else (
             "--eval-episodes", str(formal_binding["episodes"]),
             "--max-segments", str(formal_binding["max_segments"]),
             "--eval-gamma", str(formal_binding["evaluation_gamma"]),

@@ -61,8 +61,11 @@ class FixtureProvider:
 
 
 def make_env(output, max_plans=64, max_nodes=32, max_topology=96, seed=20260909,
-             candidate_abi='legacy_v1', episode_index_offset=0):
+             candidate_abi='legacy_v1', episode_index_offset=0,
+             condition_effect_targets=False, condition_shape=(32, 4, 10, 3)):
     torch.set_num_threads(int(os.environ.get('OMP_NUM_THREADS','1')))
     return ObservedPlanEnv(FixtureProvider(seed=seed, episode_index_offset=episode_index_offset), output=output,
                           max_plans=max_plans,max_nodes=max_nodes,max_topology=max_topology,
-                          candidate_abi=candidate_abi)
+                          candidate_abi=candidate_abi,
+                          condition_effect_targets=condition_effect_targets,
+                          condition_shape=condition_shape)

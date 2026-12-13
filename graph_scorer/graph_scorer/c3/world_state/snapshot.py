@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -297,6 +297,7 @@ class WorldStateAssembler:
         frontier_min_cluster_size: int = 8,
         semantic_revision: int = 0,
         frames: Optional[Dict[str, str]] = None,
+        static_hints: Sequence[Mapping[str, Any]] = (),
     ) -> Dict[str, Any]:
         """Execute the full boundary; returns every frozen artifact."""
         # 1) materialize policy-visible geometry/state.
@@ -362,6 +363,7 @@ class WorldStateAssembler:
             patches,
             belief,
             pre_snapshot_id,
+            static_hints=static_hints,
         )
         snapshot = assemble_decision_snapshot(
             information_cutoff=information_cutoff,
@@ -383,6 +385,7 @@ class WorldStateAssembler:
         )
 
         return {
+            "mission": mission,
             "decision_snapshot": snapshot,
             "map_evidence": map_evidence,
             "robot_snapshot": robot_snapshot,

@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from typing import Iterable
 
 from formal_protocol import load_protocol, record_training_completion
@@ -125,16 +126,26 @@ def verify_run_preconditions(plan) -> None:
     if plan.run_dir.exists():
         raise FileExistsError(f"拒绝复用已有实验目录：{plan.run_dir}")
     if plan.request.method == "dreamerv3_graph" and plan.request.stage == "train":
-        sys.path.insert(0, str(plan.repo_root / "graph_scorer/scripts"))
+        paths = [str(plan.repo_root / name) for name in ("graph_scorer/scripts", "graph_scorer")]
+        sys.path[:0] = paths
         try:
-            from train_c3_dreamerv3_official import verify_frozen_holdout, verify_upstream
+            from train_c3_dreamerv3_official import argument_parser, verify_frozen_holdout, verify_upstream
+            from c3_training_provenance import freeze_worker_spec
 
-            spec = json.loads(plan.request.worker_spec.read_text(encoding="utf-8"))
-            verify_upstream(plan.repo_root / "third_party/dreamerv3")
-            verify_frozen_holdout(
-                plan.request.holdout, plan.request.seed, plan.run_dir, spec)
+            # C5 checks the resolved worker pool and environment seed used by the trainer.
+            args = argument_parser().parse_args(plan.command[3:])
+            spec = json.loads(Path(args.worker_spec).read_text(encoding="utf-8"))
+            if args.environment_seed is not None:
+                spec.setdefault("kwargs", {})["seed"] = args.environment_seed
+            if args.actor_type == "semantic_set":
+                spec.setdefault("kwargs", {})["candidate_abi"] = "semantic_v2"
+            verify_upstream(args.upstream)
+            with TemporaryDirectory() as scratch:
+                resolved = freeze_worker_spec(args.worker_spec, scratch, resolved=spec)
+                verify_frozen_holdout(args.frozen_holdout, args.seed, plan.run_dir, resolved,
+                                      required_scope=args.independence_scope)
         finally:
-            sys.path.pop(0)
+            del sys.path[:len(paths)]
     output_mount = next(parent for parent in absolute_run_dir.parents if parent.exists())
     if shutil.disk_usage(output_mount).free < MIN_FREE_BYTES:
         raise RuntimeError(f"磁盘安全门禁失败：{output_mount} 可用空间不足 150 GiB。")

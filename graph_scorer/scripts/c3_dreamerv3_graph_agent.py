@@ -5,6 +5,7 @@ the selected plan's observed physical descriptor, so slot reuse across states
 cannot silently change the action meaning seen by the dynamics model.
 """
 import math
+import numpy as np
 
 import elements
 import jax
@@ -19,9 +20,21 @@ from dreamerv3.rssm import Decoder, RSSM as UpstreamRSSM
 from c3_semantic_set import (
     SET_KEYS, VALUE_GROUPS, SemanticCandidateEncoder, SetCandidateScorer, SemanticSetPolicy,
     fixed_action_context, semantic_descriptor, semantic_argmax)
+from graph_scorer.c3.world_model.condition_effect_ninjax import (
+    ConditionEffectHead as ConditionEffectNinjaxHead)
 
 # Must match the numeric suffix emitted by world_model.raw_graph. Keep this
 # module importable in the JAX-only learner environment.
+from c3_condition_effect import (
+    NSR_MODEL_SCHEMA, NSR_BASE_KEYS, NEXT_KEYS, ConditionEffectHead,
+    condition_effect_loss, graph_condition_inputs,
+    imagined_template_pool)
+from c3_feasibility_reasoner import DifferentiableFeasibilityReasoner
+from c3_nsr_policy import condition_summary, legal_shortlist, COOPERATION_SCHEMA
+from c3_nsr_baselines import BlackBoxFeasibilityHead, covered_future_target
+from c3_empirical import (KB_MODEL_SCHEMA,KB_KEYS,EXEC_KEYS,ExecutionResidualHead,
+    candidate_kb,execution_success_loss,empirical_training_mask)
+
 SKILL_STATE_WIDTH = 26
 GRAPH_NODE_WIDTH = 70
 PLAN_ROBOTS = 3
@@ -97,7 +110,7 @@ def teacher_plan_distribution(candidates, observed_valid, target_plan):
 
 def teacher_behavior_cloning(
         logits, observed_valid, target_plan, teacher_mask, is_last,
-        candidates=None):
+        candidates=None, target_distribution=None):
     """Masked teacher cross entropy, normalized over usable teacher rows.
 
     The inputs are all aligned to the same observation time step. Invalid or
@@ -128,7 +141,11 @@ def teacher_behavior_cloning(
 
     masked_logits = jnp.where(observed_valid, logits, -1e30)
     log_probability = jax.nn.log_softmax(masked_logits, axis=-1)
-    if candidates is None:
+    if target_distribution is not None:
+        target_distribution=jnp.asarray(target_distribution,jnp.float32)
+        if target_distribution.shape!=logits.shape:
+            raise ValueError('teacher target distribution shape mismatch')
+    elif candidates is None:
         target_distribution = jax.nn.one_hot(
             safe_target, plans, dtype=jnp.float32)
     else:
@@ -157,6 +174,7 @@ def teacher_behavior_cloning(
     metrics = {
         'bc/loss': loss.mean(),
         'bc/teacher_count': teacher_count,
+        'bc/usable_count': usable_count,
         'bc/accuracy': accuracy,
         'bc/class_accuracy': class_accuracy,
         'bc/target_entropy': target_entropy,
@@ -472,6 +490,26 @@ class GraphAgent(UpstreamAgent):
                 or self.teacher_bc_scale < 0):
             raise ValueError(
                 'agent.teacher_bc_scale must be a finite non-negative float')
+        self.condition_effect_probe = bool(getattr(
+            config, 'condition_effect_probe', False))
+        self.condition_effect_scale = float(getattr(
+            config, 'condition_effect_scale', 0.0))
+        self.condition_delta_scale = float(getattr(
+            config, 'condition_delta_scale', 0.0))
+        if (not math.isfinite(self.condition_effect_scale)
+                or self.condition_effect_scale < 0
+                or not math.isfinite(self.condition_delta_scale)
+                or self.condition_delta_scale < 0):
+            raise ValueError(
+                'condition scales must be finite non-negative floats')
+        self.condition_head_enabled = (
+            self.condition_effect_probe and
+            (self.condition_effect_scale > 0 or self.condition_delta_scale > 0))
+        self.condition_candidate_mask = bool(getattr(
+            config, 'condition_candidate_mask', False))
+        if self.condition_candidate_mask:
+            raise ValueError(
+                'condition candidate masking requires actor_type=semantic_set')
         super().__init__(obs_space, act_space, config)
         if set(act_space) != {'plan'}:
             raise ValueError('C3 long-term learner expects one joint-plan action')
@@ -488,8 +526,12 @@ class GraphAgent(UpstreamAgent):
         decode_keys = {'graphnodes', 'graphmask', 'candidatevalid', 'frameage'}
         dec_space = {k: v for k, v in obs_space.items() if k in decode_keys}
         self.dec = GraphDecoder(dec_space, **config.dec.simple, name='dec')
-        self.modules = [
+        modules = [
             self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
+        if self.condition_head_enabled:
+            self.cond = ConditionEffectNinjaxHead(name='cond')
+            modules.append(self.cond)
+        self.modules = modules
         self.opt = embodied.jax.Optimizer(
             self.modules, self._make_opt(**config.opt), summary_depth=1, name='opt')
         scales = self.config.loss_scales.copy()
@@ -501,6 +543,9 @@ class GraphAgent(UpstreamAgent):
         # Keep the disabled loss graph identical to the pre-BC learner.
         if self.teacher_bc_scale > 0:
             scales['bc'] = self.teacher_bc_scale
+        if self.condition_head_enabled:
+            scales['condition'] = self.condition_effect_scale
+            scales['condition_delta'] = self.condition_delta_scale
         self.scales = scales
 
     @property
@@ -510,6 +555,18 @@ class GraphAgent(UpstreamAgent):
             # Replay-only provenance. It is deliberately absent from obs_space
             # and therefore can never enter GraphEncoder or Habitat policy obs.
             spaces['teacher_mask'] = elements.Space(bool)
+        if self.condition_effect_probe:
+            # Replay-only condition targets.  Target-mode envs deliver them as
+            # observations; probe mode adds dummies only when absent.
+            from graph_scorer.c3.world_model.condition_effect_probe import probe_spaces
+            probe = probe_spaces(
+                candidate_capacity=(self.plans
+                                    if self.condition_candidate_mask else None))
+            # Target-mode envs already deliver these keys as observations.
+            # Only add them as model extras when the env did not emit them.
+            existing = getattr(self, 'obs_space', {})
+            spaces.update({key: value for key, value in probe.items()
+                           if key not in existing})
         return spaces
 
     def init_policy(self, batch_size):
@@ -846,6 +903,13 @@ class GraphAgent(UpstreamAgent):
             dyn_carry, tokens, prevact, reset, training)
         losses.update(dyn_losses)
         metrics.update(dyn_metrics)
+        if self.condition_head_enabled:
+            condition_action = (
+                prevact.get('_semantic') if isinstance(prevact, dict) else None)
+            (losses['condition'], losses['condition_delta'],
+             condition_metrics) = self.cond.loss(
+                repfeat, obs, condition_action)
+            metrics.update(condition_metrics)
         dec_carry, dec_entries, recons = self.dec(
             dec_carry, repfeat, reset, training)
         reward_input = sg(
@@ -1057,27 +1121,113 @@ class SemanticSetAgent(GraphAgent):
     """Set actor with versioned C2 legacy or C3 semantic action dynamics.
 
     Missing action_input preserves historical C2 configs. New training CLI
-    runs explicitly select semantic_action_v2 by default. Imagination freezes
-    the current delivered pool, with no future true menu or invented entity.
+    runs explicitly select semantic_action_v2 by default. Legacy imagination
+    freezes the current pool; versioned NSR uses current delivered templates
+    and predicted conditions, without reading a future true menu.
     """
     eval_action_selection = 'semantic_argmax_observed_valid'
+
+    @property
+    def policy_keys(self):
+        base=super().policy_keys
+        extra=[]
+        if self.kb_enabled: extra.append('execution_residual')
+        if self.rerank_enabled: extra.extend(('condition','rew','con','val','slowval','valnorm'))
+        return base+('|^('+ '|'.join(extra) +')/' if extra else '')
 
     def __init__(self, obs_space, act_space, config):
         if 'candidate_semantics' not in obs_space or 'candidatevalid' in obs_space:
             raise ValueError('semantic_set requires semantic_v2 observations')
         if set(act_space) != {'plan'}:
             raise ValueError('semantic_set requires one joint plan action')
+        # The semantic-set path builds its modules directly, so it needs the
+        # same condition-effect configuration as the legacy GraphAgent.
+        self.condition_effect_probe = bool(getattr(
+            config, 'condition_effect_probe', False))
+        self.condition_effect_scale = float(getattr(
+            config, 'condition_effect_scale', 0.0))
+        self.condition_delta_scale = float(getattr(
+            config, 'condition_delta_scale', 0.0))
+        if (not math.isfinite(self.condition_effect_scale)
+                or self.condition_effect_scale < 0
+                or not math.isfinite(self.condition_delta_scale)
+                or self.condition_delta_scale < 0):
+            raise ValueError(
+                'condition scales must be finite non-negative floats')
+        self.condition_head_enabled = (
+            self.condition_effect_probe and
+            (self.condition_effect_scale > 0 or self.condition_delta_scale > 0))
+        self.condition_candidate_mask = bool(getattr(
+            config, 'condition_candidate_mask', False))
+        if self.condition_candidate_mask and not self.condition_head_enabled:
+            raise ValueError(
+                'condition candidate masking requires an enabled condition head')
         state_keys = ('graphnodes', 'graphmask', 'graphtypes', 'graphedges', 'edgemask', 'frameage')
         expected = set(SET_KEYS) | set(state_keys) | {'reward', 'is_first', 'is_last', 'is_terminal'}
-        if set(obs_space) != expected:
+        self.kb_schema=getattr(config,'kb_schema','')
+        self.kb_enabled=bool(self.kb_schema)
+        if self.kb_enabled:
+            if self.kb_schema!=KB_MODEL_SCHEMA: raise ValueError('unsupported KB model schema')
+            expected.update(KB_KEYS)
+        self.lambda_res=float(getattr(config,'lambda_res',1.))
+        if not math.isfinite(self.lambda_res) or self.lambda_res<0: raise ValueError('invalid lambda_res')
+        self.nsr_schema = getattr(config, 'nsr_schema', '')
+        self.nsr_enabled = bool(self.nsr_schema)
+        self.feasibility_mode=getattr(config,'feasibility_mode','nsr')
+        if self.feasibility_mode not in ('nsr','blackbox','no_feas'):
+            raise ValueError('unknown feasibility ablation')
+        if self.feasibility_mode!='nsr' and (not self.nsr_enabled or self.kb_enabled
+                or getattr(config,'cooperation_schema','') or getattr(config,'rerank_enabled',False)):
+            raise ValueError('shared-backbone ablations require NSR ABI, KB/critic-summary/rerank off')
+        if self.kb_enabled and not self.nsr_enabled: raise ValueError('KB requires NSR')
+        if self.nsr_enabled and self.condition_candidate_mask:
+            raise ValueError('nsr_schema and condition_candidate_mask are mutually exclusive')
+        if self.nsr_enabled:
+            if self.nsr_schema != NSR_MODEL_SCHEMA:
+                raise ValueError('unsupported NSR model schema')
+            if getattr(config, 'action_input', '') != 'semantic_action_v2' or getattr(config, 'slot_id_ablation', False):
+                raise ValueError('NSR requires semantic_action_v2 without slot IDs')
+            expected.update('nsr_'+key for key in NSR_BASE_KEYS)
+            expected.update('nsr_template_'+key for key in SET_KEYS)
+            expected.update('nsr_template_'+key for key in ('entity','skill','mapped','hold'))
+        optional = set()
+        if self.condition_effect_probe:
+            from graph_scorer.c3.world_model.condition_effect_probe import (
+                CANDIDATE_KEYS, PROBE_KEYS)
+            optional.update(PROBE_KEYS)
+            # The target-mode env always emits the candidate sidecar; keep it
+            # optional so probe-only runs keep the original observation ABI.
+            optional.update(CANDIDATE_KEYS)
+        actual = set(obs_space)
+        if not expected <= actual or actual - expected - optional:
             raise ValueError(f'semantic_set r1 observation schema mismatch: '
-                             f'missing={sorted(expected - set(obs_space))}, '
-                             f'extra={sorted(set(obs_space) - expected)}')
+                             f'missing={sorted(expected - actual)}, '
+                             f'extra={sorted(actual - expected - optional)}')
         if config.repval_loss and config.imag_last == 1:
             raise ValueError('semantic_set replay value loss requires imag_last >= 2 (or 0 for all states)')
+        self.cooperation_schema=getattr(config,'cooperation_schema','')
+        if self.cooperation_schema and (self.cooperation_schema != COOPERATION_SCHEMA or not self.nsr_enabled):
+            raise ValueError('cooperation Critic requires versioned NSR summary')
+        self.plan_horizon=int(getattr(config,'plan_horizon',0))
+        self.rerank_enabled=bool(getattr(config,'rerank_enabled',False))
+        if self.plan_horizon not in (0,1,3,5) or (self.rerank_enabled and not self.nsr_enabled):
+            raise ValueError('NSR rerank requires H_plan 0/1/3/5')
+        self.lightweight_decoder_units=int(getattr(config,'lightweight_decoder_units',0))
+        if self.lightweight_decoder_units<0:
+            raise ValueError('invalid lightweight decoder units')
         self.teacher_bc_scale = float(getattr(config, 'teacher_bc_scale', 0.))
         if not math.isfinite(self.teacher_bc_scale) or self.teacher_bc_scale < 0:
             raise ValueError('invalid teacher BC scale')
+        self.teacher_bc_anneal_updates=int(getattr(config,'teacher_bc_anneal_updates',0))
+        self.teacher_bc_final_scale=float(getattr(config,'teacher_bc_final_scale',0.))
+        self.teacher_bc_soft_targets=bool(getattr(config,'teacher_bc_soft_targets',False))
+        self.teacher_bc_filter_enabled=bool(getattr(config,'teacher_bc_filter_enabled',False))
+        self.teacher_bc_filter_margin=float(getattr(config,'teacher_bc_filter_margin',0.))
+        if (self.teacher_bc_anneal_updates<0 or not math.isfinite(self.teacher_bc_final_scale)
+                or not 0<=self.teacher_bc_final_scale<=self.teacher_bc_scale
+                or not math.isfinite(self.teacher_bc_filter_margin) or self.teacher_bc_filter_margin<0):
+            raise ValueError('invalid semantic BC anneal/filter configuration')
+
         # Upstream's generic image encoder rejects rank-4 resource tensors.
         # Initialize common heads with state spaces, then install explicit
         # state/set encoders and restore the full Replay observation contract.
@@ -1111,9 +1261,54 @@ class SemanticSetAgent(GraphAgent):
         legacy_heads = self.action_input == 'legacy_identity_semantic'
         if legacy_heads:
             dec_space['candidatevalid'] = obs_space['candidate_valid']
-        self.dec = GraphDecoder(dec_space, candidate_head=legacy_heads, **config.dec.simple, name='dec')
+        decoder_config=dict(config.dec.simple)
+        if self.lightweight_decoder_units:
+            decoder_config.update(units=self.lightweight_decoder_units,layers=1)
+        self.dec = GraphDecoder(dec_space, candidate_head=legacy_heads, **decoder_config, name='dec')
         self.pol = SemanticSetPolicy(units=int(getattr(config, 'set_units', 128)), name='pol')
         self.modules = [self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
+        if self.nsr_enabled:
+            e = obs_space['nsr_entity_present'].shape[0]
+            if e != 128 or obs_space['nsr_entity_feasibility'].shape != (128,3,10,3):
+                raise ValueError('NSR requires versioned E128/R3/10/3 capacities')
+            for key in NSR_BASE_KEYS:
+                name='nsr_'+key
+                shape=((self.plans,3) if key.startswith('candidate_') else
+                       (3,10) if key.startswith('skill_avail') else
+                       (3,) if key in ('robot_present','robot_node') else
+                       (128,) if key.startswith('context_') or key=='entity_present' else
+                       (128,3,10,3))
+                dtype=(np.int32 if key in ('candidate_entity','candidate_skill','context_node',
+                    'context_task_node','context_skill','robot_node') else
+                    np.float32 if key in ('entity_feasibility','skill_avail') else bool)
+                if obs_space[name].shape!=shape or obs_space[name].dtype!=np.dtype(dtype):
+                    raise ValueError('NSR field shape/dtype mismatch: '+name)
+            for key in SET_KEYS:
+                field=obs_space['nsr_template_'+key]
+                if field.shape != (e*3+1,*obs_space[key].shape[1:]) or field.dtype!=obs_space[key].dtype:
+                    raise ValueError('NSR template shape/dtype mismatch: '+key)
+            for key in ('entity','skill','mapped','hold'):
+                field=obs_space['nsr_template_'+key]
+                shape=(e*3+1,) if key=='hold' else (e*3+1,3)
+                dtype=bool if key in ('hold','mapped') else np.int32
+                if field.shape!=shape or field.dtype!=np.dtype(dtype):
+                    raise ValueError('NSR template mapping shape/dtype mismatch: '+key)
+            if self.feasibility_mode=='nsr':
+                self.condition = ConditionEffectHead(units=int(getattr(config,'set_units',128)), name='condition')
+                self.modules.append(self.condition)
+            elif self.feasibility_mode=='blackbox':
+                self.blackbox=BlackBoxFeasibilityHead(units=int(getattr(config,'set_units',128)),name='blackbox')
+                self.modules.append(self.blackbox)
+        if self.kb_enabled:
+            for key,shape,dtype in (('kb_reliability',(128,3,10,7),np.float32),
+                                    ('kb_reliability_valid',(128,3,10),bool)):
+                if obs_space[key].shape!=shape or obs_space[key].dtype!=np.dtype(dtype):
+                    raise ValueError('KB schema shape/dtype mismatch: '+key)
+            self.execution_residual=ExecutionResidualHead(units=int(getattr(config,'set_units',128)),name='execution_residual')
+            self.modules.append(self.execution_residual)
+        if self.condition_head_enabled:
+            self.cond = ConditionEffectNinjaxHead(name='cond')
+            self.modules.append(self.cond)
         self.opt = embodied.jax.Optimizer(self.modules, self._make_opt(**config.opt),
                                          summary_depth=1, name='opt')
         scales = config.loss_scales.copy()
@@ -1123,15 +1318,197 @@ class SemanticSetAgent(GraphAgent):
                       candidate_td=float(getattr(config, 'candidate_td_scale', .1)))
         if legacy_heads:
             scales.update(candidatevalid=rec, actsem=.25 * rec)
+        if self.nsr_enabled and self.feasibility_mode=='nsr':
+            scales.update(nsr_condition=1.,nsr_unlock=1.,nsr_block=1.)
+        if self.nsr_enabled and self.feasibility_mode=='blackbox': scales['blackbox']=1.
+        if self.kb_enabled: scales['nsr_execution']=1.
         if not math.isfinite(scales['candidate_td']) or scales['candidate_td'] < 0:
             raise ValueError('candidate_td_scale must be finite and nonnegative')
         if self.teacher_bc_scale:
             scales['bc'] = self.teacher_bc_scale
+        if self.condition_head_enabled:
+            scales['condition'] = self.condition_effect_scale
+            scales['condition_delta'] = self.condition_delta_scale
         self.scales = scales
+
+    @property
+    def ext_space(self):
+        spaces = dict(super().ext_space)
+        if self.nsr_enabled:
+            for key in NEXT_KEYS:
+                shape = ((128,) if key == 'nsr_next_matched' else
+                         (3,10) if 'skill' in key else (128,3,10,3))
+                dtype = np.int8 if key.endswith('labels') else bool
+                spaces[key] = elements.Space(dtype,shape)
+        if self.kb_enabled:
+            spaces.update(nsr_execution_label=elements.Space(np.float32,()),
+                          nsr_execution_mask=elements.Space(bool,()))
+        return spaces
+
+    def _condition_logits(self, feat, obs):
+        entities, robots = graph_condition_inputs(obs)
+        return self.condition(self.feat2tensor(feat),entities,robots)
+
+    def _causal_condition_logits(self, feat, obs, training):
+        batch,length=obs['is_first'].shape
+        flatten=lambda x:x.reshape((batch*length,*x.shape[2:]))
+        origin={key:flatten(feat[key]) for key in ('deter','stoch')}
+        action=dict(plan=flatten(obs['_action_plan']),
+            _semantic=flatten(self._select_context(self._action_context(obs),obs['_action_plan'])))
+        _,(prior,_) = self.dyn.imagine(origin,action,1,training,single=True)
+        physical={key:flatten(value) for key,value in obs.items() if key in self.obs_space}
+        predicted=self._condition_logits(prior,physical)
+        return {key:value.reshape((batch,length,*value.shape[1:])) for key,value in predicted.items()}
+
+    def _value_input(self, feat, obs, probability=None):
+        belief=self.feat2tensor(feat)
+        if self.cooperation_schema:
+            belief=jnp.concatenate((belief,condition_summary(obs,probability)),-1)
+        return belief
+
+    def forecast_conditions(self, origin_feat, origin_obs, first_plan, horizon,
+                            origin_template_actions=None, action_valid=None):
+        """Open-loop PRIOR from origin only; masks identify unmatched interventions.
+
+        Subsequent explicit actions are origin-template slots [B,H-1], never
+        future-menu slots. Without them continuation uses the predicted pool.
+        rollout_mode: 0=prior_policy, 1=origin_action_sequence.
+        """
+        if not self.nsr_enabled or self.feasibility_mode!='nsr' or type(horizon) is not int or horizon<1:
+            raise ValueError('positive NSR forecast horizon required')
+        if (origin_template_actions is None) != (action_valid is None):
+            raise ValueError('explicit action sequence and validity mask required together')
+        first_plan=jnp.asarray(first_plan,jnp.int32)
+        if first_plan.shape!=origin_obs['candidate_valid'].shape[:-1]:
+            raise ValueError('first action shape mismatch')
+        if origin_template_actions is not None:
+            expected=(*first_plan.shape,horizon-1)
+            if origin_template_actions.shape!=expected or action_valid.shape!=expected:
+                raise ValueError('origin action sequence shape mismatch')
+        state={key:origin_feat[key] for key in ('deter','stoch')}
+        matched=jnp.ones_like(first_plan,bool)
+        reward=jnp.zeros_like(first_plan,jnp.float32)
+        discount=jnp.ones_like(reward)
+        template={key:origin_obs['nsr_template_'+key] for key in SET_KEYS}
+        for step in range(horizon):
+            if step==0:
+                pool=origin_obs;plan=first_plan
+            elif origin_template_actions is not None:
+                pool=template;plan=jnp.asarray(origin_template_actions[...,step-1],jnp.int32)
+                matched=matched & jnp.asarray(action_valid[...,step-1],bool)
+            else:
+                pool=self._future_pool(state,origin_obs)
+                _,scores=self._set_policy(state,pool)
+                plan,unresolved=semantic_argmax(scores['logits'],pool)
+                matched=matched & ~unresolved
+            valid=jnp.asarray(pool['candidate_valid'],bool)
+            safe=jnp.clip(plan,0,valid.shape[-1]-1)
+            matched=matched & (plan>=0) & (plan<valid.shape[-1]) & jnp.take_along_axis(
+                valid,safe[...,None],-1)[...,0]
+            action=dict(plan=safe,_semantic=self._select_context(self._action_context(pool),safe))
+            _,(state,_) = self.dyn.imagine(state,action,1,False,single=True)
+            inp=self.feat2tensor(state)
+            reward=reward+discount*self.rew(inp,1).pred()
+            discount=discount*(1 if self.config.contdisc else 1-1/self.config.horizon)*self.con(inp,1).prob(1)
+        logits=self._condition_logits(state,origin_obs)
+        probabilities={key:jax.nn.sigmoid(value) for key,value in logits.items()}
+        # Safe dummy transitions preserve JIT shapes; unavailable rows are never
+        # exposed as forecasts or silently reinterpreted as HOLD interventions.
+        probabilities={key:jnp.where(matched[...,None,None,None,None],value,jnp.nan)
+                       for key,value in probabilities.items()}
+        return dict(probabilities,state=state,matched=matched,reward=reward,discount=discount,
+                    rollout_mode=jnp.asarray(int(origin_template_actions is not None),jnp.int32))
+
+    def _rerank_policy(self, feat, obs, scores):
+        slots,mask,ambiguous=legal_shortlist(scores['logits'],obs)
+        if self.plan_horizon:
+            batch=slots.shape[0]
+            repeated={key:jnp.repeat(value,8,axis=0) for key,value in obs.items()}
+            origin={key:jnp.repeat(feat[key],8,axis=0) for key in ('deter','stoch')}
+            predicted=self.forecast_conditions(origin,repeated,slots.reshape(-1),self.plan_horizon)
+            offset,scale=self.valnorm.stats()
+            values=(predicted['reward']+predicted['discount']*(
+                self.slowval(self._value_input(predicted['state'],repeated,predicted['condition']),1).pred()*scale+offset)).reshape(batch,8)
+            conditions=predicted['condition'].reshape((batch,8,*predicted['condition'].shape[1:]))
+            matched=predicted['matched'].reshape(batch,8)
+        else:
+            values=jnp.take_along_axis(scores['value'],slots,-1)
+            conditions=jnp.full((slots.shape[0],8,*obs['nsr_entity_feasibility'].shape[1:]),jnp.nan)
+            matched=jnp.ones_like(mask)
+        mask=mask & matched & jnp.isfinite(values)
+        # No new action can enter: scatter only into originally legal slots.
+        selected=jnp.arange(obs['candidate_valid'].shape[-1])==slots[...,None]
+        ranked=jnp.max(jnp.where(selected & mask[...,None],values[...,None],-1e30),-2)
+        eligible=obs['candidate_valid'] & jnp.any(selected & mask[...,None],-2)
+        empty=~jnp.any(eligible,-1) | ambiguous
+        ranked=jnp.where(empty[...,None],scores['logits'],ranked)
+        return ranked,dict(slots=slots,valid=mask,value=values,
+            condition=conditions,fallback=empty,shortlist_ambiguous=ambiguous)
+
+    def _future_pool(self, feat, obs):
+        if self.feasibility_mode!='nsr':
+            pool={key:obs['nsr_template_'+key] for key in SET_KEYS}
+            structural=pool['candidate_valid']
+            probability=(jax.nn.sigmoid(self.blackbox(self.feat2tensor(feat),pool))
+                if self.feasibility_mode=='blackbox' else jnp.ones_like(structural,jnp.float32))
+            valid=structural & (probability>=.5)
+            hold=obs['nsr_template_hold'] & structural
+            empty=~jnp.any(valid & ~hold,-1)
+            if self.feasibility_mode=='blackbox': valid=jnp.where(empty[...,None],hold,valid)
+            return dict(pool,candidate_valid=valid,_nsr_rule_prob=probability,
+                _nsr_success_prob=probability,_nsr_condition=jnp.full_like(obs['nsr_entity_feasibility'],.5),
+                _nsr_empty_mask=empty,_nsr_fallback_hold=empty if self.feasibility_mode=='blackbox' else jnp.zeros_like(empty))
+        logits = self._condition_logits(feat,obs)
+        pool,result = imagined_template_pool(obs,jax.nn.sigmoid(logits['condition']))
+        if self.kb_enabled:
+            kappa,features=candidate_kb(obs,obs['nsr_template_entity'],obs['nsr_template_skill'],obs['nsr_template_mapped'])
+            residual=self.execution_residual(self.feat2tensor(feat),pool,features)
+            odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
+            result['success_prob']=result['rule_prob']*(kappa*odds/(1-kappa+kappa*odds))
+        return dict(pool,_nsr_condition=jax.nn.sigmoid(logits['condition']),_nsr_rule_prob=result['rule_prob'],
+                    _nsr_success_prob=result['success_prob'],
+                    _nsr_empty_mask=result['empty_mask'],_nsr_fallback_hold=result['fallback_hold'])
 
     def _set_policy(self, feat, obs):
         result = self.pol(self.feat2tensor(feat), obs)
+        if self.kb_enabled and 'kb_reliability' in obs:
+            kappa,features=candidate_kb(obs,obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],obs['nsr_candidate_mapped'])
+            residual=self.execution_residual(self.feat2tensor(feat),obs,features)
+            odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
+            risk=kappa*odds/(1-kappa+kappa*odds)
+            rules=DifferentiableFeasibilityReasoner()(
+                jnp.where(obs['nsr_entity_feasibility_known'],obs['nsr_entity_feasibility'],.5),
+                obs['nsr_entity_feasibility_applicable'],obs['nsr_entity_feasibility_applicability_known'],
+                obs['nsr_entity_feasibility_known'],obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],
+                obs['nsr_candidate_mapped'],obs['nsr_skill_avail'],obs['nsr_skill_avail_known'])
+            risk=rules['rule_prob']*risk
+            result['logits']+=jnp.log(jnp.maximum(risk,1e-8))
+        if '_nsr_rule_prob' in obs:
+            result['logits'] += jnp.log(jnp.maximum(obs.get('_nsr_success_prob',obs['_nsr_rule_prob']),1e-8))
         return {'plan': embodied.jax.outs.Categorical(result['logits'])}, result
+
+    def _select_context(self, context, plan):
+        # Actual menus and declared future vocabularies have different K.
+        return jnp.take_along_axis(jnp.asarray(context,jnp.float32),
+            jnp.asarray(plan,jnp.int32)[...,None,None],axis=-2).squeeze(-2)
+
+    def _condition_candidate_valid(self, belief, pool):
+        """Replace the old slot-validity head with the [E,R,10,3] forecast."""
+        from types import SimpleNamespace
+        from graph_scorer.c3.world_model.candidate_feasibility import (
+            candidate_channel_probability, candidate_condition_mask)
+        logits = self.cond(belief, pool.get('condition_query_id', pool['condition_entity_id']))
+        mapping = SimpleNamespace(
+            row=pool['condition_candidate_row'],
+            skill=pool['condition_candidate_skill'],
+            required=pool['condition_candidate_required'],
+            hold_slot=pool['condition_hold_slot'])
+        channel_logits = candidate_channel_probability(
+            logits, mapping.row, mapping.skill)
+        return candidate_condition_mask(
+            channel_logits, mapping, pool['candidate_valid'],
+            threshold=float(getattr(
+                self.config, 'condition_candidate_threshold', 0.5)))
 
     def _action_context(self, obs):
         return (semantic_descriptor(obs) if self.action_input == 'semantic_action_v2'
@@ -1152,6 +1529,11 @@ class SemanticSetAgent(GraphAgent):
         dyn_carry, dyn_entry, feat = self.dyn.observe(dyn_carry, tokens, prevact,
             obs['is_first'], training=False, single=True)
         policy, scores = self._set_policy(feat, obs)
+        rerank=None
+        if self.rerank_enabled:
+            logits,rerank=self._rerank_policy(feat,obs,scores)
+            scores=dict(scores,logits=logits)
+            policy={'plan':embodied.jax.outs.Categorical(logits)}
         if mode == 'eval':
             plan, unresolved = semantic_argmax(scores['logits'], obs)
             act = {'plan': plan}
@@ -1163,6 +1545,26 @@ class SemanticSetAgent(GraphAgent):
                'log/candidate_td_std': scores['uncertainty'],
                'log/empty_candidates': ~scores['has_valid'],
                'log/unresolved_semantic_tie': unresolved}
+        if rerank is not None:
+            out.update({'log/nsr_rerank_'+key:value for key,value in rerank.items()})
+            out['log/nsr_plan_horizon']=jnp.full_like(obs['is_first'],self.plan_horizon,dtype=jnp.int32)
+        if self.cooperation_schema:
+            out['log/nsr_critic_summary']=condition_summary(obs)
+        if self.nsr_enabled and self.feasibility_mode=='nsr':
+            p=jnp.where(obs['nsr_entity_feasibility_known'],obs['nsr_entity_feasibility'],.5)
+            rules=DifferentiableFeasibilityReasoner()(p,
+                obs['nsr_entity_feasibility_applicable'],obs['nsr_entity_feasibility_applicability_known'],
+                obs['nsr_entity_feasibility_known'],obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],
+                obs['nsr_candidate_mapped'],obs['nsr_skill_avail'],obs['nsr_skill_avail_known'])
+            out['log/nsr_current_rule_prob']=rules['rule_prob']
+            out['log/nsr_current_rule_known']=rules['known']
+            if self.kb_enabled:
+                kappa,features=candidate_kb(obs,obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],obs['nsr_candidate_mapped'])
+                residual=self.execution_residual(self.feat2tensor(feat),obs,features)
+                odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
+                out['log/nsr_kappa']=kappa
+                out['log/nsr_execution_residual']=residual
+                out['log/nsr_success_prob']=rules['rule_prob']*(kappa*odds/(1-kappa+kappa*odds))
         if self.teacher_bc_scale:
             out['teacher_mask'] = jnp.zeros_like(obs['is_first'], bool)
         if mode == 'eval':
@@ -1192,6 +1594,11 @@ class SemanticSetAgent(GraphAgent):
         prevact['_semantic'] = (self._select_context(previous_context, prevact['plan'])
                                 if offset else selected)
         obs = dict(obs, _action_plan=data['plan'][:, offset:])
+        if self.nsr_enabled:
+            missing=set(NEXT_KEYS)-set(data)
+            if missing: raise ValueError('NSR target schema v2 fields missing: '+str(sorted(missing)))
+            obs.update({key:data[key][:,offset:] for key in NEXT_KEYS})
+        if self.kb_enabled: obs.update({key:data[key][:,offset:] for key in EXEC_KEYS})
         return carry, obs, prevact, stepid
 
     def train(self, carry, data):
@@ -1204,7 +1611,8 @@ class SemanticSetAgent(GraphAgent):
         # The legacy report assumes packed slot candidates. Do not silently
         # reinterpret semantic tensors or label old reports as new results.
         base, obs, prevact, _ = self._apply_replay_context(carry, data)
-        _, (new_carry, _, _, metrics) = self.loss(base, obs, prevact, False)
+        teacher_plan,teacher_mask=self._teacher_supervision(data,obs)
+        _, (new_carry, _, _, metrics) = self.loss(base, obs, prevact, False,teacher_plan,teacher_mask)
         last = {key: data[key][:, -1] for key in self.act_space}
         last['_semantic'] = self._select_context(self._action_context(data), data['plan'])[:, -1]
         return (*new_carry, last), metrics
@@ -1215,6 +1623,12 @@ class SemanticSetAgent(GraphAgent):
         batch, length = reset.shape
         enc, enc_entry, tokens = self.enc(enc, obs, reset, training)
         dyn, dyn_entry, losses, feat, metrics = self.dyn.loss(dyn, tokens, prevact, reset, training)
+        if self.condition_head_enabled:
+            condition_action = (
+                prevact.get('_semantic') if isinstance(prevact, dict) else None)
+            (losses['condition'], losses['condition_delta'],
+             condition_metrics) = self.cond.loss(feat, obs, condition_action)
+            metrics.update(condition_metrics)
         dec, dec_entry, recons = self.dec(dec, feat, reset, training)
         belief = self.feat2tensor(feat)
         losses['rew'] = self.rew(sg(belief, skip=self.config.reward_grad), 2).loss(obs['reward'])
@@ -1237,6 +1651,47 @@ class SemanticSetAgent(GraphAgent):
             error = jnp.square(self.dyn.predict_action_contexts(feat) - sg(context)).mean(-1)
             losses['actsem'] = (error * valid).sum(-1) / jnp.maximum(valid.sum(-1), 1.)
 
+        if self.nsr_enabled and self.feasibility_mode=='nsr':
+            # One-step PRIOR from posterior(t) + actual action(t). The target
+            # observation(t+1) never enters this forecast or its physical inputs.
+            predicted=self._causal_condition_logits(feat,obs,training)
+            active=obs['nsr_entity_present'][..., :,None,None,None] & obs['nsr_robot_present'][...,None,:,None,None]
+            mask=obs['nsr_next_mask'] & active & obs['nsr_next_matched'][...,:,None,None,None] & ~obs['is_last'][...,None,None,None,None]
+            effects,audit=condition_effect_loss(predicted,obs['nsr_entity_feasibility'],
+                obs['nsr_entity_feasibility_known'] & active,obs['nsr_next_labels'],mask)
+            losses.update({'nsr_'+key:value for key,value in effects.items()})
+            metrics.update(audit)
+            metrics['nsr/next_skill_supervised']=obs['nsr_next_skill_mask'].sum().astype(jnp.float32)
+            metrics['nsr/forecast_mean']=jax.nn.sigmoid(predicted['condition']).mean()
+
+        if self.nsr_enabled and self.feasibility_mode=='blackbox':
+            flatten=lambda x:x.reshape((batch*length,*x.shape[2:]))
+            origin={key:flatten(feat[key]) for key in ('deter','stoch')}
+            action=dict(plan=flatten(obs['_action_plan']),
+                _semantic=flatten(self._select_context(self._action_context(obs),obs['_action_plan'])))
+            _,(prior,_) = self.dyn.imagine(origin,action,1,training,single=True)
+            physical={key:flatten(obs[key]) for key in SET_KEYS}
+            logits=self.blackbox(self.feat2tensor(prior),physical).reshape((batch,length,self.plans))
+            target,mask=covered_future_target(obs)
+            clean=jnp.where(mask,logits,0.)
+            losses['blackbox']=jnp.where(mask,jax.nn.softplus(clean)-jnp.where(mask,target,0.)*clean,0.).sum()/jnp.maximum(mask.sum(),1)
+            metrics['blackbox/covered_supervised']=mask.sum().astype(jnp.float32)
+
+        if self.kb_enabled:
+            # Pre-action posterior(t), descriptors(t), KB(t) predict actual receipt(t+1).
+            kappa,features=candidate_kb(obs,obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],obs['nsr_candidate_mapped'])
+            residual=self.execution_residual(belief,obs,features)
+            action=obs['_action_plan'][...,None]
+            pick=lambda x:jnp.take_along_axis(x,action,-1)[...,0]
+            base=jnp.clip(pick(kappa),1e-6,1-1e-6)
+            delivered_mask=obs['nsr_execution_mask'] & ~obs['is_last']
+            mask=empirical_training_mask(pick(kappa),delivered_mask)
+            losses['nsr_execution']=execution_success_loss(jnp.log(base)-jnp.log1p(-base),
+                pick(residual),obs['nsr_execution_label'],mask,self.lambda_res)
+            metrics['nsr/execution_delivered']=delivered_mask.sum().astype(jnp.float32)
+            metrics['nsr/execution_supervised']=mask.sum().astype(jnp.float32)
+            metrics['nsr/execution_residual_abs']=jnp.abs(residual).mean()
+
         # Shared per-candidate value and positive TD residual scale. This is
         # value uncertainty, NOT calibrated physical-feasibility probability.
         real = self.pol(sg(belief), obs)
@@ -1245,7 +1700,7 @@ class SemanticSetAgent(GraphAgent):
         mean = chosen(real['value'])
         std = jnp.maximum(chosen(real['uncertainty']), 1e-3)
         offset, scale = self.valnorm.stats()
-        nextval = self.val(sg(belief), 2).pred() * scale + offset
+        nextval = self.val(sg(self._value_input(feat,obs)), 2).pred() * scale + offset
         target = sg(obs['reward'][:, 1:] + (1 - 1 / self.config.horizon) *
                     (~obs['is_terminal'][:, 1:]) * nextval[:, 1:])
         usable = (~obs['is_last'][:, :-1] & ~obs['is_first'][:, 1:] &
@@ -1257,33 +1712,87 @@ class SemanticSetAgent(GraphAgent):
             if teacher_plan is None or teacher_mask is None:
                 raise ValueError('semantic_set BC requires explicit teacher provenance')
             bc_scores = self.pol(sg(belief), obs)['logits']
+            from c3_semantic_teacher import semantic_bc_policy
+            keep,distribution,policy_metrics=semantic_bc_policy(
+                bc_scores,sg(real['value']),obs,teacher_plan,teacher_mask,
+                self.teacher_bc_filter_enabled,self.teacher_bc_filter_margin,
+                self.teacher_bc_soft_targets)
             losses['bc'], bc_metrics = teacher_behavior_cloning(
-                bc_scores, obs['candidate_valid'], teacher_plan, teacher_mask, obs['is_last'])
+                bc_scores, obs['candidate_valid'], teacher_plan, keep, obs['is_last'],
+                target_distribution=distribution)
+            step=self.opt.step.read().astype(jnp.float32)
+            fraction=(jnp.minimum(step/self.teacher_bc_anneal_updates,1.)
+                      if self.teacher_bc_anneal_updates else jnp.asarray(0.))
+            effective=self.teacher_bc_scale+fraction*(self.teacher_bc_final_scale-self.teacher_bc_scale)
+            losses['bc']=losses['bc']*(effective/self.teacher_bc_scale)
             metrics.update(bc_metrics)
+            metrics.update(policy_metrics)
+            metrics.update({'bc/effective_scale':effective,'bc/anneal_update':step})
 
         keep = min(self.config.imag_last or length, length)
         horizon = self.config.imag_length
         starts = self.dyn.starts(dyn_entry, dyn, keep)
-        pool = {key: obs[key][:, -keep:].reshape((batch * keep, *obs[key].shape[2:]))
-                for key in SET_KEYS}
-        pool_context = self._action_context(pool)
-        def policyfn(state):
-            distribution, _ = self._set_policy(state, pool)
-            action = sample(distribution)
-            action['_semantic'] = self._select_context(pool_context, action['plan'])
-            return action
+        if self.nsr_enabled:
+            template_obs = {key:obs[key][:,-keep:].reshape((batch*keep,*obs[key].shape[2:]))
+                            for key in self.obs_space}
+            def policyfn(state):
+                future=self._future_pool(state,template_obs)
+                distribution,_=self._set_policy(state,future)
+                action=sample(distribution)
+                action['_semantic']=self._select_context(self._action_context(future),action['plan'])
+                return action
+        else:
+            extra_keys = ()
+            if self.condition_candidate_mask:
+                from graph_scorer.c3.world_model.condition_effect_probe import CANDIDATE_KEYS
+                extra_keys = (*CANDIDATE_KEYS, 'condition_entity_id')
+                if 'condition_query_id' in obs:
+                    extra_keys = (*extra_keys, 'condition_query_id')
+            pool = {key: obs[key][:, -keep:].reshape((batch * keep, *obs[key].shape[2:]))
+                    for key in (*SET_KEYS, *extra_keys)}
+            pool_context = self._action_context(pool)
+            def active_pool(state, source):
+                if not self.condition_candidate_mask:
+                    return source
+                valid, _, _ = self._condition_candidate_valid(state, source)
+                return dict(source, candidate_valid=valid)
+            def policyfn(state):
+                distribution, _ = self._set_policy(state, active_pool(state, pool))
+                action = sample(distribution)
+                action['_semantic'] = self._select_context(pool_context, action['plan'])
+                return action
         _, imgfeat, imgprev = self.dyn.imagine(starts, policyfn, horizon, training)
         first = jax.tree.map(lambda x: x[:, -keep:].reshape((batch * keep, 1, *x.shape[2:])), feat)
         imgfeat = concat([sg(first, skip=self.config.ac_grads), sg(imgfeat)], 1)
         last = jax.tree.map(lambda x: x[:, None], policyfn(jax.tree.map(lambda x: x[:, -1], imgfeat)))
         imgact = concat([imgprev, last], 1)
-        repeated = {key: jnp.broadcast_to(value[:, None],
-                    (batch * keep, horizon + 1, *value.shape[1:])) for key, value in pool.items()}
+        if self.nsr_enabled:
+            repeated_obs={key:jnp.broadcast_to(value[:,None],(batch*keep,horizon+1,*value.shape[1:]))
+                          for key,value in template_obs.items()}
+            repeated=self._future_pool(imgfeat,repeated_obs)
+        else:
+            repeated = {key: jnp.broadcast_to(value[:, None],
+                        (batch * keep, horizon + 1, *value.shape[1:])) for key, value in pool.items()}
+            if self.condition_candidate_mask:
+                observed_valid = repeated['candidate_valid']
+                masked_valid, empty, fallback = self._condition_candidate_valid(
+                    imgfeat, repeated)
+                repeated = dict(repeated, candidate_valid=masked_valid)
+                metrics['imag/condition_empty_mask_rate'] = (
+                    empty.astype(jnp.float32).mean())
+                metrics['imag/condition_fallback_hold_rate'] = (
+                    fallback.astype(jnp.float32).mean())
+                kept = (masked_valid & observed_valid).astype(jnp.float32).sum()
+                metrics['imag/condition_masked_fraction'] = (
+                    1.0 - kept / jnp.maximum(
+                        observed_valid.astype(jnp.float32).sum(), 1.0))
         distribution, _ = self._set_policy(imgfeat, repeated)
         inp = self.feat2tensor(imgfeat)
+        value_inp=(self._value_input(imgfeat,repeated_obs,repeated['_nsr_condition'])
+                   if self.nsr_enabled else inp)
         imagined, imagined_out, imagined_metrics = imag_loss(
             {'plan': imgact['plan']}, self.rew(inp, 2).pred(), self.con(inp, 2).prob(1),
-            distribution, self.val(inp, 2), self.slowval(inp, 2), self.retnorm,
+            distribution, self.val(value_inp, 2), self.slowval(value_inp, 2), self.retnorm,
             self.valnorm, self.advnorm, update=training, contdisc=self.config.contdisc,
             horizon=self.config.horizon, **self.config.imag_loss)
         losses.update({key: value.mean(1).reshape(batch, keep) for key, value in imagined.items()})
@@ -1291,7 +1800,11 @@ class SemanticSetAgent(GraphAgent):
         selected_valid = jnp.take_along_axis(
             repeated['candidate_valid'], imgact['plan'][..., None], -1)[..., 0]
         metrics['imag/invalid_action_rate'] = (~selected_valid).astype(jnp.float32).mean()
-        metrics['imag/frozen_current_pool'] = jnp.asarray(1.)
+        metrics['imag/frozen_current_pool'] = jnp.asarray(0. if self.nsr_enabled else 1.)
+        if self.nsr_enabled:
+            metrics['imag/nsr_template_pool'] = jnp.asarray(1.)
+            metrics['imag/nsr_empty_mask'] = repeated['_nsr_empty_mask'].astype(jnp.float32).mean()
+            metrics['imag/nsr_fallback_hold'] = repeated['_nsr_fallback_hold'].astype(jnp.float32).mean()
         metrics['set/unknown_candidate_fraction'] = (obs['candidate_unknown'] * valid).sum() / jnp.maximum(valid.sum(), 1.)
         if self.config.repval_loss:
             state = sg(feat, skip=self.config.repval_grad)
@@ -1299,8 +1812,8 @@ class SemanticSetAgent(GraphAgent):
             rep_losses, _, rep_metrics = repl_loss(
                 sliced(obs['is_last']), sliced(obs['is_terminal']), sliced(obs['reward']),
                 imagined_out['ret'][:, 0].reshape(batch, keep),
-                self.val(self.feat2tensor(jax.tree.map(sliced, state)), 2),
-                self.slowval(self.feat2tensor(jax.tree.map(sliced, state)), 2),
+                self.val(self._value_input(jax.tree.map(sliced,state),jax.tree.map(sliced,obs)), 2),
+                self.slowval(self._value_input(jax.tree.map(sliced,state),jax.tree.map(sliced,obs)), 2),
                 self.valnorm, update=training, horizon=self.config.horizon, **self.config.repl_loss)
             losses.update(rep_losses)
             metrics.update(prefix(rep_metrics, 'reploss'))

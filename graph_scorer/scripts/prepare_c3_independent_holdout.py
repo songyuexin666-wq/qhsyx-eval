@@ -84,13 +84,22 @@ def _load_manifest(dataset: Path):
 
 
 def _episode_rows(dataset, manifest):
-    rows = tuple(manifest.get('episodes', ()))
+    raw_rows = manifest.get('episodes')
     if (manifest.get('schema') != 'c3_frozen_observed_openloop'
-            or int(manifest.get('max_horizon', 0)) < 20 or not rows):
+            or not isinstance(raw_rows, list) or not raw_rows
+            or any(not isinstance(row, dict) for row in raw_rows)):
         raise ValueError('dataset is not a c3 frozen open-loop holdout')
-    seeds = [row.get('episode_seed') for row in rows]
-    if any(seed is None for seed in seeds) or len(set(map(int, seeds))) != len(seeds):
-        raise ValueError('holdout episode seeds must be present and unique')
+    try:
+        if int(manifest.get('max_horizon', 0)) < 20:
+            raise ValueError('dataset horizon is too short')
+        rows = tuple(raw_rows)
+        seeds = [int(row['episode_seed']) for row in rows]
+        files = [row['file'] for row in rows]
+        if (any(not isinstance(file, str) or not file for file in files)
+                or len(set(files)) != len(files) or len(set(seeds)) != len(seeds)):
+            raise ValueError('holdout files and seeds must be present and unique')
+    except (KeyError, TypeError) as exc:
+        raise ValueError('malformed holdout episode') from exc
     hashes = set()
     for row in rows:
         episode = (dataset / str(row.get('file', ''))).resolve()
@@ -101,54 +110,19 @@ def _episode_rows(dataset, manifest):
     return rows, hashes
 
 
-def finalize(dataset: Path, training_spec: Path, training_seed: int,
-             training_replay):
-    dataset = dataset.resolve()
-    training_spec = training_spec.resolve()
-    manifest = _load_manifest(dataset)
-    rows, episode_hashes = _episode_rows(dataset, manifest)
-    spec = json.loads(training_spec.read_text())
-    excluded_scenes = {str(value) for value in spec.get('exclude_scene_ids', ())}
-    excluded_variants = {
-        str(value) for value in spec.get('exclude_task_variant_ids', ())}
-    if not excluded_scenes and not excluded_variants:
-        raise ValueError('training spec must explicitly exclude holdout scenes or variants')
-    bad_rows = [
-        dict(scene_id=row.get('scene_id'), variant_id=row.get('variant_id'))
-        for row in rows
-        if (str(row.get('scene_id', '')) not in excluded_scenes
-            and str(row.get('variant_id', '')) not in excluded_variants)
-    ]
-    if bad_rows:
-        raise ValueError(f'holdout rows are not excluded by training spec: {bad_rows[:3]}')
-    holdout_seed = int(manifest.get('seed', -1))
-    if holdout_seed == int(training_seed):
-        raise ValueError('holdout seed must differ from training seed')
-    replay_roots = [Path(path).resolve() for path in training_replay]
-    if not replay_roots:
-        raise ValueError('at least one training replay root is required')
-    for root in replay_roots:
-        if root == dataset or root in dataset.parents or dataset in root.parents:
-            raise ValueError('holdout dataset must be separate from training replay')
-    replay_hashes, checked_files = replay_fingerprints(replay_roots)
-    overlap = sorted(episode_hashes & replay_hashes)
-    if overlap:
-        raise ValueError(f'holdout episode bytes occur in training replay: {overlap[:3]}')
 
-    independence = dict(
-        schema='c3_independence_audit_v1',
-        status='verified',
-        training_seed=int(training_seed),
-        holdout_seed=holdout_seed,
-        training_spec_sha256=file_sha256(training_spec),
-        excluded_scene_ids=sorted(excluded_scenes),
-        excluded_task_variant_ids=sorted(excluded_variants),
-        training_replay_roots=[str(root) for root in replay_roots],
-        training_replay_files_checked=checked_files,
-        episode_hashes_checked=len(episode_hashes),
-        episode_hash_overlap_count=0,
-        verifier='prepare_c3_independent_holdout.py',
-    )
+def finalize(dataset: Path, training_spec: Path, training_seed: int,
+             training_replay, *, holdout_spec=None, source_runs=None,
+             teacher_datasets=None, teacher_specs=None, scope='scene_disjoint'):
+    from c3_holdout_audit import audit_sources
+    if holdout_spec is None or source_runs is None or teacher_datasets is None:
+        raise ValueError('explicit holdout spec, source runs, and teacher datasets required')
+    dataset = dataset.resolve()
+    manifest = _load_manifest(dataset)
+    independence = audit_sources(manifest, dataset=dataset, training_spec=training_spec,
+        holdout_spec=holdout_spec, training_seed=training_seed,
+        training_replay=training_replay, source_runs=source_runs,
+        teacher_datasets=teacher_datasets, teacher_specs=teacher_specs, scope=scope)
     manifest['training_replay_excluded'] = True
     manifest['independence'] = independence
     manifest.pop('frozen_sha256', None)
@@ -156,7 +130,7 @@ def finalize(dataset: Path, training_spec: Path, training_seed: int,
     (dataset / 'manifest.json').write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + '\n')
     return dict(dataset=str(dataset), frozen_sha256=manifest['frozen_sha256'],
-                episodes=len(rows), independence=independence)
+                episodes=len(manifest['episodes']), independence=independence)
 
 
 def main():
@@ -167,9 +141,26 @@ def main():
     parser.add_argument('--training-seed', type=int, required=True)
     parser.add_argument('--training-replay', type=Path, action='append', required=True,
                         help='training Replay directory or file; repeat for multiple roots')
+    parser.add_argument('--holdout-spec', type=Path, required=True)
+    parser.add_argument('--source-run', type=Path, action='append', required=True)
+    parser.add_argument('--teacher-dataset', type=Path, action='append', default=[])
+    parser.add_argument('--teacher-spec', action='append', default=[], metavar='DATASET=SPEC',
+                        help='worker spec evidence for a teacher dataset; repeat as needed')
+    parser.add_argument('--scope', choices=('scene_disjoint', 'task_disjoint'),
+                        default='scene_disjoint')
     args = parser.parse_args()
+    teacher_specs = {}
+    for entry in args.teacher_spec:
+        if '=' not in entry:
+            parser.error('--teacher-spec requires DATASET=SPEC')
+        dataset, spec = entry.split('=', 1)
+        if not dataset or not spec or dataset in teacher_specs:
+            parser.error('invalid or duplicate --teacher-spec')
+        teacher_specs[dataset] = spec
     result = finalize(args.dataset, args.training_spec, args.training_seed,
-                      args.training_replay)
+                      args.training_replay, holdout_spec=args.holdout_spec,
+                      source_runs=args.source_run, teacher_datasets=args.teacher_dataset,
+                      teacher_specs=teacher_specs, scope=args.scope)
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 

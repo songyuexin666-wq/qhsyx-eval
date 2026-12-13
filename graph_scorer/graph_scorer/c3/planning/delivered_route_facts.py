@@ -473,9 +473,11 @@ class DeliveredOccupancyRouteFactsBuilder:
         horizon_margin_s: float = 15.0,
         static_goal_tolerance_m_by_robot: Optional[Mapping[str,float]] = None,
         frontier_goal_tolerance_m: float = 0.0,
+        collect_blockage_certificates: bool = False,
     ) -> None:
         if not required_clearance_m_by_robot:
             raise DeliveredRouteFactsError("required clearance roster is empty")
+        self.collect_blockage_certificates=bool(collect_blockage_certificates)
         self.required_clearance_m_by_robot = {
             str(robot_id): float(value)
             for robot_id, value in required_clearance_m_by_robot.items()
@@ -548,6 +550,7 @@ class DeliveredOccupancyRouteFactsBuilder:
             )
         clearance = _occupied_clearance(grid, resolution)
         result: Dict[Any, RouteFacts] = {}
+        certificates=[]
         frontier_generation = int(cycle_result.get("frontier_generation", 0))
         if frontier_generation < 0:
             raise DeliveredRouteFactsError("frontier generation must be nonnegative")
@@ -621,11 +624,57 @@ class DeliveredOccupancyRouteFactsBuilder:
                         route = build_delivered_astar_route(grid, goal_xy=target, **route_kwargs)
                         if route.world_waypoints_xy:
                             break
+                if self.collect_blockage_certificates and not route.world_waypoints_xy and stair_portal is None:
+                    goals_to_check=[goal_xy]
+                    if route_kwargs['frontier_approach']:
+                        goals_to_check.extend((origin[0]+(x+.5)*resolution,origin[1]+(y+.5)*resolution)
+                                              for x,y in patch.cells_xy)
+                    certificate=observed_blockage_certificate(grid,goals_to_check,route_kwargs)
+                    if certificate is not None:
+                        certificates.append(certificate)
                 result[(robot_id, str(binding.binding_id))] = route
         expected = len(alive) * len(bindings)
         if len(result) != expected:
             raise DeliveredRouteFactsError("per-robot route table is incomplete")
+        if self.collect_blockage_certificates:
+            cycle_result['route_blockage_certificates']=tuple(certificates)
         return result
+
+
+def observed_blockage_certificate(grid,goals,route_kwargs):
+    """Prove no admissible route even with unknown cells relaxed to free.
+
+    Scope is the declared delivered-map window and the exact goal tolerance,
+    not global physical impossibility. Out-of-window queries remain unknown.
+    """
+    origin=route_kwargs['origin_xy']; resolution=route_kwargs['resolution_m']
+    start=_cell(route_kwargs['start_xy'],origin_xy=origin,resolution_m=resolution)
+    goal_cells=[_cell(goal,origin_xy=origin,resolution_m=resolution) for goal in goals]
+    if not goals or not _inside(start,grid.shape) or grid[start]==1 or any(not _inside(g,grid.shape) for g in goal_cells):
+        return None
+    optimistic=np.where(grid==-1,0,grid).astype(np.int8)
+    options=dict(route_kwargs)
+    clearance=options.get('occupied_clearance')
+    if clearance is None: clearance=_occupied_clearance(grid,resolution)
+    traversable=optimistic.copy()
+    traversable[clearance<options['required_clearance_m']]=1
+    traversable[start]=0
+    options['occupied_clearance']=clearance
+    options['reachable_mask']=_reachable_mask(traversable,start)
+    for goal in goals:
+        if build_delivered_astar_route(optimistic,goal_xy=goal,**options).world_waypoints_xy:
+            return None
+    body=dict(schema='observed_optimistic_route_blockage_v1',
+              scope='no_admissible_route_within_delivered_map_window',
+              robot_id=options['robot_id'],binding_id=options['binding_id'],
+              map_evidence_id=options['map_evidence_id'],map_revision=options['map_revision'],
+              grid_sha256=sha256_hex(grid),goals=goals,
+              origin_xy=origin,resolution_m=resolution,start_xy=options['start_xy'],
+              required_clearance_m=options['required_clearance_m'],
+              goal_tolerance_m=options.get('goal_tolerance_m',0.),
+              frontier_approach=options.get('frontier_approach',False),
+              unknown_cells_relaxed_to_free=True)
+    return dict(body,certificate_sha256=sha256_hex(body))
 
 
 __all__ = [

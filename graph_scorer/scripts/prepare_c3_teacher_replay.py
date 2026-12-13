@@ -17,6 +17,8 @@ import numpy as np
 
 from evaluate_c3_world_model import file_sha256
 from train_c3_dreamerv3_official import _scene_pool
+from c3_training_provenance import (add_replay_row, actual_reset, publish_reset_identities,
+                                    verify_replay_inventory, write_json)
 
 
 TEACHER_MASK = 'teacher_mask'
@@ -28,6 +30,8 @@ TEACHER_SKILLS = (
 
 def _teacher_skill_rows(rows):
     """Count actionable demonstration rows containing each selected skill."""
+    if not {'candidatevalid', 'candidates'} <= rows.keys():
+        raise ValueError('semantic teacher Replay importer is unavailable; legacy candidate fields required')
     plan = np.asarray(rows['plan']).reshape(-1)
     valid = np.asarray(rows['candidatevalid']).reshape(len(plan), -1)
     packed = np.asarray(rows['candidates'], np.float32).reshape(len(plan), -1)
@@ -93,8 +97,6 @@ def _validate_bc_source_provenance(source):
 
 def _fork_config(source_config, output, teacher_bc_scale, config_type):
     """Keep legacy config identity unless this fork explicitly enables BC."""
-    if teacher_bc_scale <= 0:
-        return source_config.update(logdir=str(output))
     nested = dict(source_config)
     nested['agent'] = dict(source_config.agent)
     nested['agent']['teacher_bc_scale'] = teacher_bc_scale
@@ -222,7 +224,10 @@ def _validate_teacher_rows(rows, expected_schema, episode):
             or is_first[1:].any() or is_last[:-1].any()
             or is_terminal[:-1].any() or plan[-1] != 0):
         raise ValueError('episode action/reward boundary alignment is invalid')
-    valid = np.asarray(rows['candidatevalid']).reshape(length, -1)
+    mask_key='candidate_valid' if 'candidate_valid' in rows else 'candidatevalid'
+    if mask_key not in rows:
+        raise ValueError('teacher candidate validity required')
+    valid = np.asarray(rows[mask_key]).reshape(length, -1)
     plans = plan[:-1]
     if (not np.isfinite(rows['reward']).all()
             or (plans < 0).any() or (plans >= valid.shape[1]).any()
@@ -288,6 +293,8 @@ def prepare(args):
     train_scenes = {row['scene_id']:row for row in _scene_pool(formal_spec)}
     spec_sha = file_sha256(args.worker_spec)
     source = args.source_run.resolve()
+    from train_c3_dreamerv3_official import ensure_menu_contract
+    ensure_menu_contract(source, require_existing=True)
     bc_enabled = args.teacher_bc_scale > 0
     if bc_enabled:
         _validate_bc_source_provenance(source)
@@ -306,12 +313,20 @@ def prepare(args):
                 'c3_training_teacher_replay_v1'}
                 or manifest.get('source') != 'training_scene_only'):
             raise ValueError('dataset is not a training-scene collection')
+        if manifest.get('generator', {}).get('kind') == 'model_free':
+            raise ValueError('model-free teacher data must use scratch training --teacher-dataset')
         scene = train_scenes.get(manifest['scene_id'])
         allowed_variants = {row['variant_id'] for row in
                             scene.get('task_variants', ())} if scene else set()
         if not allowed_variants:
             allowed_variants = {None, ''}
-        if (manifest['worker_spec_sha256'] != spec_sha or scene is None
+        original_spec_sha = manifest['worker_spec_sha256']
+        if manifest.get('worker_spec_inputs_path'):
+            inputs = json.loads(Path(manifest['worker_spec_inputs_path']).read_text())
+            original_spec_sha = inputs['inputs'].get(str(args.worker_spec.resolve()))
+            if file_sha256(manifest['worker_spec_path']) != manifest['worker_spec_sha256']:
+                raise ValueError('frozen teacher worker spec hash changed')
+        if (original_spec_sha != spec_sha or scene is None
                 or manifest['scene_id'] in formal_spec.get('exclude_scene_ids', ())
                 or manifest['source_checkpoint_agent_sha256'] != agent_sha
                 or manifest['source_checkpoint_config_sha256'] != config_sha):
@@ -374,20 +389,14 @@ def prepare(args):
     from dreamerv3.main import make_replay
 
     output.mkdir(parents=True)
+    shutil.copy2(source / 'menu_contract.json', output / 'menu_contract.json')
     shutil.copytree(source / 'ckpt', output / 'ckpt')
+    if args.mode == 'mixed' and (source / 'reset_history.jsonl').exists():
+        shutil.copy2(source / 'reset_history.jsonl', output / 'reset_history.jsonl')
     source_replay = source / 'replay'
     source_filenames = {path.name for path in source_replay.glob('*.npz')}
-    if args.mode == 'mixed' and bc_enabled:
+    if args.mode == 'mixed':
         migration = _migrate_source_replay(source_replay, output / 'replay')
-    elif args.mode == 'mixed':
-        # Preserve the legacy fork exactly when BC is disabled. In particular,
-        # old learners must not receive an unknown Replay-only field.
-        shutil.copytree(source_replay, output / 'replay')
-        schema = _source_schema(source_replay)
-        migration = dict(chunks=len(source_filenames), rows=0,
-                         actionable_rows=0, terminal_or_padding_rows=0,
-                         original_fields=sorted(schema), schema=schema)
-        source_filenames = set()
     else:
         (output / 'replay').mkdir()
         schema = _source_schema(source_replay)
@@ -395,6 +404,15 @@ def prepare(args):
                          terminal_or_padding_rows=0,
                          original_fields=sorted(schema), schema=schema)
         source_filenames = set()
+    if args.mode == 'mixed' and (source / 'replay_inventory.json').exists():
+        verify_replay_inventory(source)
+        inventory = json.loads((source / 'replay_inventory.json').read_text())
+        # Migration only adds false teacher masks to the copied source chunks;
+        # retain their proven empty-tail identities across the new stream.
+        for row in inventory['chunks']:
+            path = output / 'replay' / row['file']
+            row.update(sha256=file_sha256(path), bytes=path.stat().st_size)
+        write_json(output / 'replay_inventory.json', inventory)
     source_config = elements.Config.load(str(source / 'config.yaml'))
     config = _fork_config(
         source_config, output, args.teacher_bc_scale, elements.Config)
@@ -421,12 +439,12 @@ def prepare(args):
             rows['plan'] = archive['plan']
             episode_audit = _validate_teacher_rows(rows, expected_schema, episode)
             length = episode_audit['rows']
-            if bc_enabled:
-                rows[TEACHER_MASK] = np.ones(length, bool)
+            rows[TEACHER_MASK] = np.ones(length, bool)
+            reset = actual_reset(episode)
             for _ in range(args.repeat):
                 for index in range(length):
-                    replay.add({key:value[index] for key,value in rows.items()},
-                               worker=1000000)
+                    add_replay_row(replay, {key:value[index] for key,value in rows.items()},
+                                   1000000, run=output, reset=reset)
                 added += length
             unique_rows += length
             unique_actionable_rows += episode_audit['actionable_rows']
@@ -443,16 +461,14 @@ def prepare(args):
     reloaded.workers.shutdown(wait=True)
     if reloaded_items != after:
         raise RuntimeError('saved Replay differs from in-memory Replay')
-    mask_audit = None
-    if bc_enabled:
-        mask_audit = _audit_replay_masks(output / 'replay', source_filenames)
-        if (mask_audit['teacher_rows'] != added
-                or mask_audit['teacher_actionable_rows'] !=
-                unique_actionable_rows * args.repeat
-                or mask_audit['teacher_terminal_or_padding_rows'] !=
-                unique_terminal_or_padding_rows * args.repeat):
-            raise RuntimeError(
-                f'saved teacher provenance counts differ: {mask_audit}')
+    mask_audit = _audit_replay_masks(output / 'replay', source_filenames)
+    if (mask_audit['teacher_rows'] != added
+            or mask_audit['teacher_actionable_rows'] !=
+            unique_actionable_rows * args.repeat
+            or mask_audit['teacher_terminal_or_padding_rows'] !=
+            unique_terminal_or_padding_rows * args.repeat):
+        raise RuntimeError(
+            f'saved teacher provenance counts differ: {mask_audit}')
     report = dict(schema='c3_crossfloor_replay_fork_v2', mode=args.mode,
         source_run=str(source), source_checkpoint=checkpoint_id,
         source_datasets=datasets,
@@ -469,19 +485,19 @@ def prepare(args):
         teacher_bc_scale=args.teacher_bc_scale,
         teacher_skill_rows=dict(teacher_skill_rows),
         required_teacher_skill_rows=skill_minimums,
-        teacher_mask=dict(enabled=bc_enabled, dtype='bool' if bc_enabled else None,
+        teacher_mask=dict(enabled=True, dtype='bool',
             scope='replay_training_metadata',
             environment_observation=False, graph_node_width_unchanged=True,
-            source_rows=migration['rows'] if bc_enabled else None,
-            teacher_rows=added if bc_enabled else None,
-            teacher_actionable_rows=(unique_actionable_rows * args.repeat
-                                     if bc_enabled else None),
+            source_rows=migration['rows'],
+            teacher_rows=added,
+            teacher_actionable_rows=(unique_actionable_rows * args.repeat),
             teacher_terminal_or_padding_rows=(
-                unique_terminal_or_padding_rows * args.repeat
-                if bc_enabled else None),
+                unique_terminal_or_padding_rows * args.repeat),
             audit=mask_audit),
         replay_tree=_tree_sha256(output / 'replay'),
         checkpoint_tree=_tree_sha256(output / 'ckpt'))
+    if args.mode != 'mixed' or (source / 'reset_history.jsonl').exists():
+        publish_reset_identities(output, replay)
     (output / 'fork_origin.json').write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + '\n')
     print(json.dumps(report, ensure_ascii=False), flush=True)
