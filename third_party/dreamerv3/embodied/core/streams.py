@@ -35,6 +35,9 @@ class Prefetch(base.Stream):
     self.source = iter(source) if hasattr(source, '__iter__') else source()
     self.transform = transform or (lambda x: x)
     self.state = self._getstate()
+    if amount < 1:
+      raise ValueError('Prefetch amount must be positive')
+    self.closed = threading.Event()
     self.requests = threading.Semaphore(amount)
     self.amount = amount
     self.queue = queue.Queue()
@@ -42,42 +45,68 @@ class Prefetch(base.Stream):
     self.started = False
 
   def __iter__(self):
-    assert not self.started
+    assert not self.started and not self.closed.is_set()
     self.worker.start()
     self.started = True
     return self
 
   def __next__(self):
     assert self.started
-    result = self.queue.get()
+    data, self.state = self._take()
     self.requests.release()
-    if isinstance(result, str):
-      raise RuntimeError(result)
-    data, self.state = result
     return data
+
+  def _take(self):
+    if self.closed.is_set():
+      raise RuntimeError('Prefetch closed')
+    result = self.queue.get()
+    if isinstance(result, str):
+      # Failed producers never issue another result. Keep the error for retries.
+      self.queue.put(result)
+      raise RuntimeError(result)
+    return result
 
   def save(self):
     return self.state
 
   def load(self, state):
+    if self.closed.is_set():
+      raise RuntimeError('Prefetch closed')
     if self.started:
       for _ in range(self.amount):
-        self.queue.get()
-    self.source.load(state)
+        self._take()
+    try:
+      self.source.load(state)
+    except Exception:
+      self.close()
+      raise
+    self.state = state
     if self.started:
       self.requests.release(self.amount)
+
+  def close(self):
+    if not self.closed.is_set():
+      self.closed.set()
+      self.requests.release()
+      self.queue.put('Prefetch closed')
+    if self.started:
+      self.worker.join(timeout=10)
+      if self.worker.running:
+        raise TimeoutError('Prefetch source did not stop')
 
   def _worker(self):
     try:
       while True:
         self.requests.acquire()
+        if self.closed.is_set():
+          return
         data = next(self.source)
         data = self.transform(data)
         state = self._getstate()
         self.queue.put((data, state))
     except Exception as e:
-      self.queue.put(str(e))
-      raise
+      # Re-raising here makes portal terminate the entire learner process.
+      self.queue.put(f'{type(e).__name__}: {e}')
 
   def _getstate(self):
     if hasattr(self.source, 'save'):

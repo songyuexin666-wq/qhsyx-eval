@@ -23,6 +23,8 @@ import threading
 import time
 
 UPSTREAM_COMMIT = 'e3f02248693a79dc8b0ebd62c93683888ddaccfe'
+UPSTREAM_LOCK = Path(__file__).resolve().parents[2] / 'deploy/dreamer/upstream_source.lock.json'
+RUNTIME_LOCK_SHA256 = '1184d295e4e0af025f3a2138863bde4d3b6258c78be416b5e0d3df71b5fce0f3'
 DEFAULT_UPSTREAM = (
     Path(__file__).resolve().parents[2] / 'third_party' / 'dreamerv3'
 )
@@ -119,11 +121,14 @@ def save_checkpoint_with_record(checkpoint, logdir, step, updates, reason):
 
 def verify_upstream(path):
     path = Path(path).resolve()
-    lock = Path(__file__).resolve().parents[2] / 'deploy/dreamer/upstream_source.lock.json'
-    manifest = json.loads(lock.read_text())
+    lock = UPSTREAM_LOCK.read_bytes()
+    if hashlib.sha256(lock).hexdigest() != RUNTIME_LOCK_SHA256:
+        raise ValueError('pinned Dreamer runtime manifest was modified')
+    manifest = json.loads(lock)
     if manifest['commit'] != UPSTREAM_COMMIT:
         raise ValueError('upstream source manifest has a different commit')
-    for name, expected in manifest['files'].items():
+    runtime = {**manifest['files'], **manifest['project_modifications']}
+    for name, expected in runtime.items():
         source = path / name
         if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != expected:
             raise ValueError(f'pinned upstream source missing or modified: {name}')
@@ -520,10 +525,20 @@ def _chunk_slice(chunk, index, length, keys):
     return {k: chunk.data[k][index:index + length].copy() for k in keys}
 
 
+def _chunk_schema(chunk):
+    if hasattr(chunk, 'schema'):
+        return chunk.schema
+    return {k: (v.dtype, v.shape[1:]) for k, v in chunk.data.items()}
+
+
 def _teacher_event_row(chunk, index):
-    keys = {'teacher_mask', 'is_last', 'plan', 'candidate_valid',
-            'candidate_semantics', 'candidatevalid', 'candidates', 'graphnodes'}
-    return _chunk_slice(chunk, index, 1, keys.intersection(_chunk_keys(chunk)))
+    available = _chunk_keys(chunk)
+    flags = _chunk_slice(chunk, index, 1, {'teacher_mask', 'is_last'}.intersection(available))
+    if not flags.get('teacher_mask', [False])[0] or flags.get('is_last', [False])[0]:
+        return {}
+    keys = {'plan', 'candidate_valid', 'candidate_semantics',
+            'candidatevalid', 'candidates', 'graphnodes'}
+    return {**flags, **_chunk_slice(chunk, index, 1, keys.intersection(available))}
 
 
 class TeacherSequenceSelector:
@@ -643,20 +658,17 @@ class TeacherSequenceSelector:
                 continue
             data = _teacher_event_row(chunk, index)
             index = 0
-            if 'teacher_mask' not in data:
-                continue
-            if not bool(data['teacher_mask'][index]):
-                continue
-            if 'is_last' in data and bool(data['is_last'][index]):
+            if not data:
                 continue
             usable = True
             actions = self._plan_events(data, index)
             events.update(actions)
             if offset + 1 < len(resolved):
                 next_chunk, next_index = resolved[offset + 1]
-                if (next_chunk is not None
-                        and self._floor_changed(
-                            data, index, _teacher_event_row(next_chunk, next_index), 0)):
+                if (next_chunk is not None and 'graphnodes' in data
+                        and 'graphnodes' in _chunk_keys(next_chunk)
+                        and self._floor_changed(data, index,
+                            _chunk_slice(next_chunk, next_index, 1, ['graphnodes']), 0)):
                     events.add('FLOOR_TRANSITION')
             if offset:
                 previous_chunk, previous_index = resolved[offset - 1]
@@ -888,8 +900,7 @@ def teacher_mask_required(replay, required):
         import numpy as np
         for chunk in replay.chunks.values():
             if _chunk_keys(chunk) and chunk.length and 'teacher_mask' in _chunk_keys(chunk):
-                mask = np.asarray(_chunk_slice(chunk, 0, chunk.length, ['teacher_mask'])['teacher_mask'])
-                if mask.dtype != np.bool_ or mask.shape != (chunk.length,):
+                if _chunk_schema(chunk)['teacher_mask'] != (np.bool_, ()):
                     raise RuntimeError('Replay teacher_mask must be one scalar bool per transition')
     if any(present) and not all(present):
         raise RuntimeError('restored Replay mixes chunks with and without teacher_mask')
@@ -950,37 +961,39 @@ def validate_teacher_replay_schema(replay, enabled):
             raise RuntimeError(
                 'teacher BC is enabled but restored Replay has a chunk without '
                 'teacher_mask; rebuild the Replay from source data')
-        mask = np.asarray(_chunk_slice(chunk, 0, chunk.length, ['teacher_mask'])['teacher_mask'])
-        if mask.shape != (chunk.length,) or mask.dtype != np.bool_:
+        schema = _chunk_schema(chunk)
+        if schema['teacher_mask'] != (np.bool_, ()):
             raise RuntimeError(
                 'Replay teacher_mask must be one scalar bool per transition')
-        valid_key='candidate_valid' if 'candidate_valid' in _chunk_keys(chunk) else 'candidatevalid'
+        valid_key = 'candidate_valid' if 'candidate_valid' in schema else 'candidatevalid'
         required = ('is_last', 'plan', valid_key)
-        missing = [key for key in required if key not in _chunk_keys(chunk)]
+        missing = [key for key in required if key not in schema]
         if missing:
             raise RuntimeError(
                 f'teacher Replay chunk is missing alignment fields: {missing}')
-        fields = _chunk_slice(chunk, 0, chunk.length, required)
-        is_last = fields['is_last']
-        plan = fields['plan']
-        valid = fields[valid_key]
-        if is_last.shape != (chunk.length,) or plan.shape != (chunk.length,):
+        if schema['is_last'][1] or schema['plan'][1]:
             raise RuntimeError(
                 'teacher Replay boundary flags and plans must be scalar per row')
-        if valid.ndim != 2 or valid.shape[0] != chunk.length:
+        if len(schema[valid_key][1]) != 1:
             raise RuntimeError(
                 'teacher Replay candidatevalid must be one plan mask per row')
-        actionable = mask & ~is_last.astype(bool)
-        selected = plan[actionable].astype(np.int64)
-        if (selected.size and ((selected < 0).any()
-                or (selected >= valid.shape[1]).any()
-                or (valid[np.flatnonzero(actionable), selected] <= .5).any())):
-            raise RuntimeError(
-                'teacher Replay contains an out-of-range, illegal, or '
-                'misaligned teacher action')
-        teacher_rows += int(mask.sum())
-        teacher_actionable += int(actionable.sum())
-        teacher_terminal += int((mask & is_last.astype(bool)).sum())
+        for start in range(0, chunk.length, 16):
+            flags = _chunk_slice(chunk, start, min(16, chunk.length - start),
+                                 ['teacher_mask', 'is_last'])
+            mask = flags['teacher_mask']
+            terminal = flags['is_last'].astype(bool)
+            actionable = np.flatnonzero(mask & ~terminal)
+            for offset in actionable:
+                row = _chunk_slice(chunk, start + offset, 1, ['plan', valid_key])
+                slot = int(row['plan'][0])
+                valid = row[valid_key][0]
+                if not (0 <= slot < len(valid) and valid[slot] > .5):
+                    raise RuntimeError(
+                        'teacher Replay contains an out-of-range, illegal, or '
+                        'misaligned teacher action')
+            teacher_rows += int(mask.sum())
+            teacher_actionable += len(actionable)
+            teacher_terminal += int((mask & terminal).sum())
     if not teacher_actionable:
         raise RuntimeError(
             'teacher BC is enabled but restored Replay contains no actionable '
@@ -1350,6 +1363,7 @@ def train(args):
                       for name,value in semantic_defaults.items()}
     from graph_scorer.c3.planning.action_space import MENU_CONTRACT_VERSION
     manifest = dict(menu_contract_version=MENU_CONTRACT_VERSION, upstream_commit=UPSTREAM_COMMIT,
+                    runtime_lock_sha256=RUNTIME_LOCK_SHA256,
                     encoder='heterograph_with_observed_candidate_context',
                     decoder='bernoulli_masks_with_active_node_reconstruction',
                     action='joint_plan_identity_and_physical_semantics',
@@ -1480,6 +1494,7 @@ def train(args):
             f'{args.worker_gpu_offset + args.worker_gpus}) exceeds '
             f'{len(devices)} visible devices')
     workers = []
+    stream = replay = None
     replay = driver = None
     try:
         # Only launches isolated interpreters from threads; Habitat itself never
@@ -1637,7 +1652,6 @@ def train(args):
                 base_replay_add(row, worker)
             replay_add = _condition_replay_add
         driver.on_step(replay_add)
-        stream = iter(agent.stream(make_stream(config, replay, 'train')))
         carry = [agent.init_train(config.batch_size)]
         scheduler = TrainRatioScheduler(train_ratio, batch_steps)
         eligible_env_steps = [0]
@@ -1649,12 +1663,16 @@ def train(args):
             weighted_valid_fraction=0.0, zero_teacher_updates=0)
         metrics_path = logdir / 'training_metrics.jsonl'
         def update(row, worker):
+            nonlocal stream
             if int(step) < args.prefill_steps:
                 return
             if len(replay) < required_replay_items:
                 return
             eligible_env_steps[0] += 1
             for _ in range(scheduler.step()):
+                # Replay.sample waits for data. Never start it on an empty prefill.
+                if stream is None:
+                    stream = iter(agent.stream(make_stream(config, replay, 'train')))
                 batch = next(stream)
                 # Mixed-schema replay: origin chunks carry replay-only metadata
                 # (teacher_mask on every row). A BC-disabled agent does not
@@ -1787,6 +1805,7 @@ def train(args):
             accuracy=teacher_accuracy,
             valid_teacher_fraction=teacher_valid_fraction)
         report = dict(steps=int(step), updates=int(updates), upstream_commit=UPSTREAM_COMMIT,
+                    runtime_lock_sha256=RUNTIME_LOCK_SHA256,
                       qualification=spec['qualification'], trained=bool(int(updates)),
                       learner_devices=parameter_devices(agent,expected), num_envs=args.envs,
                       worker_steps=[w.step_count for w in workers],
@@ -1813,8 +1832,14 @@ def train(args):
         validate_training_progress(report, args.min_new_updates)
         return report
     finally:
-        for worker in workers:
-            worker.close()
+        try:
+            if stream is not None:
+                stream.close()
+        finally:
+            if replay is not None:
+                replay.workers.shutdown(wait=True)
+            for worker in workers:
+                worker.close()
 
 
 def argument_parser():
