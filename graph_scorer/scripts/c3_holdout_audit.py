@@ -566,6 +566,31 @@ def _task_variants(row):
         return [_task_identity({**row, **variant}) for variant in variants]
     return [_task_identity(row)]
 
+def _semantic_generator(metadata, directory, evidence):
+    """Validate the observation-only collector before applying the model-free audit."""
+    from pathlib import Path
+    from c3_semantic_teacher import validate_semantic_dataset
+    generator = metadata.get('generator')
+    if (not isinstance(generator, dict) or set(generator) != {
+            'kind', 'actor', 'actor_source_sha256', 'collector_source_sha256', 'seed'}
+            or generator['kind'] != 'model_free' or generator['actor'] != 'choose_observed_plan'
+            or type(generator['seed']) is not int):
+        raise ValueError('semantic teacher generator provenance missing')
+    for relative, field in (('evaluate_c3_world_model.py','actor_source_sha256'),
+                            ('collect_c3_semantic_teacher.py','collector_source_sha256'),
+                            ('worker_spec.json','worker_spec_sha256'),
+                            ('collector_selected_worker.json','selected_worker_sha256')):
+        source = field in ('actor_source_sha256','collector_source_sha256')
+        path = (Path(__file__).parent if source else directory) / relative
+        digest = _file_hash(path)
+        if digest != (generator if source else metadata).get(field):
+            raise ValueError('semantic teacher provenance changed: ' + relative)
+        evidence[str(path)] = digest
+    validate_semantic_dataset(metadata, directory, _json(directory/'worker_spec.json'),
+                              metadata.get('train_pool') or {})
+    return dict(schema='c3_teacher_generator_v1', kind='model_free')
+
+
 def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
                   training_seed, training_replay, source_runs,
                   teacher_datasets, teacher_specs=None, scope='scene_disjoint'):
@@ -637,6 +662,9 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
         metadata = _json(meta_path)
         evidence[str(meta_path)] = _file_hash(meta_path)
         generator = metadata.get('generator')
+        semantic = metadata.get('schema') == 'c3_semantic_teacher_replay_v1'
+        if semantic:
+            generator = _semantic_generator(metadata, path, evidence)
         if generator is None and metadata.get('source_run'):
             generator = {'schema': 'c3_teacher_generator_v1',
                          'kind': 'model', 'source_run': metadata['source_run']}
@@ -706,6 +734,8 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
                 raise ValueError('teacher input dataset hash mismatch')
             add_dataset(source_path)
         spec_path = teacher_specs.get(str(path)) or metadata.get('worker_spec_path')
+        if semantic and not spec_path:
+            spec_path = path / 'worker_spec.json'
         if not spec_path:
             raise ValueError('teacher dataset worker spec evidence missing')
         spec_path = Path(spec_path).resolve()
@@ -747,6 +777,16 @@ def audit_sources(manifest, *, dataset, training_spec, holdout_spec,
             with np.load(file, allow_pickle=False) as source:
                 source_arrays = {key.removeprefix('obs__'): source[key]
                                  for key in source.files}
+                if semantic:
+                    from c3_semantic_teacher import validate_semantic_bindings
+                    from prepare_c3_teacher_replay import _validate_teacher_rows
+                    logical = {k.removeprefix('extra__'): v for k,v in source_arrays.items()}
+                    if len(logical) != len(source.files):
+                        raise ValueError('duplicate semantic teacher fields')
+                    schema = {k:(v.dtype,v.shape[1:]) for k,v in logical.items()}
+                    schema['plan'] = (np.dtype('int32'), ())
+                    _validate_teacher_rows(logical, schema, episode)
+                    validate_semantic_bindings(logical, episode, path)
                 for row in rows:
                     with np.load(dataset / row['file'], allow_pickle=False) as frozen:
                         frozen_arrays = {key.removeprefix('obs__'): frozen[key]

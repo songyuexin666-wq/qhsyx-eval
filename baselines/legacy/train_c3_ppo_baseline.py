@@ -154,18 +154,33 @@ def init_params(seed, width, hidden):
                       'logits': dense(hidden, 1, std=1.0)}}
 
 
+def init_baseline(seed, width, hidden, method):
+    params = init_params(seed, width, hidden)
+    if method == 'mappo_bc':
+        from semantic_bc import local_views
+        local_width = local_views(jnp.zeros((1, 1, width))).shape[-1]
+        del params['policy']
+        params['robots'] = tuple(init_params(seed + i + 1, local_width, hidden)['policy']
+                                 for i in range(3))
+    return params
+
+
 def forward(params, context, valid):
     """Per-slot shared MLP logits plus a masked-mean-pooled value head.
 
     context: [B, P, W] float32 plan semantics; valid: [B, P] mask in {0, 1}.
     Returns masked log-probabilities [B, P], probabilities [B, P], V [B].
     """
-    policy = params['policy']
-    h = jax.nn.relu(context @ policy['layer1']['w'] + policy['layer1']['b'])
-    h = jax.nn.relu(h @ policy['layer2']['w'] + policy['layer2']['b'])
-    logits = (h @ policy['logits']['w'] + policy['logits']['b'])[..., 0]
-    masked = jnp.where(valid > 0.5, logits, NEG_INF)
-    logp = masked - jax.scipy.special.logsumexp(masked, axis=-1, keepdims=True)
+    if 'robots' in params:
+        from semantic_bc import robot_policy
+        logp, _ = robot_policy(params['robots'], context, valid)
+    else:
+        policy = params['policy']
+        h = jax.nn.relu(context @ policy['layer1']['w'] + policy['layer1']['b'])
+        h = jax.nn.relu(h @ policy['layer2']['w'] + policy['layer2']['b'])
+        logits = (h @ policy['logits']['w'] + policy['logits']['b'])[..., 0]
+        masked = jnp.where(valid > 0.5, logits, NEG_INF)
+        logp = masked - jax.scipy.special.logsumexp(masked, axis=-1, keepdims=True)
     probs = jnp.exp(logp)
     count = jnp.maximum(valid.sum(axis=-1, keepdims=True), 1.0)
     pooled = (context * valid[..., None]).sum(axis=1) / count
@@ -185,8 +200,15 @@ def loss_fn(params, batch, ent_coef, clip_eps):
     """
     logp, probs, estimate = forward(params, batch['context'], batch['valid'])
     act_logp = jnp.take_along_axis(logp, batch['action'][:, None], axis=1)[:, 0]
-    ratio = jnp.exp(act_logp - batch['logp_old'])
     advantage = jax.lax.stop_gradient(batch['advantage'])
+    if 'robots' in params:
+        from semantic_bc import robot_policy
+        _, factors = robot_policy(params['robots'], batch['context'], batch['valid'])
+        chosen = factors[jnp.arange(len(factors)), batch['action']]
+        ratio = jnp.exp(chosen - batch['robot_logp_old'])
+        advantage = advantage[:, None]
+    else:
+        ratio = jnp.exp(act_logp - batch['logp_old'])
     surrogate = jnp.minimum(ratio * advantage,
                             jnp.clip(ratio, 1.0 - clip_eps, 1.0 + clip_eps)
                             * advantage)
@@ -198,7 +220,13 @@ def loss_fn(params, batch, ent_coef, clip_eps):
     approx_kl = ((ratio - 1.0) - jnp.log(jnp.maximum(ratio, 1e-8))).mean()
     clip_fraction = (jnp.abs(ratio - 1.0) > clip_eps).astype(jnp.float32).mean()
     loss = policy_loss + value_loss - ent_coef * entropy
-    return loss, (policy_loss, value_loss, entropy, approx_kl, clip_fraction)
+    bc = jnp.asarray(0.)
+    if 'teacher' in batch:
+        x, mask, target = batch['teacher']
+        teacher_logp, _, _ = forward(params, x, mask)
+        bc = -teacher_logp[jnp.arange(len(target)), target].mean()
+        loss += batch['bc_scale'] * bc
+    return loss, (policy_loss, value_loss, entropy, approx_kl, clip_fraction, bc)
 
 
 def make_update(optimizer, ent_coef, clip_eps):
@@ -301,7 +329,12 @@ def build_update_batch(buffers, params, gamma):
     advantage = np.asarray(stacked_return) - np.asarray(estimates)
     # Per-batch advantage normalization; frozen for the multi-epoch update.
     advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
-    return dict(context=stacked_context,
+    extra = {}
+    if 'robots' in params:
+        from semantic_bc import robot_policy
+        _, factors = robot_policy(params['robots'], stacked_context, stacked_valid)
+        extra['robot_logp_old'] = factors[jnp.arange(len(actions)), jnp.asarray(actions)]
+    return dict(context=stacked_context, **extra,
                 valid=stacked_valid,
                 action=jnp.asarray(np.asarray(actions, np.int32)),
                 logp_old=jnp.asarray(np.asarray(logp_old, np.float32)),
@@ -411,7 +444,18 @@ def train(args):
                     or not same_spaces(worker.act_space, env.act_space)):
                 raise ValueError('parallel workers must share observation/action spaces')
         plans, width = candidate_dimensions(env.obs_space)
-        meta = dict(algorithm='ppo_clip_attention', plans=plans,
+        method = args.baseline
+        teacher = None
+        teacher_rng = np.random.default_rng([args.seed, 917])
+        if method != 'ppo':
+            from semantic_bc import load_teacher
+            if 'candidate_semantics' not in env.obs_space or env.obs_space['candidate_semantics'].shape[1] != 3:
+                raise ValueError('BC requires the three-robot semantic_v2 ABI')
+            teacher = load_teacher(args.teacher, args.teacher_pool, spec, env.obs_space)
+        algorithm = 'ppo_clip_attention' if method == 'ppo' else method
+        meta = dict(algorithm=algorithm, plans=plans,
+                    teacher_sha256=file_sha256(args.teacher / 'manifest.json') if teacher else None,
+                    bc_scale=args.bc_scale if teacher else 0.,
                     width=width, hidden=args.hidden, seed=args.seed,
                     gamma=args.gamma, ent_coef=args.ent_coef, lr=args.lr,
                     clip_eps=args.clip_eps,
@@ -424,6 +468,8 @@ def train(args):
         if latest.is_file():
             _, payload = load_checkpoint(logdir / 'ckpt')
             saved = payload['meta']
+            if teacher or saved.get('algorithm') != algorithm:
+                raise ValueError('BC runs require a fresh directory and matching algorithm')
             for key in ('plans', 'width', 'hidden'):
                 if saved.get(key) != meta[key]:
                     raise ValueError(
@@ -434,14 +480,14 @@ def train(args):
             recent_returns = deque(payload['recent_returns'], maxlen=32)
             resumed_from = step
         else:
-            params = init_params(args.seed, width, args.hidden)
+            params = init_baseline(args.seed, width, args.hidden, method)
             opt_state = optimizer.init(params)
             step = updates = 0
             resumed_from = None
         params_at_start = to_numpy(params)
         update = make_update(optimizer, args.ent_coef, args.clip_eps)
         runtime = dict(
-            algorithm='ppo_clip_attention',
+            algorithm=algorithm,
             learner='jax_cpu', fake_workers=bool(args.fake_workers),
             config={key: (str(value) if isinstance(value, Path) else value)
                     for key, value in sorted(vars(args).items())},
@@ -471,6 +517,7 @@ def train(args):
         last_update_step, last_update_time = step, started
         next_save = (step // args.save_every + 1) * args.save_every
         latest_name = None
+        teacher_rows = 0
         while step < args.steps:
             contexts, valids = [], []
             for observation in observations:
@@ -514,13 +561,18 @@ def train(args):
                                               'plan': np.int32(0)}))
             for index in resets:
                 observations[index] = workers[index].receive()
-            if step - last_update_step >= args.batch_steps:
+            if step - last_update_step >= args.batch_steps or step == args.steps:
                 batch = build_update_batch(buffers, params, args.gamma)
+                if teacher:
+                    indices = teacher_rng.integers(len(teacher[2]), size=len(batch['action']))
+                    batch['teacher'] = tuple(jnp.asarray(x[indices]) for x in teacher)
+                    batch['bc_scale'] = args.bc_scale
+                    teacher_rows += len(indices)
                 for _ in range(args.update_epochs):
                     params, opt_state, loss, aux = update(params, opt_state, batch)
                 updates += 1
                 (policy_loss, value_loss, entropy, approx_kl,
-                 clip_fraction) = (float(np.asarray(value)) for value in aux)
+                 clip_fraction, bc_loss) = (float(np.asarray(value)) for value in aux)
                 loss = float(np.asarray(loss))
                 for value in (loss, policy_loss, value_loss, entropy):
                     if not math.isfinite(value):
@@ -533,7 +585,8 @@ def train(args):
                         ret=(float(np.mean(recent_returns))
                              if recent_returns else None),
                         **{'loss/policy': policy_loss,
-                           'loss/value': value_loss},
+                           'loss/value': value_loss, 'loss/bc': bc_loss},
+                        teacher_rows=teacher_rows,
                         ent=entropy, approx_kl=approx_kl,
                         clipfrac=clip_fraction, fps=fps)) + '\n')
                 buffers = [[] for _ in workers]
@@ -545,10 +598,11 @@ def train(args):
         latest_name = save_checkpoint(logdir, params, opt_state, step, updates,
                                       rng, recent_returns, meta)
         report = dict(steps=int(step), updates=int(updates),
-                      algorithm='ppo_clip_attention',
+                      algorithm=algorithm,
                       qualification=('synthetic_smoke_fixture' if args.fake_workers
                                      else spec.get('qualification')),
-                      trained=bool(updates), num_envs=args.envs,
+                      trained=bool(updates), num_envs=args.envs, teacher_rows=teacher_rows,
+                      teacher_sha256=meta['teacher_sha256'],
                       worker_steps=[worker.step_count for worker in workers],
                       resumed_from=resumed_from,
                       new_steps=int(step) - int(resumed_from or 0),
@@ -592,6 +646,8 @@ def evaluate(args):
     if file_sha256(checkpoint_path) != checkpoint_sha:
         raise ValueError('checkpoint changed during loading')
     params, meta = payload['params'], payload['meta']
+    if meta['algorithm'] != ('ppo_clip_attention' if args.baseline == 'ppo' else args.baseline):
+        raise ValueError('checkpoint belongs to another method')
     rng = np.random.default_rng(int(meta.get('seed', 0)) + 99991)
     spec = json.loads(args.eval_spec.read_text())
     # One worker on gpu offset 0, mirroring evaluate_c3_policy.py.
@@ -625,8 +681,7 @@ def evaluate(args):
             if actual != wanted:
                 raise ValueError(f'holdout episode {index} changed: {actual} != {wanted}')
             start_hash = observation_sha256(observation, actual_spaces)
-            if args.checkpoint_sha256:
-                verify_episode_start(args.eval_dataset, reference, actual_spaces, start_hash)
+            verify_episode_start(args.eval_dataset, reference, actual_spaces, start_hash)
             with (output / 'episode_starts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(index=index, scene_id=actual[0],
                     episode_seed=actual[2], observation_sha256=start_hash)) + '\n')
@@ -707,7 +762,7 @@ def evaluate(args):
                 stream.write(json.dumps(row, ensure_ascii=False) + '\n')
             print(json.dumps(row, ensure_ascii=False), flush=True)
         report = dict(schema='c3_frozen_closedloop_report',
-                      method='ppo',
+                      method=args.baseline, discount_gamma=args.eval_gamma,
                       action_selection='argmax',
                       policy_platform='cpu',
                       policy_impl_sha256=file_sha256(Path(__file__).resolve()),
@@ -765,6 +820,10 @@ def main():
     parser.add_argument('--worker-gpu-offset', type=int, default=0)
     parser.add_argument('--fake-workers', action='store_true',
                         help='synthetic CPU smoke fixture; never a Habitat result')
+    parser.add_argument('--baseline', choices=('ppo', 'ppo_bc_same_teacher', 'mappo_bc'), default='ppo')
+    parser.add_argument('--teacher', type=Path)
+    parser.add_argument('--teacher-pool', type=Path)
+    parser.add_argument('--bc-scale', type=float, default=.03)
     parser.add_argument('--eval-only', action='store_true',
                         help='closed-loop frozen-holdout scoring instead of training')
     parser.add_argument('--ckpt', type=Path,
@@ -803,6 +862,11 @@ def main():
         parser.error('learning rate must be finite and positive')
     if not math.isfinite(args.ent_coef) or args.ent_coef < 0.0:
         parser.error('entropy coefficient must be finite and nonnegative')
+    if args.steps % args.envs:
+        parser.error('training budget must be divisible by worker count')
+    if args.baseline != 'ppo' and (not args.teacher or not args.teacher_pool
+                                   or not math.isfinite(args.bc_scale) or args.bc_scale <= 0):
+        parser.error('BC requires a semantic teacher dataset, pool, and positive scale')
     train(args)
 
 

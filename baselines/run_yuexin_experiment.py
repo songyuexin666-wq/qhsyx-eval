@@ -16,7 +16,8 @@ import sys
 from tempfile import TemporaryDirectory
 from typing import Iterable
 
-from formal_protocol import load_protocol, record_training_completion
+from formal_protocol import load_protocol, record_training_completion, file_sha256
+from study import ARMS, WORLD, SCHEMA, scope_for, read, write_once
 from policy_adapter import (
     DEFAULT_DEV_HOLDOUT,
     DEFAULT_LEARNER_PYTHON,
@@ -58,7 +59,8 @@ def request_from_args(args: argparse.Namespace) -> ExperimentRequest:
         worker_spec=args.worker_spec,
         holdout=args.holdout,
         output_root=args.output_root,
-        teacher=args.teacher,
+        teacher=args.teacher, teacher_pool=args.teacher_pool,
+        release=args.release, release_sha256=args.release_sha256, full_config=args.full_config,
         frozen_tag=args.frozen_tag,
         stage=args.stage,
         eval_spec=args.eval_spec,
@@ -72,7 +74,7 @@ def request_from_args(args: argparse.Namespace) -> ExperimentRequest:
 
 def add_plan_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--method", choices=tuple(METHODS), required=True)
-    parser.add_argument("--phase", choices=("smoke", "formal"), default="smoke")
+    parser.add_argument("--phase", choices=("smoke", "baseline", "formal"), default="smoke")
     parser.add_argument("--suite", default="dev")
     parser.add_argument("--seed", type=int, default=20261208)
     parser.add_argument("--steps", type=int, default=2000)
@@ -82,8 +84,12 @@ def add_plan_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--holdout", type=Path, default=DEFAULT_DEV_HOLDOUT)
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--teacher", type=Path)
+    parser.add_argument("--teacher-pool", type=Path)
+    parser.add_argument("--release", type=Path)
+    parser.add_argument("--release-sha256")
+    parser.add_argument("--full-config", type=Path)
     parser.add_argument("--frozen-tag")
-    parser.add_argument("--stage", choices=("train", "eval"), default="train")
+    parser.add_argument("--stage", choices=("train", "eval", "openloop"), default="train")
     parser.add_argument("--eval-spec", type=Path)
     parser.add_argument("--protocol", type=Path)
     parser.add_argument("--protocol-sha256")
@@ -104,15 +110,19 @@ def verify_run_preconditions(plan) -> None:
         plan.request.worker_python,
         plan.request.worker_spec,
     )
-    if plan.request.method == "dreamerv3_graph" or plan.request.stage == "eval":
+    if plan.request.method == "dreamerv3_graph" or plan.request.stage != "train":
         required = (*required, plan.request.holdout / "manifest.json")
     if plan.request.eval_spec is not None:
         required = (*required, plan.request.eval_spec)
     if plan.formal_binding is not None:
+        if plan.formal_binding.get("schema") != SCHEMA:
+            raise ValueError("旧 v1 协议只支持历史计划回看，执行需 Step E/F v2 协议。")
         if load_protocol(plan.request, plan.repo_root, plan.git_sha) != plan.formal_binding:
             raise ValueError("正式输入从计划生成后发生变化。")
     if plan.request.teacher is not None:
-        required = (*required, plan.request.teacher / "manifest.json")
+        required = (*required, plan.request.teacher / "manifest.json", plan.request.teacher_pool)
+    if plan.request.checkpoint:
+        required = (*required, plan.request.checkpoint)
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise FileNotFoundError("缺少必需文件：" + "、".join(missing))
@@ -125,7 +135,14 @@ def verify_run_preconditions(plan) -> None:
         raise RuntimeError("实验输出必须位于 /home/aslam/c3/outputs_ijcai2027/。")
     if plan.run_dir.exists():
         raise FileExistsError(f"拒绝复用已有实验目录：{plan.run_dir}")
-    if plan.request.method == "dreamerv3_graph" and plan.request.stage == "train":
+    req = plan.request
+    if req.teacher:
+        from c3_semantic_teacher import validate_semantic_dataset
+        validate_semantic_dataset(read(req.teacher / "manifest.json"), req.teacher,
+                                  read(req.worker_spec), read(req.teacher_pool))
+    if req.method in WORLD and req.stage != "train":
+        check_world_method(req)
+    if req.method in WORLD | {"dreamerv3_graph"} and req.stage == "train":
         paths = [str(plan.repo_root / name) for name in ("graph_scorer/scripts", "graph_scorer")]
         sys.path[:0] = paths
         try:
@@ -139,11 +156,16 @@ def verify_run_preconditions(plan) -> None:
                 spec.setdefault("kwargs", {})["seed"] = args.environment_seed
             if args.actor_type == "semantic_set":
                 spec.setdefault("kwargs", {})["candidate_abi"] = "semantic_v2"
+            if args.nsr_enabled:
+                spec["kwargs"].update(nsr_enabled=True, nsr_entity_capacity=128)
+                if args.nsr_kb_enabled:
+                    spec["kwargs"]["kb_enabled"] = True
             verify_upstream(args.upstream)
             with TemporaryDirectory() as scratch:
                 resolved = freeze_worker_spec(args.worker_spec, scratch, resolved=spec)
-                verify_frozen_holdout(args.frozen_holdout, args.seed, plan.run_dir, resolved,
-                                      required_scope=args.independence_scope)
+                if args.frozen_holdout:
+                    verify_frozen_holdout(args.frozen_holdout, args.seed, plan.run_dir, resolved,
+                                          required_scope=args.independence_scope)
         finally:
             del sys.path[:len(paths)]
     output_mount = next(parent for parent in absolute_run_dir.parents if parent.exists())
@@ -189,6 +211,41 @@ def stream_process(command: tuple[str, ...], environment: dict, log_path: Path) 
         return process.wait()
 
 
+def check_world_method(req):
+    run_dir = req.checkpoint.parents[2]
+    integration = read(run_dir / "integration.json")
+    if integration["nsr"]["feasibility_mode"] != ARMS.get(req.method, "nsr"):
+        raise ValueError("checkpoint 与所选消融方法不符")
+    original = read(run_dir / "run_manifest.json")
+    if original["method"] != req.method or original["request"]["seed"] != req.seed:
+        raise ValueError("模型训练方法或 seed 不一致")
+    if req.checkpoint_sha256 and file_sha256(req.checkpoint) != req.checkpoint_sha256:
+        raise ValueError("checkpoint 已更改")
+
+
+def prepare_evaluation(plan):
+    req = plan.request
+    if req.stage == "train":
+        return
+    if plan.formal_binding:
+        from study import validate_suite
+        # Exclusive claim shared across timestamps/output dirs. Failed attempts remain visible.
+        claims = req.protocol.parent / "evaluation_claims" / plan.formal_binding["protocol_sha256"]
+        claims.mkdir(parents=True, exist_ok=True)
+        name = f"{req.stage}_{req.suite}_{req.method}_{req.seed}_{req.steps}.json"
+        write_once(claims / name, dict(run_id=plan.run_id, path=str(plan.run_dir),
+                                     release_sha256=req.release_sha256))
+        bound = dict(plan.formal_binding)
+        validate_suite(req, read(req.protocol), bound)
+        write_once(plan.run_dir / "suite_binding.json", bound)
+    if req.method in WORLD:
+        from c3_nsr_benchmark import bind_experiment
+        check_world_method(req)
+        bind_experiment(req.checkpoint.parents[2], req.holdout, plan.run_dir / "nsr_experiment.json",
+                        "formal_independent" if plan.formal_binding else "dev_engineering_smoke",
+                        req.checkpoint.parent.name, scope_for(req.suite))
+
+
 def run(plan) -> int:
     verify_run_preconditions(plan)
     session_dir = subprocess.check_output(
@@ -220,6 +277,7 @@ def run(plan) -> int:
     }
     append_registry(plan.request.output_root, dict(base_row, status="running"))
     try:
+        prepare_evaluation(plan)
         returncode = stream_process(
             plan.command, dict(plan.environment), plan.run_dir / "console.log")
     except BaseException:
@@ -230,11 +288,28 @@ def run(plan) -> int:
         raise
     if returncode == 0 and plan.formal_binding is not None and plan.request.stage == "train":
         try:
+            if load_protocol(plan.request, plan.repo_root, plan.git_sha) != plan.formal_binding:
+                raise ValueError("训练期间输入绑定已改变")
             record_training_completion(plan)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, KeyError) as error:
             returncode = 1
             (plan.run_dir / "verification_error.txt").write_text(f"{error}\n", encoding="utf-8")
             print(str(error), file=sys.stderr)
+    if returncode == 0 and plan.request.stage != "train":
+        report = plan.run_dir / "evaluation/report.json"
+        try:
+            extra = {}
+            if plan.formal_binding:
+                bound = read(plan.run_dir / "suite_binding.json")
+                if read(report)["frozen_sha256"] != bound["frozen_sha256"]:
+                    raise ValueError("评估报告使用了其他数据")
+                extra["suite_binding_sha256"] = file_sha256(plan.run_dir / "suite_binding.json")
+            write_once(plan.run_dir / "evaluation_receipt.json", {**extra,
+                "report_sha256": file_sha256(report), "log_sha256": file_sha256(plan.run_dir / "console.log"),
+                "manifest_sha256": file_sha256(manifest_path)})
+        except (OSError, ValueError, KeyError) as error:
+            print(str(error), file=sys.stderr)
+            returncode = 1
     status = "completed" if returncode == 0 else "failed"
     append_registry(
         plan.request.output_root,
@@ -266,11 +341,14 @@ def main() -> int:
         print(json.dumps(method_rows(), indent=2, ensure_ascii=False))
         return 0
     try:
+        if args.phase != "smoke" and args.protocol and read(args.protocol).get("schema") != SCHEMA:
+            raise ValueError("新实验只允许使用 yuexin_study_v2 协议")
         plan = build_plan(request_from_args(args), repo_root())
         if args.command == "plan":
             output = plan.manifest()
             output["manifest_sha256"] = plan.manifest_sha256()
-            output["shell_command"] = plan.shell_command()
+            if args.phase == "smoke" and (args.stage == "train" or args.method not in WORLD):
+                output["shell_command"] = plan.shell_command()
             print(json.dumps(output, indent=2, ensure_ascii=False))
             return 0
         if args.command == "check":
@@ -278,7 +356,7 @@ def main() -> int:
             print(f"preflight=passed run_id={plan.run_id}")
             return 0
         return run(plan)
-    except (AdapterUnavailable, FileNotFoundError, RuntimeError, ValueError) as error:
+    except (AdapterUnavailable, OSError, RuntimeError, ValueError, KeyError) as error:
         parser.error(str(error))
     return 2
 

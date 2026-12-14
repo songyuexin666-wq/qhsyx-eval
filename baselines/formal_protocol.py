@@ -34,6 +34,11 @@ def load_protocol(request, root: Path, git_sha: str) -> dict:
         raise ValueError("正式实验要求 --protocol 和独立交付的 --protocol-sha256。")
     digest = verified_file(request.protocol, request.protocol_sha256)
     protocol = json.loads(request.protocol.read_text(encoding="utf-8"))
+    from study import load_study, SCHEMA as V2
+    if protocol.get("schema") == V2:
+        return load_study(request, root, git_sha)
+    if request.phase == "baseline" or request.method not in {"dreamerv3_graph", "priority", "ppo"}:
+        raise ValueError("Step E/F 需要新版协议")
     if protocol.get("schema") != SCHEMA or protocol.get("frozen_tag") != request.frozen_tag:
         raise ValueError("正式协议版本或冻结标签不匹配。")
     git = ("git", "-C", str(root))
@@ -126,7 +131,30 @@ def record_training_completion(plan) -> None:
         raise ValueError("训练保存的 checkpoint ID 无效。")
     receipt = dict(method=plan.request.method, seed=plan.request.seed,
                    steps=plan.request.steps, protocol_sha256=plan.formal_binding["protocol_sha256"])
-    if plan.request.method == "dreamerv3_graph":
+    from study import WORLD, SCHEMA as V2
+    if plan.formal_binding.get("schema") == V2:
+        from study import BC, ARMS, read
+        if plan.request.method in WORLD:
+            mode = read(directory / 'integration.json')['nsr']['feasibility_mode']
+            receipt['model_files'] = {name:file_sha256(directory / name) for name in (
+                'integration.json', 'lineage.json', 'worker_spec.json', 'action_input_schema.json',
+                'nsr_parameter_counts.json', 'nsr_schema.json')}
+            datasets = read(directory / 'lineage.json')['source_datasets']
+            if [row['manifest_sha256'] for row in datasets] != [plan.formal_binding['teacher_manifest_sha256']]:
+                raise ValueError('世界模型的教师来源与协议不一致')
+            if (mode != ARMS.get(plan.request.method, 'nsr') or not (ckpt / latest / 'done').is_file()
+                    or result['teacher_bc']['total_teacher_rows'] <= 0):
+                raise ValueError("训练方法、教师使用或最终快照没有通过验收")
+        if plan.request.method in BC and (result['teacher_rows'] <= 0 or
+                result['teacher_sha256'] != plan.formal_binding['teacher_manifest_sha256']
+                or result['algorithm'] != plan.request.method):
+            raise ValueError("BC 教师或方法不匹配")
+        receipt.update(frozen_commit=plan.formal_binding["frozen_commit"],
+                       full_config_sha256=plan.formal_binding.get("full_config_sha256"),
+                       log_sha256=file_sha256(directory / "console.log"),
+                       manifest_sha256=file_sha256(directory / "run_manifest.json"),
+                       result_sha256=file_sha256(directory / "result.json"))
+    if plan.request.method in WORLD | {"dreamerv3_graph"}:
         checkpoint = ckpt / latest / "agent.pkl"
         receipt["config_sha256"] = file_sha256(directory / "config.yaml")
     else:

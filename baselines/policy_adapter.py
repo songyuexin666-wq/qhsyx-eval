@@ -19,6 +19,7 @@ from typing import Mapping
 from zoneinfo import ZoneInfo
 
 from formal_protocol import EVALUATION_GAMMA, load_protocol
+from study import ARMS, BC, BASELINES, WORLD, MAIN, TRAINABLE, scope_for
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 DEFAULT_LEARNER_PYTHON = Path("/home/aslam/anaconda3/envs/c3-dreamer/bin/python")
@@ -51,13 +52,10 @@ METHODS: Mapping[str, MethodDefinition] = {
     "ppo": MethodDefinition(
         "ppo", "PPO（纯 RL）", "smoke", "baselines/legacy/train_c3_ppo_baseline.py",
         "支持旧观测与 semantic_v2；正式训练和评估需要冻结协议。"),
-    "ppo_bc_same_teacher": MethodDefinition(
-        "ppo_bc_same_teacher", "PPO + Same-Teacher BC", "pilot",
-        "baselines/ppo_bc_graph_gru/trainer_source.py",
-        "当前是固定 64×64 Graph+GRU pilot，只能做梯度/流程烟测，不能作为正式主表结果。"),
-    "mappo_bc": MethodDefinition(
-        "mappo_bc", "MAPPO + BC", "blocked", None,
-        "当前仅有不含 BC 的历史 MAPPO；必须完成同教师 BC 接口后才能使用此正式方法名。"),
+    **{key: MethodDefinition(key, label, "smoke", "baselines/legacy/train_c3_ppo_baseline.py",
+                             "需提供语义教师数据和训练池。")
+       for key, label in (("ppo_bc_same_teacher", "PPO + Same-Teacher BC"),
+                          ("mappo_bc", "MAPPO + BC（联合菜单约束）"))},
     "mappo_legacy": MethodDefinition(
         "mappo_legacy", "MAPPO（历史无 BC）", "smoke",
         "baselines/legacy/train_c3_mappo_baseline.py",
@@ -69,19 +67,16 @@ METHODS: Mapping[str, MethodDefinition] = {
     "dreamerv3_graph": MethodDefinition(
         "dreamerv3_graph", "DreamerV3-Graph", "smoke",
         "graph_scorer/scripts/train_c3_dreamerv3_official.py",
-        "支持语义版 Dev 烟测和冻结协议下的训练与评估。"),
-    "m2_blackbox": MethodDefinition(
-        "m2_blackbox", "M2-BlackBox", "blocked", None,
-        "主线已有 blackbox 模式，尚未接入本入口的训练和评估。"),
-    "lift_nsr": MethodDefinition(
-        "lift_nsr", "LIFT-NSR", "blocked", None,
-        "主线已有 NSR 模块，本入口尚未接入，正式主实验依赖 v2.1-nsr-frozen。"),
+        "历史 M1 的 Dev 入口。正式对照使用 no_feas。"),
+    **{key: MethodDefinition(key, label, "smoke", "graph_scorer/scripts/train_c3_dreamerv3_official.py",
+                             "完整模型按指定配置运行。" if key == "lift_nsr" else "统一主干消融。")
+       for key, label in (("no_feas", "DreamerV3-Graph (no_feas)"),
+                          ("m2_blackbox", "M2-BlackBox"), ("nsr", "NSR (消融 A)"),
+                          ("lift_nsr", "LIFT-NSR"))},
 }
-FORMAL_STAGES = {
-    "priority": ("eval",),
-    "ppo": ("train", "eval"),
-    "dreamerv3_graph": ("train", "eval"),
-}
+FORMAL_STAGES = {k: ("train", "eval") for k in TRAINABLE}
+FORMAL_STAGES.update(priority=("eval",), nsr=("train", "eval", "openloop"),
+                     lift_nsr=("train", "eval", "openloop"))
 
 
 @dataclass(frozen=True)
@@ -105,6 +100,10 @@ class ExperimentRequest:
     checkpoint: Path | None = None
     checkpoint_sha256: str | None = None
     m1_variant: str = "semantic"
+    teacher_pool: Path | None = None
+    release: Path | None = None
+    release_sha256: str | None = None
+    full_config: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -143,7 +142,7 @@ class ExperimentPlan:
             "git_sha": self.git_sha,
             "request": request,
             "run_dir": str(self.run_dir),
-            "entrypoint": self.definition.entrypoint,
+            "entrypoint": str(Path(self.command[2]).relative_to(self.repo_root)),
             "command": list(self.command),
             "environment": dict(self.environment),
             "formal_binding": self.formal_binding,
@@ -184,7 +183,7 @@ class PolicyAdapter:
         repo_root = repo_root.resolve()
         git_sha = git_sha or _git(repo_root, "rev-parse", "HEAD")
         formal_binding = (load_protocol(request, repo_root, git_sha)
-                          if request.phase == "formal" else None)
+                          if request.phase != "smoke" else None)
         now = now or datetime.now(BEIJING)
         timestamp = now.astimezone(BEIJING).strftime("%Y%m%d_%H%M%S")
         run_id = (
@@ -192,14 +191,14 @@ class PolicyAdapter:
             f"s{request.seed}_b{request.steps}_{git_sha[:7]}_{timestamp}")
         if request.m1_variant == "slot_ablation":
             run_id += "_slot_ablation"
-        if request.stage == "eval":
-            run_id = run_id.replace("_" + request.method + "_", "_eval_" + request.method + "_", 1)
+        if request.stage != "train":
+            run_id += "_" + request.stage
         run_dir = request.output_root.resolve() / request.phase / run_id
         environment = {
             "PYTHONNOUSERSITE": "1",
             "PYTHONPATH": (
                 f"{repo_root / 'graph_scorer'}:"
-                f"{repo_root / 'graph_scorer/scripts'}"),
+                f"{repo_root / 'graph_scorer/scripts'}:{repo_root / 'third_party/dreamerv3'}"),
             "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
             "OMP_NUM_THREADS": "1",
             "OPENBLAS_NUM_THREADS": "1",
@@ -224,12 +223,12 @@ def _git(repo_root: Path, *args: str) -> str:
 
 
 def _validate_request(request: ExperimentRequest, definition: MethodDefinition) -> None:
-    if request.phase not in {"smoke", "formal"}:
-        raise ValueError("phase 必须是 smoke 或 formal")
+    if request.phase not in {"smoke", "baseline", "formal"}:
+        raise ValueError("phase 必须是 smoke、baseline 或 formal")
     if request.steps < 1 or request.seed < 0:
         raise ValueError("steps 必须为正数，seed 必须为非负整数")
-    if request.stage not in {"train", "eval"}:
-        raise ValueError("stage 必须是 train 或 eval。")
+    if request.stage not in {"train", "eval", "openloop"}:
+        raise ValueError("stage 必须是 train、eval 或 openloop。")
     if request.m1_variant not in {"semantic", "slot_ablation"}:
         raise ValueError("未知 M1 变体。")
     if request.m1_variant == "slot_ablation" and (
@@ -238,12 +237,35 @@ def _validate_request(request: ExperimentRequest, definition: MethodDefinition) 
         raise AdapterUnavailable("槽位消融限于 DreamerV3-Graph Dev 训练。")
     if request.method == "priority" and request.stage != "eval":
         raise AdapterUnavailable("Priority 需要 --stage eval。")
-    if request.stage == "eval" and request.method not in {"priority", "ppo", "dreamerv3_graph"}:
-        raise AdapterUnavailable("该方法的统一闭环评估尚未接入。")
-    if request.stage == "eval" and request.eval_spec is None:
-        raise AdapterUnavailable("评估需要 --eval-spec。")
-    if request.stage == "eval" and request.method != "priority" and request.checkpoint is None:
-        raise AdapterUnavailable("模型评估需要 --checkpoint。")
+    if request.stage != "train" and request.method in WORLD:
+        path = request.checkpoint
+        if path is None or path.name != "agent.pkl" or path.parent.parent.name != "ckpt":
+            raise ValueError("需指定 RUN/ckpt/ID/agent.pkl。")
+    if request.stage == "openloop" and request.method not in {"nsr", "lift_nsr"}:
+        raise AdapterUnavailable("条件开环指标仅适用于带条件头的 NSR。")
+    if request.stage != "train":
+        if request.method not in MAIN | {"nsr", "dreamerv3_graph"}:
+            raise AdapterUnavailable("该方法尚未接入统一评估。")
+        if request.eval_spec is None:
+            raise AdapterUnavailable("评估需要 --eval-spec。")
+        if request.method != "priority" and request.checkpoint is None:
+            raise AdapterUnavailable("模型评估需要 --checkpoint。")
+    if request.steps % 2 and request.stage == "train":
+        raise ValueError("双 worker 训练要求偶数步。")
+    if request.stage == "train" and request.method in BC and not request.teacher:
+        if request.method == "mappo_bc":
+            raise AdapterUnavailable("MAPPO+BC 需要语义教师。")
+        raise ValueError("PPO+BC 需要语义教师。")
+    if bool(request.teacher_pool) != bool(request.teacher):
+        raise ValueError("同时指定 --teacher 与 --teacher-pool。")
+    if request.teacher and (request.method not in WORLD | BC or request.stage != "train"):
+        raise ValueError("该阶段不使用教师。")
+    if request.method == "lift_nsr" and request.stage == "train" and not request.full_config:
+        raise ValueError("请通过 --full-config 指定完整模型开关。")
+    if request.full_config and (request.method != "lift_nsr" or request.stage != "train"):
+        raise ValueError("仅完整模型训练支持 --full-config。")
+    if request.method in WORLD and request.stage == "train" and request.steps < 2000:
+        raise ValueError("世界模型训练至少需要 2000 步以完成预热和更新。")
     if request.phase == "smoke":
         if request.suite != "dev":
             raise AdapterUnavailable("烟测只能使用 Dev；禁止提前开封 Suite-A/B。")
@@ -251,18 +273,18 @@ def _validate_request(request: ExperimentRequest, definition: MethodDefinition) 
             raise AdapterUnavailable(definition.reason)
         if request.method == "dreamerv3_graph" and request.steps < 2000:
             raise ValueError("DreamerV3-Graph 烟测至少 2000 步，以通过预热与更新门禁。")
+    elif request.phase == "baseline":
+        if (request.stage != "train" or request.method not in BASELINES
+                or request.suite != "suite_ab" or request.frozen_tag):
+            raise AdapterUnavailable("Step E 只接受封存后的基线训练。")
     else:
         if request.frozen_tag != FORMAL_TAG:
             raise AdapterUnavailable(
                 f"正式实验必须显式绑定冻结标签 {FORMAL_TAG}。")
         if request.suite not in {"suite_a", "suite_b", "suite_ab"}:
             raise AdapterUnavailable("正式实验必须绑定 suite_a、suite_b 或 suite_ab。")
-        if request.stage not in FORMAL_STAGES.get(request.method, ()):
-            raise AdapterUnavailable(definition.reason)
-        if request.stage == "eval" and request.suite == "suite_ab":
+        if request.stage != "train" and request.suite == "suite_ab":
             raise AdapterUnavailable("一次评估只能读取一个已封存的套件。")
-    if request.method == "ppo_bc_same_teacher" and request.teacher is None:
-        raise ValueError("PPO+Same-Teacher BC pilot 必须提供 --teacher 数据目录。")
 
 
 def _legacy_command(
@@ -290,9 +312,18 @@ def _command(
         repo_root: Path, run_dir: Path, formal_binding: dict | None) -> tuple[str, ...]:
     assert definition.entrypoint is not None
     entrypoint = str(repo_root / definition.entrypoint)
-    if request.method == "priority" or (request.method == "dreamerv3_graph" and request.stage == "eval"):
+    scope = scope_for(request.suite)
+    scripts = repo_root / "graph_scorer/scripts"
+    if request.stage == "openloop":
+        return (str(request.learner_python), "-u", str(scripts / "evaluate_c3_world_model.py"),
+                "score", "--run", str(request.checkpoint.parents[2]),
+                "--checkpoint-id", request.checkpoint.parent.name,
+                "--nsr-experiment", str(run_dir / "nsr_experiment.json"),
+                "--dataset", str(request.holdout), "--output", str(run_dir / "evaluation"),
+                "--independence-scope", scope, *(("--require-independent",) if formal_binding else ()))
+    if request.method == "priority" or (request.method in WORLD | {"dreamerv3_graph"} and request.stage == "eval"):
         budget = (() if formal_binding is None else (
-            "--require-independent", "--episodes", str(formal_binding["episodes"]),
+            "--require-independent", "--independence-scope", scope, "--episodes", str(formal_binding["episodes"]),
             "--max-segments", str(formal_binding["max_segments"]),
             "--gamma", str(formal_binding["evaluation_gamma"])))
         if request.method == "priority":
@@ -304,6 +335,8 @@ def _command(
             policy = ("--method", "actor", "--run", str(checkpoint.parents[2]),
                       "--policy-platform", "cuda", "--action-selection", "greedy",
                       "--checkpoint-id", checkpoint.parent.name)
+            if request.method in WORLD:
+                policy += ("--nsr-experiment", str(run_dir / "nsr_experiment.json"))
             if formal_binding is not None:
                 policy += ("--checkpoint-sha256", formal_binding["checkpoint_sha256"],
                            "--config-sha256", formal_binding["config_sha256"])
@@ -316,7 +349,7 @@ def _command(
             "--output", str(run_dir / "evaluation"),
             "--worker-gpu-offset", "1", *budget,
         )
-    if request.method == "ppo" and request.stage == "eval":
+    if request.method in BC | {"ppo"} and request.stage == "eval":
         budget = (("--eval-gamma", str(EVALUATION_GAMMA)) if formal_binding is None else (
             "--eval-episodes", str(formal_binding["episodes"]),
             "--max-segments", str(formal_binding["max_segments"]),
@@ -324,27 +357,21 @@ def _command(
             "--checkpoint-sha256", formal_binding["checkpoint_sha256"]))
         return (
             str(request.learner_python), "-u", entrypoint,
-            "--eval-only", "--ckpt", str(request.checkpoint),
+            "--baseline", request.method, "--eval-only", "--ckpt", str(request.checkpoint),
             "--eval-dataset", str(request.holdout), "--eval-spec", str(request.eval_spec),
             "--worker-python", str(request.worker_python), "--worker-gpu-offset", "1",
             "--eval-out", str(run_dir / "evaluation"), *budget,
         )
-    if request.method in {"ppo", "mappo_legacy", "modelfree_legacy"}:
+    if request.method in BC | {"ppo", "mappo_legacy", "modelfree_legacy"}:
         command = _legacy_command(request, repo_root, definition.entrypoint, run_dir)
-        if formal_binding is not None:
-            command += ("--environment-seed", str(formal_binding["training_environment_seed"]))
+        if request.method in BC | {"ppo"}:
+            command += ("--baseline", request.method, "--environment-seed", str(request.seed))
+        if request.method in BC:
+            command += ("--teacher", str(request.teacher), "--teacher-pool", str(request.teacher_pool),
+                        "--bc-scale", str((formal_binding or {}).get("bc_scale", .03)))
         return command
-    if request.method == "ppo_bc_same_teacher":
-        assert request.teacher is not None
-        return (
-            str(request.learner_python), "-u", entrypoint,
-            "--spec", str(request.worker_spec),
-            "--worker-python", str(request.worker_python), "--worker-gpu-offset", "1",
-            "--teacher", str(request.teacher),
-            "--output", str(run_dir / "pilot"),
-            "--steps", str(request.steps),
-            "--seed", str(request.seed),
-        )
+    if request.method in WORLD:
+        return world_command(request, repo_root, run_dir, formal_binding)
     if request.method == "dreamerv3_graph":
         env_seed = (() if formal_binding is None else (
             "--environment-seed", str(formal_binding["training_environment_seed"])))
@@ -397,3 +424,34 @@ def build_plan(
 def method_rows() -> list[dict]:
     return [dict(asdict(method), formal_stages=FORMAL_STAGES.get(name, ()))
             for name, method in METHODS.items()]
+
+def world_command(req, root, run_dir, binding):
+    """Use the team command factory, with one explicit output directory per run."""
+    from study import full_options
+    scripts = root / "graph_scorer/scripts"
+    common = ["--worker-python", str(req.worker_python), "--worker-spec", str(req.worker_spec),
+              "--platform", "cuda", "--nondeterministic-gpu", "--size", "size12m",
+              "--steps", str(req.steps), "--batch-size", "8", "--batch-length", "32",
+              "--imag-length", "15", "--imag-last", "4", "--candidate-td-scale", "0.1",
+              "--replay-size", "100000", "--prefill-steps", "1024", "--train-ratio", "8",
+              "--min-new-updates", "20", "--save-every", "500", "--worker-timeout", "900",
+              "--seed", str(req.seed), "--environment-seed", str(req.seed),
+              "--envs", "2", "--worker-gpus", "1", "--worker-gpu-offset", "1",
+              "--lightweight-decoder-units", str((binding or {}).get("decoder_units", 128))]
+    if req.teacher:
+        common.extend(["--teacher-dataset", str(req.teacher), "--semantic-teacher-train-pool",
+                       str(req.teacher_pool), "--teacher-sampling-enabled", "--teacher-bc-scale",
+                       str((binding or {}).get("bc_scale", .03))])
+    else:
+        common.extend(["--no-teacher-sampling-enabled", "--teacher-bc-scale", "0"])
+    if req.method == "lift_nsr":
+        return (str(req.learner_python), "-u", str(scripts / "train_c3_dreamerv3_official.py"),
+                *common, "--actor-type", "semantic_set", "--action-input", "semantic_action_v2",
+                "--nsr-enabled", "--feasibility-mode", "nsr", "--logdir", str(run_dir),
+                *full_options(req.full_config))
+    from c3_nsr_experiments import fair_commands
+    config = dict(schema="c3_nsr_fair_experiment_v1", learner_python=str(req.learner_python),
+                  scope="formal_independent" if binding else "dev_engineering_smoke", common_args=common)
+    cmd = fair_commands(config, run_dir)["commands"][ARMS[req.method]]
+    cmd[cmd.index("--logdir")+1] = str(run_dir)
+    return (cmd[0], "-u", *cmd[1:])
