@@ -167,9 +167,12 @@ def test_old_replay_targets_rejected_by_agent_and_resume_audit():
     nn.COMPUTE_DTYPE=jnp.float32
     obs,targets=nsr_observations()
     old=dict(targets);old.pop('nsr_next_applicability_known')
-    chunk=SimpleNamespace(data=old,length=1)
-    with pytest.raises(ValueError,match='target schema v2'):
-        validate_target_replay(SimpleNamespace(chunks={0:chunk}))
+    from embodied.core.chunk import Chunk
+    for compression in ('none', 'zlib1'):
+        chunk = Chunk(1, compression=compression)
+        chunk.append({key: value[0, 0] for key, value in old.items()})
+        with pytest.raises(ValueError,match='target schema v2'):
+            validate_target_replay(SimpleNamespace(chunks={0:chunk}))
     model=object.__new__(SemanticSetAgent)
     model.__init__(spaces(obs,2),{'plan':elements.Space(np.int32,(),0,5)},elements.Config(config()))
     data=dict(obs,**old,plan=np.zeros((1,3),np.int32),consec=np.zeros((1,3),np.int32),

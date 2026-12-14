@@ -8,6 +8,7 @@ replay. Report horizons are 1, 5, 10, and 20 decision segments.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from copy import deepcopy
 import hashlib
 import json
@@ -294,8 +295,8 @@ def score(args):
         def repeat_batch():
             while True:
                 yield batch
-        stream = iter(agent.stream(repeat_batch()))
-        _, metrics = agent.report(agent.init_report(args.batch_size), next(stream))
+        with closing(iter(agent.stream(repeat_batch()))) as stream:
+            _, metrics = agent.report(agent.init_report(args.batch_size), next(stream))
         reports.append({key: float(np.asarray(value))
                         for key, value in metrics.items()
                         if (np.asarray(value).shape == ()

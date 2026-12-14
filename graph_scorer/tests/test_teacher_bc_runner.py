@@ -294,10 +294,11 @@ def test_semantic_teacher_controls_fail_explicitly():
 
 @pytest.mark.parametrize('sampling', [False, True])
 @pytest.mark.parametrize('scale', [0., .1])
-def test_four_controls_on_actual_upstream_replay(tmp_path, sampling, scale):
+@pytest.mark.parametrize('compression', ['none', 'zlib1'])
+def test_four_controls_on_actual_upstream_replay(tmp_path, sampling, scale, compression):
     import embodied
     from train_c3_dreamerv3_official import resolve_teacher_controls, configure_teacher_replay, TeacherSequenceSelector
-    replay=embodied.Replay(length=2,capacity=8,chunksize=2,directory=str(tmp_path/'replay'))
+    replay=embodied.Replay(compression=compression, length=2,capacity=8,chunksize=2,directory=str(tmp_path/'replay'))
     for index in range(4):
         replay.add(dict(teacher_mask=np.bool_(index < 2),is_first=np.bool_(index%2==0),
                         is_last=np.bool_(index%2==1), plan=np.int32(0),
@@ -347,8 +348,8 @@ def test_teacher_selector_and_audit_skip_non_teacher_candidates(monkeypatch, com
     audit, mask, sampler = configure_teacher_replay(replay, controls, 1., 0, 123)
     assert mask and audit['teacher_actionable_rows'] == 1
     assert max(length for _, length, _ in reads) <= 16
-    assert {index for index, length, keys in reads if any(
-        key.startswith('candidate') for key in keys) for index in range(index, index + length)} == {68}
+    assert {index for start, length, keys in reads if any(
+        key.startswith('candidate') for key in keys) for index in range(start, start + length)} == {68}
     assert sampler['event_items']['GOTO'] == 3
     assert sampler['event_items']['FLOOR_TRANSITION'] == 2
     assert sampler['event_items']['ENTER_BEHIND_DOOR'] == 0

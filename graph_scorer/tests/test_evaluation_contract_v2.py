@@ -373,6 +373,9 @@ def test_openloop_factory_and_unavailable_forecasts(tmp_path, actor_type, foreca
     import sys
     from types import SimpleNamespace
     from evaluate_c3_world_model import score, canonical_bytes, file_sha256
+    from embodied.core.streams import Prefetch
+    from train_c3_dreamerv3_official import DEFAULT_UPSTREAM
+    streams = []
     run = checkpoint_run(tmp_path)
     (run / 'config.yaml').write_text(f'''agent:
   actor_type: {actor_type}
@@ -408,7 +411,8 @@ report_length: 4
         def load(self, data):
             np.testing.assert_array_equal(data['weights'], np.arange(3))
         def stream(self, source):
-            return source
+            streams.append(Prefetch(source))
+            return streams[-1]
         def init_report(self, batch_size):
             return None
         def report(self, carry, batch):
@@ -421,11 +425,12 @@ report_length: 4
                 'openloop/h20/reward_mae': np.float32(0)}
     factory = mock.Mock(return_value=Agent())
     args = SimpleNamespace(platform='cpu', dataset=dataset, run=run,
-        output=tmp_path / 'score', require_independent=False, upstream=tmp_path,
+        output=tmp_path / 'score', require_independent=False, upstream=DEFAULT_UPSTREAM,
         batch_size=1, audit_full_episode=False)
-    with mock.patch('train_c3_dreamerv3_official.verify_upstream', return_value=tmp_path), mock.patch.dict(
+    with mock.patch.dict(
             sys.modules, c3_dreamerv3_graph_agent=SimpleNamespace(create_graph_agent=factory)):
         score(args)
+    assert len(streams) == 1 and not streams[0].worker.running
     result = json.loads((args.output / 'report.json').read_text())
     assert factory.call_args.args[2].actor_type == actor_type
     assert result['eligible_window_counts']['1'] == 1
@@ -447,7 +452,7 @@ report_length: 4
         manifest['frozen_sha256'] = hashlib.sha256(canonical_bytes(manifest)).hexdigest()
         (dataset / 'manifest.json').write_text(json.dumps(manifest))
         args.output = tmp_path / 'wrong-prefix'
-        with mock.patch('train_c3_dreamerv3_official.verify_upstream', return_value=tmp_path), mock.patch.dict(
+        with mock.patch.dict(
                 sys.modules, c3_dreamerv3_graph_agent=SimpleNamespace(create_graph_agent=factory)):
             with pytest.raises(ValueError, match='prefix'):
                 score(args)
