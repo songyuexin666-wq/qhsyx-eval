@@ -346,3 +346,28 @@ def test_prefetch_close_during_startup_and_before_first_consume():
 
 if __name__ == '__main__':
     _exercise_pipeline(*sys.argv[1:])
+
+
+@pytest.mark.parametrize('config,storage', [
+    (dict(size=10000, compression='zlib1'), dict(capacity=10000, compression='zlib1')),
+    (dict(size=100000, compression='none'), dict(capacity=100000, compression='none')),
+    (dict(size=10000, compression='zlib1'), dict(capacity=100000, compression='zlib1')),
+    (dict(size=100000, compression='none'), dict(capacity=100000, compression='zlib1')),
+    (dict(size=100000, compression='zlib1'), dict(capacity=10000, compression='zlib1')),
+    (dict(size=100000, compression='zlib1'), dict(capacity=100000, compression='none')),
+    (dict(size=100000, compression='zlib1'), None),
+    (dict(size=100000), dict(capacity=100000, compression='zlib1')),
+])
+def test_fair_audit_rejects_identical_replay_bypass(tmp_path, config, storage):
+    import elements
+    from c3_nsr_experiments import MODES, verify_fair_runs
+
+    runs = {mode: tmp_path / mode for mode in MODES}
+    for mode, run in runs.items():
+        run.mkdir()
+        elements.Config(agent=dict(feasibility_mode=mode), replay=config).save(str(run / 'config.yaml'))
+        manifest = {} if storage is None else dict(replay_storage=storage)
+        (run / 'integration.json').write_text(json.dumps(manifest))
+        (run / 'nsr_parameter_counts.json').write_text('{"backbone": 1}')
+    with pytest.raises(ValueError, match='replay'):
+        verify_fair_runs(runs)

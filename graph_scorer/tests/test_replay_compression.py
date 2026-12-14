@@ -321,3 +321,38 @@ def test_external_import_rejects_uuid_already_on_disk(tmp_path, different_name):
         assert hashlib.sha256(original.read_bytes()).hexdigest() == digest
     finally:
         replay.workers.shutdown(wait=True)
+
+
+@pytest.mark.parametrize('in_place', [False, True])
+def test_load_rejects_duplicate_source_uuid_before_migration(tmp_path, in_place):
+    source = tmp_path/'source'
+    writer = Replay(1, 8, directory=source, save_wait=True)
+    try:
+        writer.add(row())
+        writer.save()
+    finally:
+        writer.workers.shutdown(wait=True)
+    (source/'replay_storage.json').unlink()
+    original, = source.glob('*.npz')
+    duplicate = source/('20010101T000000F000000-' + original.name.split('-', 1)[1])
+    duplicate.write_bytes(original.read_bytes())
+    replay = Replay(1, 8, directory=source if in_place else tmp_path/'target',
+                    compression='zlib1')
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    try:
+        with pytest.raises(ValueError, match='UUID'):
+            replay.load(directory=source, amount=1, migrate_legacy=True)
+        assert not replay.chunks and not replay.refs and not replay.saved and not len(replay)
+        assert {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()} == before
+    finally:
+        replay.workers.shutdown(wait=True)
+
+
+@pytest.mark.parametrize('compression', ['none', 'zlib1'])
+def test_cross_chunk_sequence_preserves_big_endian_bytes(compression):
+    replay = Replay(3, 8, chunksize=2, compression=compression)
+    for i in (1, 258, -3):
+        replay.add(row(i))
+    start, = replay.items.values()
+    exact({'scalar': np.array([1, 258, -3], dtype='>i4')},
+          replay._getseq(*start, keys=['scalar']))

@@ -316,7 +316,8 @@ class Replay:
           remaining -= used
         seq = {k: [p[k] for p in parts] for k in keys or parts[0].keys()}
         if concat:
-          seq = {k: np.concatenate(v, 0) for k, v in seq.items()}
+          seq = {k: np.concatenate(v, dtype=v[0].dtype, casting='no')
+                 for k, v in seq.items()}
         return seq
 
   def _setseq(self, chunkid, index, values):
@@ -433,15 +434,17 @@ class Replay:
     self._validate_storage(directory, data, migrate_legacy)
     names_loaded = revsorted(x.filename for x in list(self.chunks.values()))
     names_ondisk = revsorted(x.name for x in directory.glob('*.npz'))
+    existing = set()
     if self.directory and directory != self.directory:
       # The target may contain immutable files that were never loaded here.
-      existing = {elements.UUID(path.stem.split('-')[1])
-                  for path in self.directory.glob('*.npz')}
+      existing.update(elements.UUID(path.stem.split('-')[1])
+                      for path in self.directory.glob('*.npz'))
       existing.update(self.chunks)
-      for name in names_ondisk:
-        uuid = elements.UUID(name.split('-')[1])
-        if uuid in existing:
-          raise ValueError(f'Replay import UUID conflict: {uuid}')
+    for name in names_ondisk:
+      uuid = elements.UUID(name.split('-')[1])
+      if uuid in existing:
+        raise ValueError(f'Replay import UUID conflict: {uuid}')
+      existing.add(uuid)
     names_ondisk = [x for x in names_ondisk if x not in names_loaded]
     if not names_ondisk:
       return

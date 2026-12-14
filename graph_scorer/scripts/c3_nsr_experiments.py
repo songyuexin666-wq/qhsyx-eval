@@ -69,6 +69,9 @@ def verify_fair_runs(runs):
         if reference is None: reference=cfg
         elif cfg!=reference: raise ValueError('actual training backbone/decoder/BC/budget configs differ')
         integration=json.loads((run/'integration.json').read_text())
+        for storage,key in ((cfg.get('replay'),'size'),(integration.get('replay_storage'),'capacity')):
+            if not isinstance(storage,dict) or storage.get(key)!=100000 or storage.get('compression')!='zlib1':
+                raise ValueError(f'{mode} requires replay capacity 100000 and zlib1 in config and integration')
         # These bind environment budgets/source/teacher/C6 independently of model capacity.
         normalized=deepcopy(integration)
         normalized.pop('nsr_evaluation_binding',None)

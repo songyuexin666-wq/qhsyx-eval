@@ -24,7 +24,7 @@ import time
 
 UPSTREAM_COMMIT = 'e3f02248693a79dc8b0ebd62c93683888ddaccfe'
 UPSTREAM_LOCK = Path(__file__).resolve().parents[2] / 'deploy/dreamer/upstream_source.lock.json'
-RUNTIME_LOCK_SHA256 = '1184d295e4e0af025f3a2138863bde4d3b6258c78be416b5e0d3df71b5fce0f3'
+RUNTIME_LOCK_SHA256 = '7bbb529f8bb1eb246707c08d2eac74ce3c666177ffd9df8c33e275734897e12c'
 DEFAULT_UPSTREAM = (
     Path(__file__).resolve().parents[2] / 'third_party' / 'dreamerv3'
 )
