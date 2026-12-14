@@ -497,7 +497,7 @@ def prepare(args):
         replay_tree=_tree_sha256(output / 'replay'),
         checkpoint_tree=_tree_sha256(output / 'ckpt'))
     if args.mode != 'mixed' or (source / 'reset_history.jsonl').exists():
-        publish_reset_identities(output, replay)
+        publish_reset_identities(output)
     (output / 'fork_origin.json').write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + '\n')
     print(json.dumps(report, ensure_ascii=False), flush=True)

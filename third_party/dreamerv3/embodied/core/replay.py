@@ -433,6 +433,15 @@ class Replay:
     self._validate_storage(directory, data, migrate_legacy)
     names_loaded = revsorted(x.filename for x in list(self.chunks.values()))
     names_ondisk = revsorted(x.name for x in directory.glob('*.npz'))
+    if self.directory and directory != self.directory:
+      # The target may contain immutable files that were never loaded here.
+      existing = {elements.UUID(path.stem.split('-')[1])
+                  for path in self.directory.glob('*.npz')}
+      existing.update(self.chunks)
+      for name in names_ondisk:
+        uuid = elements.UUID(name.split('-')[1])
+        if uuid in existing:
+          raise ValueError(f'Replay import UUID conflict: {uuid}')
     names_ondisk = [x for x in names_ondisk if x not in names_loaded]
     if not names_ondisk:
       return
@@ -457,6 +466,10 @@ class Replay:
     # numitems = self._numitems(chunks + list(self.chunks.values()))
     numitems = self._numitems(chunks)
 
+    # A failed publication must leave all chunks eligible for another load.
+    if migrate_legacy and directory == self.directory:
+      self._publish_storage()
+
     with self.rwlock.writing:
       if directory == self.directory:
         self.saved.update([chunk.uuid for chunk in chunks])
@@ -474,10 +487,6 @@ class Replay:
             self.refs[chunk.succ] += 1
           for index in range(amount):
             self._insert(chunk.uuid, index)
-
-    # An explicitly validated in-place legacy import can now save normally.
-    if migrate_legacy and directory == self.directory:
-      self._publish_storage()
 
   @elements.timer.section('complete_chunk')
   def _complete(self, chunk, worker):

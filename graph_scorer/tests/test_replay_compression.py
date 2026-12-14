@@ -250,10 +250,22 @@ def test_inventory_rejects_pending_background_save(tmp_path, monkeypatch):
         replay.workers.shutdown(wait=True)
 
 
-def test_failed_storage_metadata_write_is_retryable(tmp_path, monkeypatch):
-    replay = Replay(1, 8, directory=tmp_path/'replay', compression='zlib1', save_wait=True)
-    metadata = tmp_path/'replay'/'replay_storage.json'
-    replay.add(row())
+@pytest.mark.parametrize('in_place', [False, True], ids=['save', 'legacy-import'])
+def test_failed_storage_metadata_write_is_retryable(tmp_path, monkeypatch, in_place):
+    directory = tmp_path/'replay'
+    metadata = directory/'replay_storage.json'
+    if in_place:
+        source = Replay(1, 8, directory=directory, save_wait=True)
+        try:
+            source.add(row())
+            source.save()
+        finally:
+            source.workers.shutdown(wait=True)
+        metadata.unlink()
+
+    replay = Replay(1, 8, directory=directory, compression='zlib1', save_wait=True)
+    if not in_place:
+        replay.add(row())
     try:
         def fail_write(path, content):
             with path.open('w') as stream:
@@ -263,11 +275,49 @@ def test_failed_storage_metadata_write_is_retryable(tmp_path, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(type(replay.directory), 'write', fail_write)
             with pytest.raises(OSError, match='injected metadata failure'):
-                replay.save()
+                if in_place:
+                    replay.load(migrate_legacy=True)
+                else:
+                    replay.save()
         assert not metadata.exists()
-        assert not replay.save_complete
+        if in_place:
+            assert not replay.chunks and not replay.saved and len(replay) == 0
+            replay.load(migrate_legacy=True)
+        else:
+            assert not replay.save_complete
         state = replay.save()
         replay.load(state)
-        assert replay.save_complete
+        assert replay.save_complete and len(replay) == 1
+    finally:
+        replay.workers.shutdown(wait=True)
+
+
+@pytest.mark.parametrize('different_name', [False, True])
+def test_external_import_rejects_uuid_already_on_disk(tmp_path, different_name):
+    source, target = tmp_path/'source', tmp_path/'target'
+    writer = Replay(1, 8, directory=source, save_wait=True)
+    try:
+        writer.add(row())
+        writer.save()
+    finally:
+        writer.workers.shutdown(wait=True)
+    source_file, = source.glob('*.npz')
+    target.mkdir()
+    original = target/source_file.name
+    with np.load(source_file, allow_pickle=False) as archive:
+        data = dict(archive)
+    data['reward'][:] = 42
+    if different_name:
+        original = target/('20010101T000000F000000-' + source_file.name.split('-', 1)[1])
+    np.savez_compressed(original, **data)
+    digest = hashlib.sha256(original.read_bytes()).hexdigest()
+    replay = Replay(1, 8, directory=target, save_wait=True)
+    try:
+        with pytest.raises(ValueError, match='UUID'):
+            replay.load(directory=source)
+        assert not replay.chunks
+        replay.save()
+        assert list(target.glob('*.npz')) == [original]
+        assert hashlib.sha256(original.read_bytes()).hexdigest() == digest
     finally:
         replay.workers.shutdown(wait=True)

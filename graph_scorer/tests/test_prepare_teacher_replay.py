@@ -52,17 +52,22 @@ def test_semantic_replay_import_is_explicitly_unsupported():
         _teacher_skill_rows(dict(plan=np.zeros(2,np.int32),candidate_valid=np.ones((2,1),bool)))
 
 
-@pytest.mark.parametrize('module_name', ['prepare_c3_teacher_replay', 'prepare_c3_crossfloor_replay'])
-@pytest.mark.parametrize('mode', ['mixed', 'targeted'])
+@pytest.mark.parametrize('module_name,mode,history_only', [
+    ('prepare_c3_teacher_replay', 'mixed', False),
+    ('prepare_c3_teacher_replay', 'targeted', False),
+    ('prepare_c3_crossfloor_replay', 'mixed', False),
+    ('prepare_c3_crossfloor_replay', 'targeted', False),
+    ('prepare_c3_teacher_replay', 'mixed', True),
+])
 @pytest.mark.parametrize('bc_scale', [0., .5])
 @pytest.mark.parametrize('legacy', [False, True])
-def test_prepare_zlib_fork_roundtrip_and_inventory(tmp_path, module_name, mode, bc_scale, legacy):
+def test_prepare_zlib_fork_roundtrip_and_inventory(tmp_path, module_name, mode, bc_scale, legacy, history_only):
     import importlib
     import json
     from types import SimpleNamespace
     import elements
     from embodied.core.replay import Replay
-    from c3_training_provenance import publish_replay_inventory, verify_replay_inventory
+    from c3_training_provenance import add_replay_row, publish_replay_inventory, verify_replay_inventory
     from evaluate_c3_world_model import file_sha256
     from train_c3_dreamerv3_official import ensure_menu_contract
     from test_prepare_crossfloor_replay import _chunk_arrays
@@ -83,8 +88,18 @@ def test_prepare_zlib_fork_roundtrip_and_inventory(tmp_path, module_name, mode, 
     candidates=np.zeros((3,4,3,12),np.float32); candidates[...,4]=1.
     arrays['candidates']=candidates.reshape(3,-1)
     replay=Replay(1,100,directory=source/'replay',chunksize=4,compression='zlib1',save_wait=True)
-    for index in range(3): replay.add({k:v[index] for k,v in arrays.items()})
-    replay.save(); publish_replay_inventory(source,replay); replay.workers.shutdown(wait=True)
+    reset = dict(scene_id='fixture-scene', episode_seed=6, spawn_center_xyz=[0.,0.,0.],
+                 robot_spawns_xyz={'robot':[0.,0.,0.]})
+    for index in range(3):
+        step = {k:v[index] for k,v in arrays.items()}
+        if history_only:
+            add_replay_row(replay, step, 0, run=source, reset=reset)
+        else:
+            replay.add(step)
+    replay.save()
+    if not history_only:
+        publish_replay_inventory(source,replay)
+    replay.workers.shutdown(wait=True)
     if legacy: (source/'replay'/'replay_storage.json').unlink()
     source_hashes={p.name:file_sha256(p) for p in (source/'replay').glob('*')}
     spec=tmp_path/'spec.json'
@@ -113,9 +128,15 @@ def test_prepare_zlib_fork_roundtrip_and_inventory(tmp_path, module_name, mode, 
     restored=Replay(1,100,directory=output/'replay',compression='zlib1')
     try:
         restored.load()
-        inventory=publish_replay_inventory(output,restored)
-        assert sum(c['rows'] for c in inventory['chunks'])==(6 if mode=='mixed' else 3)
-        verify_replay_inventory(output)
+        inventory_path = output/'replay_inventory.json'
+        if history_only:
+            identities = json.loads((output/'reset_identities.json').read_text())
+            assert sorted(r['episode_seed'] for r in identities['resets']) == [6, 7]
+            assert not inventory_path.exists()
+        else:
+            inventory = json.loads(inventory_path.read_text())
+            assert sum(c['rows'] for c in inventory['chunks'])==(6 if mode=='mixed' else 3)
+            verify_replay_inventory(output)
     finally: restored.workers.shutdown(wait=True)
     assert {p.name:file_sha256(p) for p in (source/'replay').glob('*')}==source_hashes
 
