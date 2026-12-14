@@ -2,6 +2,7 @@
 import argparse
 import gc
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ from embodied.core.replay import Replay
 
 
 def atomic_json(path, data):
-    temporary = path.with_suffix('.tmp')
+    temporary = path.with_suffix(f'.{threading.get_ident()}.tmp')
     temporary.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
     temporary.replace(path)
 
@@ -34,11 +35,79 @@ def resources():
 
 def fingerprint(row):
     digest = hashlib.sha256()
-    for key in sorted(set(row) - {'stepid', 'is_first', 'is_last'}):
+    for key in sorted(set(row) - {'stepid'}):
         value = np.asarray(row[key])
         digest.update(key.encode()); digest.update(value.dtype.str.encode())
         digest.update(str(value.shape).encode()); digest.update(value.tobytes())
     return digest.hexdigest()
+
+
+CAPACITY = 100000
+CHUNK_SIZE = 64
+
+
+def check_block(data, indices, arrays, sampled=False):
+    if data.keys() != arrays.keys():
+        raise ValueError(f'field mismatch: {data.keys() ^ arrays.keys()}')
+    for key, column in arrays.items():
+        if key == 'stepid':  # Replay generates new IDs, checked against add() separately.
+            continue
+        expected = column[indices]
+        if sampled:  # Replay annotates sampled sequences only.
+            if key == 'is_first':
+                expected[0] = True
+            elif key == 'is_last':
+                expected[:-1] |= arrays['is_first'][indices[1:]]
+        value = data[key]
+        if (value.dtype != expected.dtype or value.shape != expected.shape
+                or value.tobytes() != expected.tobytes()):
+            raise ValueError(f'{key} mismatch at source indices {indices}')
+
+
+def check_retained(replay, positions, arrays):
+    # Physical IDs bind each location to its add() ordinal, independent of load order.
+    remaining = positions.copy()
+    checked_bytes = 0
+    for uuid, chunk in replay.chunks.items():
+        if not chunk.length:
+            continue
+        data = chunk.slice(0, chunk.length)
+        ids = data['stepid']
+        if ids.dtype != np.uint8 or ids.shape != (chunk.length, 20):
+            raise ValueError('stepid schema mismatch')
+        indices = []
+        for index, stepid in enumerate(ids):
+            physical = bytes(uuid) + index.to_bytes(4, 'big')
+            if stepid.tobytes() != physical or physical not in remaining:
+                raise ValueError(f'stepid mismatch at {uuid}/{index}')
+            indices.append(remaining.pop(physical) % len(arrays['stepid']))
+        check_block(data, indices, arrays)
+        checked_bytes += sum(v.nbytes for v in data.values())
+    if remaining:
+        raise ValueError(f'{len(remaining)} missing retained stepids')
+    rows = len(positions)
+    return dict(rows=rows, stepids=rows, is_first=rows, is_last=rows,
+                field_values=rows * len(arrays), bytes=checked_bytes)
+
+
+def check_update(replay, positions, arrays):
+    uuid, index = next(iter(replay.items.values()))
+    chunk = replay.chunks[uuid]
+    key = 'dyn/deter' if 'dyn/deter' in arrays else 'reward'
+    stepid = chunk.slice(index, 1, ['stepid'])['stepid']
+    row = positions[stepid.tobytes()] % len(arrays[key])
+    original = arrays[key][row:row + 1]
+    other = next((i for i in range(len(arrays[key]))
+                  if arrays[key][i:i + 1].tobytes() != original.tobytes()), None)
+    if other is None:
+        raise ValueError(f'need distinct source values to check {key} update')
+    for expected in (arrays[key][other:other + 1], original):
+        replay.update({'stepid': stepid[None], key: expected[None]})
+        value = chunk.slice(index, 1, [key])[key]
+        if (value.dtype != expected.dtype or value.shape != expected.shape
+                or value.tobytes() != expected.tobytes()):
+            raise ValueError(f'{key} update failed')
+    return key
 
 
 def run(args):
@@ -48,7 +117,7 @@ def run(args):
     started = time.monotonic()
     state = dict(schema='c3_replay_engineering_state_v1', status='running', pid=os.getpid(), phase='source',
                  source_commit=subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
-                 source_root=str(ROOT), items=args.items, capacity=100000, limits=dict(
+                 source_root=str(ROOT), items=args.items, capacity=CAPACITY, limits=dict(
                      max_rss_bytes=args.max_rss_gib * 2**30, min_available_ram_bytes=args.min_available_gib * 2**30,
                      min_disk_bytes=args.min_disk_gib * 2**30, max_seconds=args.max_seconds))
     state_path = args.output / 'state.json'
@@ -58,7 +127,7 @@ def run(args):
         while not stop.wait(.2):
             current = resources()
             free = os.statvfs(args.output).f_bavail * os.statvfs(args.output).f_frsize
-            reason = ('rss_limit' if current['rss_bytes'] > args.max_rss_gib * 2**30 else
+            reason = ('rss_limit' if current['peak_rss_bytes'] > args.max_rss_gib * 2**30 else
                       'available_ram_reserve' if current['available_ram_bytes'] < args.min_available_gib * 2**30 else
                       'disk_reserve' if free < args.min_disk_gib * 2**30 else
                       'timeout' if time.monotonic() - started > args.max_seconds else None)
@@ -70,42 +139,76 @@ def run(args):
         state.update(phase=name, elapsed_seconds=time.monotonic()-started, resources=resources(), **extra)
         atomic_json(state_path, state)
     try:
-        source_sha = hashlib.sha256(args.rows.read_bytes()).hexdigest()
+        payload = args.rows.read_bytes()
+        source_sha = hashlib.sha256(payload).hexdigest()
         if source_sha != args.expected_sha256: raise ValueError('source row SHA mismatch')
-        with np.load(args.rows, allow_pickle=False) as archive: arrays = {k: archive[k] for k in archive.files}
+        with np.load(io.BytesIO(payload), allow_pickle=False) as archive:
+            arrays = {k: archive[k] for k in archive.files}
+        del payload
         count = len(next(iter(arrays.values())))
         if not count or any(len(v) != count for v in arrays.values()): raise ValueError('source row lengths differ')
+        if (arrays['stepid'].shape != (count, 20) or arrays['stepid'].dtype != np.uint8
+                or any(arrays[k].shape != (count,) or arrays[k].dtype != bool for k in ('is_first', 'is_last'))):
+            raise ValueError('invalid source stepid or boundary flags')
+        for value in arrays.values():
+            value.flags.writeable = False
         sources = [{k: value[i:i+1].reshape(value.shape[1:]) for k, value in arrays.items()} for i in range(count)]
         fingerprints = {fingerprint(row) for row in sources}
         row_bytes = sum(v.nbytes for v in sources[0].values())
         report = dict(schema='c3_replay_compression_profile_v1', scope='repeated_saved_dev_engineering_only',
                       source_rows=str(args.rows), source_sha256=source_sha, source_row_count=count,
-                      source_unique_row_fingerprints=len(fingerprints), source_context_coverage='historical Dev; no native KB reset; not independent',
-                      source_commit=state['source_commit'], source_root=str(ROOT), capacity=100000,
+                      source_unique_row_fingerprints=len(fingerprints),
+                      source_fields={k: dict(dtype=v.dtype.str, shape=list(v.shape[1:])) for k, v in arrays.items()},
+                      source_context_coverage=('apt_5 Dev NSR+KB size1m B1/T4 smoke; repeated'
+                          if source_sha == 'a2c8d7350bef2c3d26b11e98694ba55077f74c7b72c5ffaba3355b5d4472dffb'
+                          else 'repeated saved rows; not independent'),
+                      validated={}, stepid_origin='Replay.add return value and physical UUID/index',
+                      source_commit=state['source_commit'], source_root=str(ROOT), capacity=CAPACITY,
                       requested_items=args.items, sequence_length=32, workers=2, batch=8,
                       row_bytes=row_bytes, nominal_raw_100000_bytes=row_bytes*100000,
                       initial_resources=resources(), limits=state['limits'], timing_seconds={})
-        replay = Replay(32, capacity=100000, chunksize=64, compression='zlib1',
+        replay = Replay(32, capacity=CAPACITY, chunksize=CHUNK_SIZE, compression='zlib1',
                         directory=str(args.output/'replay'), save_wait=True, online=True)
         phase('add'); before = time.monotonic()
         # Two worker tails cost 2*(T-1) extra rows beyond the sequence-start count.
-        total_rows = args.items + 2*31
+        # Overflow by one whole chunk per worker so no evicted partial chunks remain.
+        evict = 2 * CHUNK_SIZE if args.items == CAPACITY else 0
+        total_rows = args.items + 2*31 + evict
+        positions = {}
         for i in range(total_rows):
-            replay.add(sources[i % count], i % 2)
+            stepid = replay.add(sources[i % count], i % 2)
+            if stepid.shape != (20,) or stepid.dtype != np.uint8 or stepid.tobytes() in positions:
+                raise ValueError('invalid or duplicate stepid from Replay.add')
+            positions[stepid.tobytes()] = i
             if i % 2048 == 0: phase('add', added_rows=i+1)
         report['timing_seconds']['add'] = time.monotonic()-before
-        assert len(replay) == args.items, (len(replay), args.items)
+        phase('storage', added_rows=total_rows)
+        if len(replay) != args.items or replay.itemid != args.items + evict:
+            raise ValueError('Replay occupancy or eviction mismatch')
+        report['inserted_rows'] = total_rows
+        report['evicted_starts'] = replay.itemid - len(replay)
+        positions = {key: i for key, i in positions.items() if i >= evict}
         report['items_occupancy'] = len(replay)
         report['retained_rows'] = sum(c.length for c in replay.chunks.values())
         report['storage'] = replay.storage_stats()
         report['after_add_resources'] = resources()
-        phase('sample'); before = time.monotonic()
+        phase('before_save'); before = time.monotonic()
+        report['validated']['before_save'] = check_retained(replay, positions, arrays)
+        report['timing_seconds']['before_save'] = time.monotonic()-before
+        phase('update'); before = time.monotonic()
+        report['update_field'] = check_update(replay, positions, arrays)
+        report['timing_seconds']['update_and_restore'] = time.monotonic()-before
+        phase('sample')
+        before = time.monotonic()
         samples = []
         for _ in range(args.samples):
             batch = replay.sample(8)
             for b in range(8):
-                for t in range(32):
-                    assert fingerprint({k: v[b, t:t+1].reshape(v.shape[2:]) for k, v in batch.items()}) in fingerprints
+                ids = batch['stepid'][b]
+                ordinals = np.array([positions[v.tobytes()] for v in ids])
+                if ids.dtype != np.uint8 or ids.shape != (32, 20) or not np.all(np.diff(ordinals) == 2):
+                    raise ValueError('sample stepid schema or worker order mismatch')
+                check_block({k: v[b] for k, v in batch.items()}, ordinals % count, arrays, sampled=True)
             samples.append(time.monotonic()-before)
             report['sample_array_bytes'] = sum(v.nbytes for v in batch.values())
             report['sample_resources'] = resources()
@@ -120,24 +223,37 @@ def run(args):
         report['timing_seconds']['save'] = time.monotonic()-before
         report['disk_npz_bytes'] = sum(p.stat().st_size for p in (args.output/'replay').glob('*.npz'))
         report['npz_chunks'] = len(list((args.output/'replay').glob('*.npz')))
-        assert report['disk_npz_bytes'] > 0 and report['npz_chunks'] > 0
+        if not replay.save_complete or not report['disk_npz_bytes'] or not report['npz_chunks']:
+            raise ValueError('incomplete Replay save')
         report['after_save_resources'] = resources()
         replay.workers.shutdown(wait=True); del replay; gc.collect()
         phase('load'); before = time.monotonic()
-        replay = Replay(32, capacity=100000, chunksize=64, compression='zlib1', directory=str(args.output/'replay'))
+        replay = Replay(32, capacity=CAPACITY, chunksize=CHUNK_SIZE, compression='zlib1', directory=str(args.output/'replay'))
         replay.load(checkpoint)
         report['timing_seconds']['load'] = time.monotonic()-before
-        assert len(replay) == args.items, (len(replay), args.items)
+        if len(replay) != args.items:
+            raise ValueError('reloaded Replay occupancy mismatch')
+        phase('after_load'); before = time.monotonic()
+        report['validated']['after_load'] = check_retained(replay, positions, arrays)
+        report['timing_seconds']['after_load'] = time.monotonic()-before
         restored = replay._getseq(chunkid, index)
-        for key in reference:
-            assert (reference[key].shape, reference[key].dtype, reference[key].tobytes()) == (restored[key].shape, restored[key].dtype, restored[key].tobytes()), key
+        if reference.keys() != restored.keys():
+            raise ValueError('restored reference fields differ')
+        for key, value in reference.items():
+            other = restored[key]
+            if (value.shape != other.shape or value.dtype != other.dtype
+                    or value.tobytes() != other.tobytes()):
+                raise ValueError(f'restored reference mismatch: {key}')
         report['reloaded_items'] = len(replay)
         report['reloaded_storage'] = replay.storage_stats()
         report['final_resources'] = resources()
         report['storage_config'] = checkpoint
         report['elapsed_seconds'] = time.monotonic()-started
-        report['status'] = 'passed' if args.items==100000 else 'prefix_passed_capacity_pending'
-        report['limitations'] = ['Repeated 9 historical rows are not 100000 unique interactions or a universal high-entropy fit guarantee.',
+        if (report['final_resources']['peak_rss_bytes'] > state['limits']['max_rss_bytes']
+                or report['elapsed_seconds'] > args.max_seconds or not watcher.is_alive()):
+            raise RuntimeError('profile exceeded limits or resource monitor failed')
+        report['status'] = 'passed' if args.items == CAPACITY else 'prefix_passed_capacity_pending'
+        report['limitations'] = [f'Repeating {count} source rows cannot establish unique interactions or universal high-entropy fit.',
                                 'No GPU/model/learner training fit measured; decode adds CPU overhead.',
                                 'Storage accounting is shallow container/object accounting; RSS includes interpreter/allocator/temp buffers.']
         atomic_json(args.output/'report.json', report)
@@ -162,7 +278,7 @@ def main():
     parser.add_argument('--min-disk-gib', type=float, default=50)
     parser.add_argument('--max-seconds', type=int, default=7200)
     args = parser.parse_args()
-    if not 1 <= args.items <= 100000 or args.samples < 1: parser.error('items 1..100000 and positive samples required')
+    if not 1 <= args.items <= CAPACITY or args.samples < 1: parser.error('items 1..100000 and positive samples required')
     run(args)
 
 
