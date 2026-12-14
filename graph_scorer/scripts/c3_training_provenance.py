@@ -140,17 +140,28 @@ def append_reset(run, metadata, stepid):
 def add_replay_row(replay, row, worker, *, run, reset=None):
     if bool(row['is_first']):
         reset = actual_reset(reset)
-    position = replay.current.get(worker)
-    replay.add(row, worker)
+    stepid = replay.add(row, worker)
     if bool(row['is_first']):
-        if position is None:
-            position = (replay.current[worker][0], 0)
-        chunk, index = position
-        append_reset(run, reset, replay.chunks[chunk].data['stepid'][index])
+        append_reset(run, reset, stepid)
+
+
+def copy_replay_inventory(source, output):
+    """Retain proven empty tails while isolated migrations rewrite NPZ hashes."""
+    source, output = Path(source), Path(output)
+    if not (source / 'replay_inventory.json').exists():
+        return
+    verify_replay_inventory(source)
+    inventory = json.loads((source / 'replay_inventory.json').read_text())
+    for row in inventory['chunks']:
+        path = output / 'replay' / row['file']
+        row.update(sha256=sha256(path), bytes=path.stat().st_size)
+    write_json(output / 'replay_inventory.json', inventory)
 
 
 def publish_replay_inventory(run, replay):
     """Publish only after synchronous save; retain previously observed empty tails."""
+    if not replay.save_complete:
+        raise ValueError('Replay inventory requires completed synchronous save')
     run = Path(run).resolve()
     target = run / 'replay_inventory.json'
     old = json.loads(target.read_text()) if target.exists() else None

@@ -34,7 +34,10 @@ def fair_commands(config, output):
         *common,'--actor-type','semantic_set','--action-input','semantic_action_v2','--nsr-enabled',
         '--feasibility-mode',mode,'--logdir',str(Path(output)/mode)] for mode in MODES}
     from train_c3_dreamerv3_official import argument_parser
-    for command in commands.values(): argument_parser().parse_args(command[2:])
+    for command in commands.values():
+        parsed=argument_parser().parse_args(command[2:])
+        if parsed.replay_size!=100000 or parsed.replay_compression!='zlib1':
+            raise ValueError('fair NSR runs require replay-size100000 and replay-compression zlib1')
     spec=json.loads(Path(common[common.index('--worker-spec')+1]).read_text())
     if spec.get('kwargs',{}).get('kb_enabled') or spec.get('kwargs',{}).get('nsr_stress_protocol'):
         raise ValueError('fair comparison requires a common KB-off, non-stress worker spec')

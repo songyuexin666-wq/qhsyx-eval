@@ -1,7 +1,9 @@
+import json
+import sys
 import threading
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial as bind
+from functools import wraps
 
 import elements
 import numpy as np
@@ -11,18 +13,34 @@ from . import limiters
 from . import selectors
 
 
+def locked(method):
+  @wraps(method)
+  def call(self, *args, **kwargs):
+    with self._lock:
+      return method(self, *args, **kwargs)
+  return call
+
+
 class Replay:
 
   def __init__(
       self, length, capacity=None, directory=None, chunksize=1024,
-      online=False, selector=None, save_wait=False, name='unnamed', seed=0):
+      online=False, selector=None, save_wait=False, name='unnamed', seed=0,
+      compression='none', migrate_legacy=False):
 
+    if compression not in ('none', 'zlib1'):
+      raise ValueError(f'Unknown Replay compression: {compression}')
+    self.compression = compression
+    self.migrate_legacy = migrate_legacy
+    # One owner spans sequence resolution, selectors, eviction, and field updates.
+    self._lock = threading.RLock()
+    self._io_slots = threading.BoundedSemaphore(2)
     self.length = length
     self.capacity = capacity
     self.chunksize = chunksize
     self.name = name
 
-    self.sampler = selector or selectors.Uniform(seed)
+    self.sampler = selector if selector is not None else selectors.Uniform(seed)
 
     self.chunks = {}
     self.refs = {}
@@ -46,6 +64,7 @@ class Replay:
       self.directory.mkdir()
       self.workers = ThreadPoolExecutor(16, 'replay_saver')
       self.saved = set()
+      self._save_futures = {}
     else:
       self.directory = None
     self.save_wait = save_wait
@@ -55,10 +74,12 @@ class Replay:
   def __len__(self):
     return len(self.items)
 
+  @locked
   def stats(self):
     ratio = lambda x, y: x / y if y else np.nan
     m = self.metrics
-    chunk_nbytes = sum(x.nbytes for x in list(self.chunks.values()))
+    storage = self.storage_stats()
+    chunk_nbytes = storage['resident_bytes']
     stats = {
         'items': len(self.items),
         'chunks': len(self.chunks),
@@ -69,18 +90,100 @@ class Replay:
         'updates': m['updates'],
         'replay_ratio': ratio(self.length * m['samples'], m['inserts']),
     }
+    stats.update({'storage/' + k: v for k, v in storage.items()})
     for key in self.metrics:
       self.metrics[key] = 0
     return stats
 
+  @locked
+  def storage_stats(self):
+    result = dict(logical_bytes=0, resident_bytes=0, payload_bytes=0,
+                  hot_bytes=0, object_bytes=0, raw_fallback_bytes=0,
+                  decoded_cache_bytes=0)
+    for chunk in self.chunks.values():
+      for key, value in chunk.storage_stats().items():
+        result[key] += value
+    # Shallow numeric/container accounting, separate from measured process RSS.
+    indices = sum(sys.getsizeof(x) for x in (
+        self.chunks, self.refs, self.items, self.fifo, self.current, self.streams))
+    indices += sum(sys.getsizeof(k) + sys.getsizeof(v)
+                   for mapping in (self.refs, self.items) for k, v in mapping.items())
+    indices += sum(sys.getsizeof(v) for v in self.streams.values())
+    result['index_bytes'] = indices
+    result['resident_bytes'] += indices
+    return result
+
+  @property
+  def storage_config(self):
+    return dict(schema='embodied_replay_storage_v1', version=1,
+                compression=self.compression, level=1 if self.compression == 'zlib1' else 0,
+                unit='record_field', hot_keys=['stepid'], disk='ordinary_npz_v1')
+
+  def _validate_storage(self, directory, data=None, migrate_legacy=False):
+    if data is not None and data != self.storage_config:
+      raise ValueError('Replay storage checkpoint settings/version mismatch')
+    metadata = directory / 'replay_storage.json'
+    if metadata.exists():
+      try:
+        stored = json.loads(metadata.read())
+      except Exception as exc:
+        raise ValueError('Invalid Replay storage metadata') from exc
+      if stored != self.storage_config:
+        raise ValueError('Replay storage metadata settings/version mismatch')
+    elif (self.compression != 'none' and list(directory.glob('*.npz'))
+          and not migrate_legacy):
+      raise ValueError('Replay legacy NPZ import requires migrate_legacy=True')
+
+  def _publish_storage(self):
+    metadata = self.directory / 'replay_storage.json'
+    if metadata.exists():  # Already validated, never truncate it on retry.
+      return
+    temporary = self.directory / 'replay_storage.json.tmp'
+    try:
+      temporary.write(json.dumps(self.storage_config, sort_keys=True))
+      temporary.move(metadata)
+    finally:
+      if temporary.exists():
+        temporary.remove()
+
+  def _save_chunk(self, chunk):
+    with self._io_slots:
+      chunk.save(self.directory)
+
+  def _flush_saves(self, wait=False):
+    error = None
+    for uuid, future in list(self._save_futures.items()):
+      if wait or future.done():
+        del self._save_futures[uuid]
+        try:
+          future.result()
+        except Exception as exc:
+          error = error or exc
+        else:
+          self.saved.add(uuid)
+    if error is not None:
+      raise error
+
+  @property
+  @locked
+  def save_complete(self):
+    return bool(self.directory) and not self._save_futures and all(
+        chunk.length == 0 or chunk.uuid in self.saved
+        for chunk in self.chunks.values())
+
+  def _load_chunk(self, filename):
+    with self._io_slots:
+      return chunklib.Chunk.load(filename, error='raise', compression=self.compression)
+
   @elements.timer.section('replay_add')
+  @locked
   def add(self, step, worker=0):
     step = {k: v for k, v in step.items() if not k.startswith('log/')}
     with self.rwlock.reading:
       step = {k: np.asarray(v) for k, v in step.items()}
 
       if worker not in self.current:
-        chunk = chunklib.Chunk(self.chunksize)
+        chunk = chunklib.Chunk(self.chunksize, self.compression)
         with self.refs_lock:
           self.refs[chunk.uuid] = 1
         self.chunks[chunk.uuid] = chunk
@@ -116,17 +219,20 @@ class Replay:
 
       if self.online:
         self.lengths[worker] += 1
+      return step['stepid'].copy()
 
   @elements.timer.section('replay_sample')
   def sample(self, batch, mode='train'):
     message = f'Replay buffer {self.name} is empty'
     limiters.wait(lambda: len(self.sampler), message)
-    seqs, is_online = zip(*[self._sample(mode) for _ in range(batch)])
-    data = self._assemble_batch(seqs, 0, self.length)
-    data = self._annotate_batch(data, is_online, True)
-    return data
+    with self._lock:
+      seqs, is_online = zip(*[self._sample(mode) for _ in range(batch)])
+      data = self._assemble_batch(seqs, 0, self.length)
+      data = self._annotate_batch(data, is_online, True)
+      return data
 
   @elements.timer.section('replay_update')
+  @locked
   def update(self, data):
     stepid = data.pop('stepid')
     priority = data.pop('priority', None)
@@ -195,18 +301,18 @@ class Replay:
     available = chunk.length - index
     if available >= self.length:
       with elements.timer.section('get_slice'):
-        seq = chunk.slice(index, self.length)
+        seq = chunk.slice(index, self.length, keys)
         if not concat:
           seq = {k: [v] for k, v in seq.items()}
         return seq
     else:
       with elements.timer.section('get_compose'):
-        parts = [chunk.slice(index, available)]
+        parts = [chunk.slice(index, available, keys)]
         remaining = self.length - available
         while remaining > 0:
           chunk = self.chunks[chunk.succ]
           used = min(remaining, chunk.length)
-          parts.append(chunk.slice(0, used))
+          parts.append(chunk.slice(0, used, keys))
           remaining -= used
         seq = {k: [p[k] for p in parts] for k in keys or parts[0].keys()}
         if concat:
@@ -292,31 +398,39 @@ class Replay:
     return data
 
   @elements.timer.section('replay_save')
+  @locked
   def save(self):
     if self.directory:
+      self._flush_saves()
+      self._validate_storage(self.directory, migrate_legacy=self.migrate_legacy)
+      self._publish_storage()
       with self.rwlock.writing:
         for worker, (chunkid, _) in self.current.items():
           chunk = self.chunks[chunkid]
           if chunk.length > 0:
             self._complete(chunk, worker)
-        promises = []
         for chunk in self.chunks.values():
-          if chunk.length > 0 and chunk.uuid not in self.saved:
-            self.saved.add(chunk.uuid)
-            promises.append(self.workers.submit(chunk.save, self.directory))
+          if (chunk.length > 0 and chunk.uuid not in self.saved
+              and chunk.uuid not in self._save_futures):
+            self._save_futures[chunk.uuid] = self.workers.submit(self._save_chunk, chunk)
         if self.save_wait:
-          [promise.result() for promise in promises]
-    return None
+          self._flush_saves(wait=True)
+    return self.storage_config
 
   @elements.timer.section('replay_load')
-  def load(self, data=None, directory=None, amount=None):
+  @locked
+  def load(self, data=None, directory=None, amount=None, migrate_legacy=None):
 
+    if self.directory:
+      self._flush_saves(wait=True)
     directory = directory or self.directory
     amount = amount or self.capacity or np.inf
     if not directory:
       return
     revsorted = lambda x: list(reversed(sorted(list(x))))
     directory = elements.Path(directory)
+    migrate_legacy = self.migrate_legacy if migrate_legacy is None else migrate_legacy
+    self._validate_storage(directory, data, migrate_legacy)
     names_loaded = revsorted(x.filename for x in list(self.chunks.values()))
     names_ondisk = revsorted(x.name for x in directory.glob('*.npz'))
     names_ondisk = [x for x in names_ondisk if x not in names_loaded]
@@ -333,11 +447,10 @@ class Replay:
       if total >= amount:
         break
 
-    load = bind(chunklib.Chunk.load, error='none')
     filenames = [directory / x for x in names_ondisk[:numchunks]]
 
     with ThreadPoolExecutor(16, 'replay_loader') as pool:
-      chunks = [x for x in pool.map(load, filenames) if x]
+      chunks = [x for x in pool.map(self._load_chunk, filenames) if x]
 
     # We need to recompute the number of items per chunk now because some
     # chunks may be corrupted and thus not available.
@@ -345,7 +458,11 @@ class Replay:
     numitems = self._numitems(chunks)
 
     with self.rwlock.writing:
-      self.saved.update([chunk.uuid for chunk in chunks])
+      if directory == self.directory:
+        self.saved.update([chunk.uuid for chunk in chunks])
+      else:
+        for chunk in chunks:
+          chunk.saved = False
       with self.refs_lock:
         for chunk in chunks:
           self.chunks[chunk.uuid] = chunk
@@ -358,9 +475,13 @@ class Replay:
           for index in range(amount):
             self._insert(chunk.uuid, index)
 
+    # An explicitly validated in-place legacy import can now save normally.
+    if migrate_legacy and directory == self.directory:
+      self._publish_storage()
+
   @elements.timer.section('complete_chunk')
   def _complete(self, chunk, worker):
-    succ = chunklib.Chunk(self.chunksize)
+    succ = chunklib.Chunk(self.chunksize, self.compression)
     with self.refs_lock:
       self.refs[chunk.uuid] -= 1
       self.refs[succ.uuid] = 2

@@ -510,6 +510,22 @@ TEACHER_EVENT_ORDER = (
     'OTHER')
 
 
+def _chunk_keys(chunk):
+    return chunk.keys() if hasattr(chunk, 'keys') else (chunk.data or {}).keys()
+
+
+def _chunk_slice(chunk, index, length, keys):
+    if hasattr(chunk, 'slice'):
+        return chunk.slice(index, length, keys)
+    return {k: chunk.data[k][index:index + length].copy() for k in keys}
+
+
+def _teacher_event_row(chunk, index):
+    keys = {'teacher_mask', 'is_last', 'plan', 'candidate_valid',
+            'candidate_semantics', 'candidatevalid', 'candidates', 'graphnodes'}
+    return _chunk_slice(chunk, index, 1, keys.intersection(_chunk_keys(chunk)))
+
+
 class TeacherSequenceSelector:
     """Stratify teacher sequences by rare event, then mix with ordinary replay."""
     def __init__(self, replay, teacher_fraction, replay_context=0, seed=0):
@@ -625,7 +641,8 @@ class TeacherSequenceSelector:
             chunk, index = resolved[offset]
             if chunk is None:
                 continue
-            data = chunk.data
+            data = _teacher_event_row(chunk, index)
+            index = 0
             if 'teacher_mask' not in data:
                 continue
             if not bool(data['teacher_mask'][index]):
@@ -639,13 +656,13 @@ class TeacherSequenceSelector:
                 next_chunk, next_index = resolved[offset + 1]
                 if (next_chunk is not None
                         and self._floor_changed(
-                            data, index, next_chunk.data, next_index)):
+                            data, index, _teacher_event_row(next_chunk, next_index), 0)):
                     events.add('FLOOR_TRANSITION')
             if offset:
                 previous_chunk, previous_index = resolved[offset - 1]
                 if (previous_chunk is not None and 'GOTO' in actions
                         and 'OPEN' in self._plan_events(
-                            previous_chunk.data, previous_index)):
+                            _teacher_event_row(previous_chunk, previous_index), 0)):
                     events.add('ENTER_BEHIND_DOOR')
         if usable and not events:
             events.add('OTHER')
@@ -865,13 +882,13 @@ def resolve_teacher_controls(sampling, scale, minimum=0, fraction=.5, *, actor_t
 
 def teacher_mask_required(replay, required):
     """Keep the persisted Replay schema even after both controls turn off."""
-    present = [bool('teacher_mask' in chunk.data) for chunk in replay.chunks.values()
-               if chunk.data and chunk.length]
+    present = [bool('teacher_mask' in _chunk_keys(chunk)) for chunk in replay.chunks.values()
+               if _chunk_keys(chunk) and chunk.length]
     if any(present):
         import numpy as np
         for chunk in replay.chunks.values():
-            if chunk.data and chunk.length and 'teacher_mask' in chunk.data:
-                mask = np.asarray(chunk.data['teacher_mask'][:chunk.length])
+            if _chunk_keys(chunk) and chunk.length and 'teacher_mask' in _chunk_keys(chunk):
+                mask = np.asarray(_chunk_slice(chunk, 0, chunk.length, ['teacher_mask'])['teacher_mask'])
                 if mask.dtype != np.bool_ or mask.shape != (chunk.length,):
                     raise RuntimeError('Replay teacher_mask must be one scalar bool per transition')
     if any(present) and not all(present):
@@ -925,27 +942,28 @@ def validate_teacher_replay_schema(replay, enabled):
     import numpy as np
     chunks = rows = teacher_rows = teacher_actionable = teacher_terminal = 0
     for chunk in replay.chunks.values():
-        if not chunk.data or not chunk.length:
+        if not _chunk_keys(chunk) or not chunk.length:
             continue
         chunks += 1
         rows += int(chunk.length)
-        if 'teacher_mask' not in chunk.data:
+        if 'teacher_mask' not in _chunk_keys(chunk):
             raise RuntimeError(
                 'teacher BC is enabled but restored Replay has a chunk without '
                 'teacher_mask; rebuild the Replay from source data')
-        mask = np.asarray(chunk.data['teacher_mask'][:chunk.length])
+        mask = np.asarray(_chunk_slice(chunk, 0, chunk.length, ['teacher_mask'])['teacher_mask'])
         if mask.shape != (chunk.length,) or mask.dtype != np.bool_:
             raise RuntimeError(
                 'Replay teacher_mask must be one scalar bool per transition')
-        valid_key='candidate_valid' if 'candidate_valid' in chunk.data else 'candidatevalid'
+        valid_key='candidate_valid' if 'candidate_valid' in _chunk_keys(chunk) else 'candidatevalid'
         required = ('is_last', 'plan', valid_key)
-        missing = [key for key in required if key not in chunk.data]
+        missing = [key for key in required if key not in _chunk_keys(chunk)]
         if missing:
             raise RuntimeError(
                 f'teacher Replay chunk is missing alignment fields: {missing}')
-        is_last = np.asarray(chunk.data['is_last'][:chunk.length])
-        plan = np.asarray(chunk.data['plan'][:chunk.length])
-        valid = np.asarray(chunk.data[valid_key][:chunk.length])
+        fields = _chunk_slice(chunk, 0, chunk.length, required)
+        is_last = fields['is_last']
+        plan = fields['plan']
+        valid = fields[valid_key]
         if is_last.shape != (chunk.length,) or plan.shape != (chunk.length,):
             raise RuntimeError(
                 'teacher Replay boundary flags and plans must be scalar per row')
@@ -1298,6 +1316,8 @@ def train(args):
     config = config.update(logdir=str(logdir), batch_size=args.batch_size,
         batch_length=args.batch_length, report_length=args.batch_length,
         **{'replay.size': args.replay_size, 'replay.chunksize': 64,
+           'replay.compression': args.replay_compression,
+           'replay.migrate_legacy': args.replay_migrate_legacy,
            'jax.platform': args.platform, 'jax.prealloc': False,
            # The pinned upstream enables a 20-update CUPTI trace at update 100
            # by default. On the HPC CUDA stack this floods the log, stalls the
@@ -1353,6 +1373,11 @@ def train(args):
                     prefill_steps=args.prefill_steps,
                     min_new_updates=args.min_new_updates,
                     replay_length=replay_length,
+                    replay_storage=dict(compression=args.replay_compression,
+                        version=1, level=1 if args.replay_compression=='zlib1' else 0,
+                        unit='record_field', hot_keys=['stepid'], disk='ordinary_npz_v1',
+                        capacity=args.replay_size, chunksize=64,
+                        migrate_legacy=args.replay_migrate_legacy),
                     required_replay_items=required_replay_items,
                     scene_curriculum=dict(total=len(scheduled_scene_ids),
                         unique=len(set(scheduled_scene_ids)),ids=scheduled_scene_ids,
@@ -1835,6 +1860,9 @@ def argument_parser():
     p.add_argument('--imag-last', type=int, default=8,
                    help='number of latest posterior states used as imagination starts; 0 uses all')
     p.add_argument('--replay-size', type=int, default=100000)
+    p.add_argument('--replay-compression', choices=('none', 'zlib1'), default='zlib1')
+    p.add_argument('--replay-migrate-legacy', action='store_true',
+                   help='explicitly import ordinary legacy NPZ without storage metadata')
     p.add_argument('--train-ratio', type=float)
     p.add_argument('--train-every', type=int, help=argparse.SUPPRESS)
     p.add_argument('--prefill-steps', type=int, default=256)

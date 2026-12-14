@@ -18,7 +18,7 @@ import numpy as np
 from evaluate_c3_world_model import file_sha256
 from train_c3_dreamerv3_official import _scene_pool
 from c3_training_provenance import (add_replay_row, actual_reset, publish_reset_identities,
-                                    verify_replay_inventory, write_json)
+                                    copy_replay_inventory, publish_replay_inventory)
 
 
 TEACHER_MASK = 'teacher_mask'
@@ -148,6 +148,9 @@ def _migrate_source_replay(source, output):
     if not chunks:
         raise ValueError('source Replay is missing')
     output.mkdir(parents=True)
+    metadata = source / 'replay_storage.json'
+    if metadata.exists():
+        shutil.copy2(metadata, output / metadata.name)
     expected_fields = None
     expected_schema = None
     rows = actionable = terminal = 0
@@ -404,22 +407,17 @@ def prepare(args):
                          terminal_or_padding_rows=0,
                          original_fields=sorted(schema), schema=schema)
         source_filenames = set()
-    if args.mode == 'mixed' and (source / 'replay_inventory.json').exists():
-        verify_replay_inventory(source)
-        inventory = json.loads((source / 'replay_inventory.json').read_text())
-        # Migration only adds false teacher masks to the copied source chunks;
-        # retain their proven empty-tail identities across the new stream.
-        for row in inventory['chunks']:
-            path = output / 'replay' / row['file']
-            row.update(sha256=file_sha256(path), bytes=path.stat().st_size)
-        write_json(output / 'replay_inventory.json', inventory)
+    if args.mode == 'mixed':
+        copy_replay_inventory(source, output)
     source_config = elements.Config.load(str(source / 'config.yaml'))
     config = _fork_config(
         source_config, output, args.teacher_bc_scale, elements.Config)
     config.save(str(output / 'config.yaml'))
     replay = make_replay(config, 'replay')
     replay.save_wait = True
-    replay.load()
+    # This isolated fork is the explicit legacy-import boundary; existing
+    # metadata, when present, is still validated by Replay.
+    replay.load(migrate_legacy=True)
     before = len(replay)
     expected_schema = migration['schema']
     unique_rows = 0
@@ -451,6 +449,8 @@ def prepare(args):
             unique_terminal_or_padding_rows += episode_audit[
                 'terminal_or_padding_rows']
     replay.save()
+    if args.mode != 'mixed' or (source / 'replay_inventory.json').exists():
+        publish_replay_inventory(output, replay)
     replay.workers.shutdown(wait=True)
     after = len(replay)
     if after <= before or after - before < added - replay.length:
