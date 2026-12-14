@@ -1,0 +1,14 @@
+{
+  "kb": true,
+  "critic": true,
+  "filter_bc": true,
+  "filter_margin": 0.0,
+  "soft_targets": true,
+  "anneal_updates": 20,
+  "graph_rank": 32,
+  "horizon": 3,
+  "tau": 0.5,
+  "risk_weight": 1.0,
+  "lambda_res": 0.5,
+  "failure_gain": 2.0
+}

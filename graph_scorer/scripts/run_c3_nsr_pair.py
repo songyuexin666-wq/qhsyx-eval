@@ -35,7 +35,9 @@ def condition_rows(record,actor):
         for r,robot in enumerate(record.audit['robot_ids']):
             if robot==actor: continue
             for ch,channel in enumerate(CHANNELS):
-                if record.arrays['entity_feasibility_known'][e,r,skill,ch]:
+                if all(record.arrays[k][e,r,skill,ch] for k in (
+                        'entity_feasibility_known','entity_feasibility_applicable',
+                        'entity_feasibility_applicability_known')):
                     result[f'{robot}/{c["key"]}/{c["skill"]}/{channel}']=int(record.arrays['entity_feasibility'][e,r,skill,ch])
     return result
 
@@ -43,6 +45,10 @@ def condition_rows(record,actor):
 def run_pair(config,output,worker_factory=WorkerEnv):
     required={'schema','protocol_id','scope','worker_spec','worker_python','worker_timeout',
               'prefix_actions','actions','window','followup_seed','actor_robot'}
+    if 'suite_c' in config:
+        required.add('suite_c')
+        if config['suite_c'] not in ('split_floor','tool_return'):
+            raise ValueError('unknown counterfactual case')
     if set(config)!=required or config['schema']!='c3_nsr_pair_protocol_v1':
         raise ValueError('complete explicit paired protocol required')
     if config['scope'] not in ('dev_engineering_smoke','formal_independent') or not config['protocol_id'].startswith('nsr-pair-'):
@@ -74,6 +80,10 @@ def run_pair(config,output,worker_factory=WorkerEnv):
                 if bool(obs['is_last']): raise ValueError('paired episode ended before intervention')
             origin=len(config['prefix_actions']);origin_hash=observation_sha256(obs,spaces)
             origin_record=read_record(Path(worker.worker_info['nsr_directory'])/f'frame_{origin:06d}.npz')
+            if config.get('suite_c'):
+                # Both physical choices must exist at the fork in BOTH workers.
+                for action_id in config['actions'].values():
+                    select_identity(worker.worker_info['nsr_directory'],origin,action_id)
             trajectory=[];rewards=[]
             for offset in range(config['window']):
                 step=origin+offset
@@ -110,10 +120,18 @@ def run_pair(config,output,worker_factory=WorkerEnv):
     for step,(left,right) in enumerate(zip(a['teammate_trajectory'],b['teammate_trajectory']),1):
         origin_keys=set(a['origin_teammate_conditions'])
         shared=origin_keys & set(left) & set(right)
-        matched.append(dict(step=step,matched_count=len(shared),deltas={k:right[k]-left[k] for k in sorted(shared)}))
+        unlocked=[k for k in sorted(shared) if a['origin_teammate_conditions'][k]==0
+                  and left[k]==0 and right[k]==1]
+        reversed_unlocks=[k for k in sorted(shared) if a['origin_teammate_conditions'][k]==0
+                          and left[k]==1 and right[k]==0]
+        matched.append(dict(step=step,matched_count=len(shared),unlocks=unlocked,
+                            lost_unlocks=reversed_unlocks,deltas={k:right[k]-left[k] for k in sorted(shared)}))
     report=dict(schema='c3_nsr_physical_pair_report_v1',protocol=config,protocol_sha256=sha256_hex(config),
         worker_spec_sha256=spec_sha,scene_sha256=scene_sha,arms=arms,matched=matched,
         status='available' if any(r['matched_count'] for r in matched) else 'unavailable_no_matched_teammate_conditions',
+        return_delta=sum(b['rewards'])-sum(a['rewards']),
+        distinct_unlocks=len({k for row in matched for k in row['unlocks']}),
+        distinct_lost_unlocks=len({k for row in matched for k in row['lost_unlocks']}),
         task_delta=b['task_complete']-a['task_complete'],requested_window=config['window'],
         unmatched_or_terminated_steps=config['window']-len(matched),
         causal_scope='fixed observed action intervention; common observation-only continuation')
@@ -121,7 +139,58 @@ def run_pair(config,output,worker_factory=WorkerEnv):
     return report
 
 
+def run_suite_c(config, output, worker_factory=WorkerEnv):
+    """Run predeclared physical forks, retaining missing comparisons explicitly."""
+    from graph_scorer.c3.planning.feasibility_contract import require_sha256
+    if (set(config)!={'schema','scope','cases'} or config['schema']!='c3_suite_c_v1'
+            or config['scope'] not in ('dev_engineering_smoke','formal_independent')
+            or {c['kind'] for c in config['cases']}!={'split_floor','tool_return'}):
+        raise ValueError('Suite-C requires both task families and explicit scope')
+    seen=set()
+    for case in config['cases']:
+        pair=case['pair']
+        if (pair['scope']!=config['scope'] or pair['protocol_id'] in seen
+                or pair.get('suite_c')!=case['kind']):
+            raise ValueError('Suite-C pair identity mismatch')
+        seen.add(pair['protocol_id'])
+        for identity in [*pair['prefix_actions'],*pair['actions'].values()]:
+            require_sha256(identity)
+        spec=json.loads(Path(pair['worker_spec']).read_text())
+        args=spec['kwargs']
+        if (file_sha256(pair['worker_spec'])!=case['worker_sha256']
+                or file_sha256(args['scene'])!=case['scene_sha256']
+                or not args.get('taskir') or sha256_hex(args['taskir'])!=case['task_sha256']
+                or type(args.get('seed')) is not int or args['seed']<0):
+            raise ValueError('Suite-C needs fixed worker/scene/task hashes and reset seed')
+    output=Path(output)
+    output.mkdir(parents=True,exist_ok=False)
+    results=[]
+    for index,case in enumerate(config['cases']):
+        directory=output/f'pair_{index:04d}'
+        result=run_pair(case['pair'],directory,worker_factory)
+        if (result['scene_sha256']!=case['scene_sha256']
+                or result['worker_spec_sha256']!=case['worker_sha256']):
+            raise ValueError('Suite-C input changed')
+        results.append(dict(kind=case['kind'],protocol_id=case['pair']['protocol_id'],
+            report=str(directory/'report.json'),sha256=file_sha256(directory/'report.json'),
+            **{k:result[k] for k in ('status','distinct_unlocks','distinct_lost_unlocks',
+                                     'unmatched_or_terminated_steps','return_delta','task_delta')}))
+    summary={}
+    for kind in ('split_floor','tool_return'):
+        rows=[r for r in results if r['kind']==kind]
+        eligible=[r for r in rows if r['status']=='available']
+        summary[kind]=dict(total=len(rows),matched=len(eligible),
+            with_unlock=sum(r['distinct_unlocks']>0 for r in eligible),
+            mean_task_delta=float(np.mean([r['task_delta'] for r in rows])),
+            mean_return_delta=float(np.mean([r['return_delta'] for r in rows])))
+    report=dict(schema='c3_suite_c_report_v1',config_sha256=sha256_hex(config),
+                scope=config['scope'],summary=summary,cases=results)
+    (output/'report.json').write_text(json.dumps(report,allow_nan=False,indent=2)+'\n')
+    return report
+
+
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--config',type=Path,required=True)
     p.add_argument('--output',type=Path,required=True);args=p.parse_args()
-    run_pair(json.loads(args.config.read_text()),args.output)
+    cfg=json.loads(args.config.read_text())
+    (run_suite_c if cfg['schema']=='c3_suite_c_v1' else run_pair)(cfg,args.output)

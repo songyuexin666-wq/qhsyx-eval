@@ -1,6 +1,6 @@
 """Numeric-only cooperation summaries and bounded legal candidate selection."""
 import jax.numpy as jnp
-from c3_semantic_set import semantic_argmax
+from c3_semantic_set import semantic_argmax, descriptor_tiebreak
 
 COOPERATION_SCHEMA = 'robot_condition_critic_summary_v2'
 SUMMARY_WIDTH = 33  # R3 x (pass C3, blocked C3, unknown C3, interaction, coverage).
@@ -52,6 +52,7 @@ def legal_shortlist(logits, obs):
     valid=jnp.asarray(obs['candidate_valid'],bool)
     semantic=obs['candidate_semantics'][...,:10]
     interaction=jnp.any(semantic[...,4:9]>.5,axis=(-1,-2)) & valid
+    keys=descriptor_tiebreak(obs)
     remaining=valid
     slots=[]; masks=[]
     ambiguous=jnp.zeros(valid.shape[:-1],bool)
@@ -60,8 +61,25 @@ def legal_shortlist(logits, obs):
         # Fewer than four interactions: fill remaining capacity from all legal.
         eligible=jnp.where(jnp.any(eligible,-1,keepdims=True),eligible,remaining)
         available=jnp.any(eligible,-1)
-        slot,tied=semantic_argmax(logits,dict(obs,candidate_valid=eligible))
+        slot,tied=semantic_argmax(logits,dict(obs,candidate_valid=eligible),keys)
         ambiguous=ambiguous | (available & tied)
         slots.append(slot);masks.append(available)
         remaining=remaining & ~(jnp.arange(valid.shape[-1])==slot[...,None])
     return jnp.stack(slots,-1),jnp.stack(masks,-1),ambiguous
+
+def threshold_templates(pool, result, obs, tau):
+    """Rebuild from structural validity, so tau can move below as well as above .5."""
+    structural=obs['nsr_template_candidate_valid']
+    hold=obs['nsr_template_hold'] & structural
+    valid=structural & (result['rule_prob']>=tau)
+    empty=~jnp.any(valid & ~hold,-1)
+    return (dict(pool,candidate_valid=jnp.where(empty[...,None],hold,valid)),
+            dict(result,empty_mask=empty,fallback_hold=empty))
+
+
+def risk_adjusted_return(returns, slots, scores, risk_weight):
+    """Include first-step execution risk once in J, independent of future discounts."""
+    if 'execution_probability' not in scores or risk_weight==0:
+        return returns
+    prob=jnp.take_along_axis(scores['execution_probability'],slots,-1)
+    return returns + risk_weight*jnp.log(jnp.clip(prob,1e-8,1.))

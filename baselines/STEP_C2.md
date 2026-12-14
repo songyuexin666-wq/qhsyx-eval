@@ -1,0 +1,59 @@
+# 玥鑫的 Step C2 本地实现与 Dev 验收
+
+依据 12 月 14 日重分配方案。当前分支已包含主干 ff36576 和个人 bb57bdf。只使用 Dev。本文给出起始配置，训练预算、阈值和损失权重都尚未通过真实场景选优。新代码改变了模型运行时来源摘要，旧 checkpoint 仍须通过主线绑定校验，不能靠重写摘要强行复用。
+
+## 从观测到一次决策
+
+1. 环境先给当前可执行联合候选和语义描述。图编码器和 RSSM 从历史动作、当前观测得到团队隐状态。Actor 给候选打分，候选的槽号只负责执行时回查。
+2. Layer 2 预测条件张量，末四维为实体、机器人、技能和三个条件。生产配置是 [128,3,10,3]。Layer 3 根据技能和适用性计算规则概率。动态知识库按已收到的真实执行回执维护每个目标、机器人类型、技能的可靠度，回合间清空。预测结果不能写成事实。
+3. Layer 4 把可行性摘要提供给 Critic。M3 在合法菜单内先保留最多 4 个交互动作，再填到 8 个，用同一世界模型批量推演。最后只执行首动作，下一轮根据新观测重新选。
+4. 训练同时使用环境轨迹和带标记的教师数据。BC 只作用于对齐且非终止的教师动作，梯度更新 Actor。低秩重建仍保留图节点、图掩码和帧龄的损失。没有改 Layer 2、环境奖励、硬规则和 Replay 引擎。
+
+## 四个实测问题
+
+| 模块 | 原问题 | 当前处理与对照 |
+|---|---|---|
+| M4a | 纯导航按交互掩码和前沿数量分组，不同目的地拿到相同权重。优势过滤在 Actor 并列时依赖槽号 | 逐机器人比对技能与映射实体，无法确认时导航退回硬目标。教师动作至少保留 80% 概率。交互允许相同任务不同支援动作，对同一目标技能更换执行者仅给予少量平滑。并列时与最高的并列 Q 比较。按 optimizer update 退火，另记导航保留率的分子分母和教师概率质量 |
+| M4b | 单层窄解码器仍直接投影到完整图节点，输出矩阵大 | 可选低秩分解，宽度 U、输出 D、秩 r 时将 UD 个核权重改为 Ur+rD。graph_rank 为 0 时不分解。capacity.json 分列解码器参数与全模型参数，均给出 18M 检查 |
+| 消融 B | 正残差可能覆盖连续失败证据。旧统计只知道尝试次数 | 可选 failure_gain 限制决策时的乐观修正，保留原后验与原校准概率。对第 2 和第 3 次注入失败分别记录第一个同时存在故障动作与预注册替代动作的决策。只有实际选中不含故障控制的替代动作才算成功 |
+| M3 | 旧最终排序只看回报与尾值，可能丢掉第一步风险。每次挑选重复计算描述符 | 保留首步执行风险，缓存物理平局键。H 为 0 时走 Actor。仅在想象模板上应用阈值，实际动作依然受可执行菜单约束 |
+| Suite-C | 单个分叉缺少两类场景汇总，正差值可能只是防止队友原有能力丢失 | 固定场景、任务、种子和前缀。两个分支都必须有两个规定动作，且仅指定机器人改变控制。按队友匹配已知且适用的条件，仅将起点为 0、对照为 0、干预为 1 计为新增解锁，同时统计反向损失、无法匹配及提前终止 |
+
+有 KB 时，先计算校准概率 sigmoid(logit(κ)+λ_res·residual)。failure_gain 大于零时，决策用概率最多为 min(1,2·κ_min)^failure_gain，其中 κ_min 取有效控制中的最低值，避免把多机器人联合概率自然变小误判为连续失败。再乘规则概率得到首步执行概率 p。排序使用 J = 预测折扣奖励和 + 累积折扣 × 末端价值 + risk_weight × log(max(p,1e-8))。风险权重为零可恢复原回报排序。该项是待验证的风险偏好，可能与奖励中的失败惩罚重复，必须单独对照。
+
+## 本地与 Dev 操作
+
+仓库根目录、项目 Python 环境，先执行以下命令。plan 只生成命令，不连接服务器或启动训练。
+
+```bash
+bash Coding/start_session.sh "Step C2 Dev 检查"
+export PYTHONPATH="$PWD/graph_scorer:$PWD/graph_scorer/scripts:$PWD/third_party/dreamerv3"
+python -m pytest -q baselines/tests/test_c2_dev.py graph_scorer/tests/test_yuexin_c2.py
+python baselines/run_yuexin_experiment.py plan --phase smoke --method lift_nsr \
+  --worker-spec "$DEV_TRAIN_SPEC" --teacher "$DEV_KB_TEACHER" --teacher-pool "$TRAIN_POOL" \
+  --full-config baselines/c2_dev.json --dev-decoder-units 128 --dev-profile --steps 2000
+```
+
+真实运行前核实硬件与磁盘，使用统一入口 check 和 run 登记。示例的 20 次退火为短跑检查值，长训练需按实际更新预算调整。先做无 BC、硬标签固定 BC、仅软目标、软目标加过滤及退火四组。无 BC 去掉教师参数并关闭过滤、软目标和退火。其余组匹配教师池、seed、预算与场景。用明确的 cups 任务变体 ID 核查完成率、碰撞与回报。
+
+解码器对照要保留相同的教师与计划设置，分别设宽度 0 秩 0、宽度 128 秩 0、宽度 128 秩 32，全部开启 --dev-profile。去掉首次预热后，比较设备同步的更新中位耗时，同步开销计入两组。报告另列采集加训练总耗时。CPU 数据不能触发 GPU 提速结论。
+
+```bash
+python baselines/c2_dev_report.py decoder "$DENSE_RUN" "$LIGHT_RUN" --output "$OUT/decoder.json"
+python baselines/c2_dev_report.py cups "$CONTROL_EVAL" "$BC_EVAL" --cups-variant "$CUPS_ID" --output "$OUT/cups.json"
+for H in 0 1 3 5
+do
+  python baselines/run_yuexin_experiment.py plan --method lift_nsr --stage eval --seed "$SEED" \
+    --checkpoint "$AGENT" --worker-spec "$DEV_TRAIN_SPEC" --eval-spec "$DEV_EVAL_SPEC" \
+    --holdout "$DEV_DATA" --dev-horizon "$H" --dev-tau 0.5
+done
+python baselines/c2_dev_report.py pareto "$E0" "$E1" "$E3" "$E5" --output "$OUT/pareto.json"
+```
+
+报告参数是每次 run 的目录。每组 H 必须绑定同一 checkpoint 和同序回合。延迟是同步计时、去掉首次编译后的闭环 p95 与 H=0 的 p95 之差。不同策略可能走不同路径，不能解读为同状态下的纯算子耗时。至少 20 个预热后样本且 CUDA 时才检查增量是否小于 20 ms。切换 τ 后重新跑一组，H=1 没有后续模板选择。
+
+## 消融 B 与 Suite-C
+
+使用独立 Dev 压力数据。主线 c3_nsr_stress_v1 需预注册固定 robot_id、target_id、skill、scene_sha256、seed、故障概率、window、rule_mask 和 alternatives 物理动作 ID。用 c3_nsr_experiments.py stress 先生成 stress-worker.json，再按此配置采集独立压力集并绑定模型。另建运行目录用相同配置执行 --execute。三臂共用 checkpoint 和输入，evaluation_args 用 --action-selection greedy，--max-segments 与 window 一致，调整 --dev-plan-horizon、--dev-failure-gain、--dev-lambda-res。静态组去除经验，动态组关闭残差，第三组保留两者。stress-summary 同时给出可比决策条件下的避坑率、全回合保守比例和任务完成率。以全回合避坑率达到 90% 且高于静态组判定，未触发、无替代和提前结束不算避坑成功。
+
+Suite-C 使用 `python graph_scorer/scripts/run_c3_nsr_pair.py --config "$PAIR_CONFIG" --output "$OUT/suite_c"`。顶层 schema 为 c3_suite_c_v1，scope 为 dev_engineering_smoke，cases 至少包含 split_floor 和 tool_return 各一项。每项指定 kind、worker_sha256、scene_sha256、task_sha256 和 pair。前两项摘要取文件字节，任务摘要用主线 sha256_hex 计算 worker_spec.kwargs.taskir。pair 沿用 c3_nsr_pair_protocol_v1，增加 suite_c 等于 kind，填写唯一 nsr-pair- 开头的 protocol_id、scope、worker_spec、worker_python、worker_timeout、prefix_actions、actions、window、followup_seed 和 actor_robot。actions 内 baseline 和 intervention 必须填两个不同的物理动作摘要。场景真实语义和动作需由 Dev 任务清单指定，不能用槽位号或伪造目标代替。该协议验证同观测分叉，无法单凭观测哈希证明所有模拟器隐藏状态相同。

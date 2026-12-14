@@ -73,3 +73,52 @@ def policy_inputs(observation,protocol,arm):
         result['kb_reliability'][...,0]=1
         result['kb_reliability'][...,1:]=0
     return result
+
+
+def recovery(protocol, decisions, events):
+    """Measure substitution only where the same failed control remains an option."""
+    validate_protocol(protocol)
+    if len(decisions)>protocol['window']:
+        raise ValueError('decisions exceed the measurement window')
+    faults = set()
+    for row in events:
+        t = row['segment']
+        if (not 0 <= t < len(decisions) or not decisions[t]['attempt']
+                or (row['robot_id'],row['skill'],row['target_id']) !=
+                   (protocol['robot_id'],protocol['skill'],protocol['target_id'])):
+            raise ValueError('stress feedback not aligned to decision')
+        if row['injected']:
+            if t in faults:
+                raise ValueError('duplicate failure at the same decision')
+            faults.add(t)
+    result = {}
+    for n in (2,3):
+        count = 0
+        status = 'insufficient_failures'
+        at = None
+        for t, decision in enumerate(decisions):
+            if count >= n:
+                status = 'no_comparable_choice'
+                if decision['target_available'] and decision['alternative_available']:
+                    status = 'avoided' if decision['alternative_chosen'] else 'not_avoided'
+                    at = t
+                    break
+            count += int(t in faults)
+            if count == n:
+                status = 'no_comparable_choice'
+        result[str(n)] = dict(status=status, decision=at, avoided=status=='avoided',
+                              eligible=at is not None)
+    return result
+
+
+def choice_record(protocol, menu, slot):
+    from c3_nsr_diagnostics import action_identity
+    def risky(plan):
+        return any((c.robot_id,c.arm.value,c.target_id)==
+                   (protocol['robot_id'],protocol['skill'],protocol['target_id']) for c in plan.controls)
+    targets = [risky(plan) for plan in menu]
+    alternatives = [not risk and action_identity(plan) in protocol['alternatives']
+                    for risk,plan in zip(targets,menu)]
+    return dict(attempt=targets[slot],target_available=any(targets),
+                alternative_available=any(alternatives),alternative_chosen=alternatives[slot],
+                action_id=action_identity(menu[slot]))

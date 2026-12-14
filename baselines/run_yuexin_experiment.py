@@ -69,6 +69,8 @@ def request_from_args(args: argparse.Namespace) -> ExperimentRequest:
         checkpoint=args.checkpoint,
         checkpoint_sha256=args.checkpoint_sha256,
         m1_variant=args.m1_variant,
+        dev_decoder_units=args.dev_decoder_units, dev_profile=args.dev_profile,
+        dev_horizon=args.dev_horizon, dev_tau=args.dev_tau,
     )
 
 
@@ -95,6 +97,10 @@ def add_plan_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--protocol-sha256")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--checkpoint-sha256")
+    parser.add_argument("--dev-decoder-units",type=int)
+    parser.add_argument("--dev-profile",action="store_true")
+    parser.add_argument("--dev-horizon",type=int,choices=(0,1,3,5))
+    parser.add_argument("--dev-tau",type=float,default=.5)
     parser.add_argument("--m1-variant", choices=("semantic", "slot_ablation"), default="semantic")
 
 

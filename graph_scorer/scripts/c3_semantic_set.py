@@ -81,7 +81,17 @@ def fixed_action_context_numpy(obs, width=64):
     return (values @ matrix) * present[..., None]
 
 
-def semantic_argmax(logits, obs):
+def descriptor_tiebreak(obs):
+    """Compute the physical keys once for repeated masked selection."""
+    values = semantic_descriptor(obs)
+    bits = jax.lax.bitcast_convert_type(values, jnp.uint32)
+    columns = jnp.arange(values.shape[-1], dtype=jnp.uint32) + 1
+    first = jnp.sum((bits ^ (bits >> 16)) * (columns * jnp.uint32(2654435761)), -1)
+    second = jnp.sum((bits ^ (bits >> 13)) * (columns * jnp.uint32(2246822519)), -1)
+    return first, second
+
+
+def semantic_argmax(logits, obs, keys=None):
     """Resolve exact score ties by physical descriptor hashes, never IDs/slots.
 
     Hash collisions or truly indistinguishable descriptors remain explicit
@@ -90,11 +100,7 @@ def semantic_argmax(logits, obs):
     valid = jnp.asarray(obs['candidate_valid'], bool)
     scores = jnp.where(valid, logits, -jnp.inf)
     tied = valid & (scores == jnp.max(scores, -1, keepdims=True))
-    values = semantic_descriptor(obs)
-    bits = jax.lax.bitcast_convert_type(values, jnp.uint32)
-    columns = jnp.arange(values.shape[-1], dtype=jnp.uint32) + 1
-    first = jnp.sum((bits ^ (bits >> 16)) * (columns * jnp.uint32(2654435761)), -1)
-    second = jnp.sum((bits ^ (bits >> 13)) * (columns * jnp.uint32(2246822519)), -1)
+    first, second = descriptor_tiebreak(obs) if keys is None else keys
     largest = jnp.uint32(4294967295)
     first_min = jnp.min(jnp.where(tied, first, largest), -1, keepdims=True)
     tied = tied & (first == first_min)

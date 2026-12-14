@@ -30,7 +30,8 @@ from c3_condition_effect import (
     condition_effect_loss, graph_condition_inputs,
     imagined_template_pool)
 from c3_feasibility_reasoner import DifferentiableFeasibilityReasoner
-from c3_nsr_policy import condition_summary, legal_shortlist, COOPERATION_SCHEMA
+from c3_empirical import decision_reliability
+from c3_nsr_policy import threshold_templates, risk_adjusted_return, condition_summary, legal_shortlist, COOPERATION_SCHEMA
 from c3_nsr_baselines import BlackBoxFeasibilityHead, covered_future_target
 from c3_empirical import (KB_MODEL_SCHEMA,KB_KEYS,EXEC_KEYS,ExecutionResidualHead,
     candidate_kb,execution_success_loss,empirical_training_mask)
@@ -298,6 +299,7 @@ class GraphDecoder(Decoder):
     outer: bool = False
     strided: bool = False
     candidate_head: bool = True
+    graph_rank: int = 0
 
     def _hidden(self, feat, bshape):
         inp = [nn.cast(feat[k]) for k in ('stoch', 'deter')]
@@ -320,8 +322,13 @@ class GraphDecoder(Decoder):
         heads = {}
         for key in ('graphnodes', 'frameage'):
             shape = self.obs_space[key].shape
+            hidden = x
+            if key == 'graphnodes' and self.graph_rank:
+                # Ninjax Tree strips underscores when sorting optimizer keys.
+                # Keep the ordering identical before and after normalization.
+                hidden = self.sub('nodeprojection', nn.Linear, self.graph_rank)(x)
             pred = self.sub(f'{key}_pred', nn.Linear, shape,
-                            **dict(**self.kw, outscale=self.outscale))(x)
+                            **dict(**self.kw, outscale=self.outscale))(hidden)
             output = embodied.jax.outs.MSE(
                 pred, nn.symlog if self.symlog else None)
             heads[key] = embodied.jax.outs.Agg(output, len(shape), jnp.mean)
@@ -1208,6 +1215,12 @@ class SemanticSetAgent(GraphAgent):
         self.cooperation_schema=getattr(config,'cooperation_schema','')
         if self.cooperation_schema and (self.cooperation_schema != COOPERATION_SCHEMA or not self.nsr_enabled):
             raise ValueError('cooperation Critic requires versioned NSR summary')
+        self.plan_tau=float(getattr(config,'plan_tau',.5))
+        self.plan_risk_weight=float(getattr(config,'plan_risk_weight',1.))
+        self.failure_gain=float(getattr(config,'failure_gain',0.))
+        if not 0 < self.plan_tau <= 1 or not all(math.isfinite(x) and x>=0 for x in
+                (self.plan_risk_weight,self.failure_gain)) or (self.failure_gain and not self.kb_enabled):
+            raise ValueError('invalid NSR planning settings or failure gain without KB')
         self.plan_horizon=int(getattr(config,'plan_horizon',0))
         self.rerank_enabled=bool(getattr(config,'rerank_enabled',False))
         if self.plan_horizon not in (0,1,3,5) or (self.rerank_enabled and not self.nsr_enabled):
@@ -1264,6 +1277,13 @@ class SemanticSetAgent(GraphAgent):
         decoder_config=dict(config.dec.simple)
         if self.lightweight_decoder_units:
             decoder_config.update(units=self.lightweight_decoder_units,layers=1)
+        rank=int(getattr(config,'graph_decoder_rank',0))
+        if rank:
+            width=self.lightweight_decoder_units or decoder_config.get('units',1024)
+            size=math.prod(dec_space['graphnodes'].shape)
+            if rank<1 or rank*(width+size+1)>=width*size:
+                raise ValueError('graph decoder rank must reduce the output parameter count')
+            decoder_config.update(graph_rank=rank)
         self.dec = GraphDecoder(dec_space, candidate_head=legacy_heads, **decoder_config, name='dec')
         self.pol = SemanticSetPolicy(units=int(getattr(config, 'set_units', 128)), name='pol')
         self.modules = [self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
@@ -1432,9 +1452,11 @@ class SemanticSetAgent(GraphAgent):
             conditions=predicted['condition'].reshape((batch,8,*predicted['condition'].shape[1:]))
             matched=predicted['matched'].reshape(batch,8)
         else:
-            values=jnp.take_along_axis(scores['value'],slots,-1)
+            values=jnp.take_along_axis(scores['logits'],slots,-1)
             conditions=jnp.full((slots.shape[0],8,*obs['nsr_entity_feasibility'].shape[1:]),jnp.nan)
             matched=jnp.ones_like(mask)
+        if self.plan_horizon:
+            values=risk_adjusted_return(values,slots,scores,self.plan_risk_weight)
         mask=mask & matched & jnp.isfinite(values)
         # No new action can enter: scatter only into originally legal slots.
         selected=jnp.arange(obs['candidate_valid'].shape[-1])==slots[...,None]
@@ -1460,11 +1482,13 @@ class SemanticSetAgent(GraphAgent):
                 _nsr_empty_mask=empty,_nsr_fallback_hold=empty if self.feasibility_mode=='blackbox' else jnp.zeros_like(empty))
         logits = self._condition_logits(feat,obs)
         pool,result = imagined_template_pool(obs,jax.nn.sigmoid(logits['condition']))
+        if self.plan_tau != .5:
+            pool,result=threshold_templates(pool,result,obs,self.plan_tau)
         if self.kb_enabled:
-            kappa,features=candidate_kb(obs,obs['nsr_template_entity'],obs['nsr_template_skill'],obs['nsr_template_mapped'])
+            kappa,features,weakest=candidate_kb(obs,obs['nsr_template_entity'],obs['nsr_template_skill'],obs['nsr_template_mapped'],with_weakest=True)
             residual=self.execution_residual(self.feat2tensor(feat),pool,features)
-            odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
-            result['success_prob']=result['rule_prob']*(kappa*odds/(1-kappa+kappa*odds))
+            result['success_prob']=result['rule_prob']*decision_reliability(
+                kappa,residual,self.lambda_res,self.failure_gain,weakest)
         return dict(pool,_nsr_condition=jax.nn.sigmoid(logits['condition']),_nsr_rule_prob=result['rule_prob'],
                     _nsr_success_prob=result['success_prob'],
                     _nsr_empty_mask=result['empty_mask'],_nsr_fallback_hold=result['fallback_hold'])
@@ -1472,16 +1496,16 @@ class SemanticSetAgent(GraphAgent):
     def _set_policy(self, feat, obs):
         result = self.pol(self.feat2tensor(feat), obs)
         if self.kb_enabled and 'kb_reliability' in obs:
-            kappa,features=candidate_kb(obs,obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],obs['nsr_candidate_mapped'])
+            kappa,features,weakest=candidate_kb(obs,obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],obs['nsr_candidate_mapped'],with_weakest=True)
             residual=self.execution_residual(self.feat2tensor(feat),obs,features)
-            odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
-            risk=kappa*odds/(1-kappa+kappa*odds)
+            risk=decision_reliability(kappa,residual,self.lambda_res,self.failure_gain,weakest)
             rules=DifferentiableFeasibilityReasoner()(
                 jnp.where(obs['nsr_entity_feasibility_known'],obs['nsr_entity_feasibility'],.5),
                 obs['nsr_entity_feasibility_applicable'],obs['nsr_entity_feasibility_applicability_known'],
                 obs['nsr_entity_feasibility_known'],obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],
                 obs['nsr_candidate_mapped'],obs['nsr_skill_avail'],obs['nsr_skill_avail_known'])
             risk=rules['rule_prob']*risk
+            result['execution_probability']=risk
             result['logits']+=jnp.log(jnp.maximum(risk,1e-8))
         if '_nsr_rule_prob' in obs:
             result['logits'] += jnp.log(jnp.maximum(obs.get('_nsr_success_prob',obs['_nsr_rule_prob']),1e-8))
@@ -1530,7 +1554,7 @@ class SemanticSetAgent(GraphAgent):
             obs['is_first'], training=False, single=True)
         policy, scores = self._set_policy(feat, obs)
         rerank=None
-        if self.rerank_enabled:
+        if self.rerank_enabled and self.plan_horizon:
             logits,rerank=self._rerank_policy(feat,obs,scores)
             scores=dict(scores,logits=logits)
             policy={'plan':embodied.jax.outs.Categorical(logits)}
@@ -1562,6 +1586,7 @@ class SemanticSetAgent(GraphAgent):
                 kappa,features=candidate_kb(obs,obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],obs['nsr_candidate_mapped'])
                 residual=self.execution_residual(self.feat2tensor(feat),obs,features)
                 odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
+                out['log/nsr_decision_probability']=scores['execution_probability']
                 out['log/nsr_kappa']=kappa
                 out['log/nsr_execution_residual']=residual
                 out['log/nsr_success_prob']=rules['rule_prob']*(kappa*odds/(1-kappa+kappa*odds))

@@ -81,7 +81,7 @@ def observed_candidate_audit(observation):
                 call_slots=call, select_slots=select)
 
 
-def make_agent(run, output, worker, action_selection, policy_platform, pinned=None):
+def make_agent(run, output, worker, action_selection, policy_platform, pinned=None, overrides=None):
     import elements
     import c3_dreamerv3_graph_agent as agent_module
 
@@ -99,6 +99,11 @@ def make_agent(run, output, worker, action_selection, policy_platform, pinned=No
     nested = dict(config)
     nested['jax'] = dict(config.jax)
     nested['jax']['precompile'] = False
+    if overrides:
+        if not getattr(config.agent,'nsr_schema','') or getattr(config.agent,'feasibility_mode','nsr')!='nsr':
+            raise ValueError('C2 evaluation requires an NSR checkpoint')
+        nested['agent'] = dict(config.agent)
+        nested['agent'].update(overrides)
     config = elements.Config(nested)
     actor_class = (agent_module.SemanticSetAgent if getattr(config.agent, 'actor_type', 'legacy_actor')
                    == 'semantic_set' else agent_module.GraphAgent)
@@ -151,6 +156,22 @@ def evaluate(args):
     identity = code_identity()
     evaluation_config = dict(method=args.method, max_segments=args.max_segments,
         action_selection=args.action_selection, worker_spec_sha256=frozen['worker_spec_sha256'])
+    overrides = {}
+    dev = getattr(args,'dev_plan_horizon',None)
+    if dev is not None:
+        if (args.require_independent or args.method!='actor' or args.action_selection!='greedy'
+                or not args.nsr_experiment or frozen.get('independence') or frozen.get('nsr_derivation')
+                or json.loads(Path(args.nsr_experiment).read_text())['scope']!='dev_engineering_smoke'):
+            raise ValueError('C2 sweep requires separate unsealed Dev data and a greedy NSR actor')
+        overrides.update(plan_horizon=dev,rerank_enabled=dev>0,plan_tau=args.dev_plan_tau,
+                         plan_risk_weight=args.dev_plan_risk_weight)
+        if args.dev_failure_gain is not None:
+            overrides['failure_gain']=args.dev_failure_gain
+        if args.dev_lambda_res is not None:
+            if args.dev_lambda_res<0 or not np.isfinite(args.dev_lambda_res):
+                raise ValueError('invalid residual scale')
+            overrides['lambda_res']=args.dev_lambda_res
+        evaluation_config['dev_settings']=dict(overrides)
     config_sha256 = hashlib.sha256(json.dumps(evaluation_config, sort_keys=True).encode()).hexdigest()
     expected = frozen['episodes'][args.start_index:args.start_index + args.episodes]
     if len(expected) != args.episodes:
@@ -162,6 +183,10 @@ def evaluate(args):
     if stress:
         from c3_nsr_stress import validate_protocol
         validate_protocol(stress)
+        if dev is not None and stress['scope']!='dev_engineering_smoke':
+            raise ValueError('Dev tuning cannot use formal stress data')
+        if args.nsr_stress_arm in ('static_rules','dynamic_kb'):
+            overrides['lambda_res']=0.
         if args.method!='actor': raise ValueError('stress comparison requires NSR actor')
     spec = worker_specs(spec, 1, 1, args.worker_gpu_offset,
                         output_root=output / 'habitat')[0]
@@ -203,7 +228,7 @@ def evaluate(args):
                 sys.path.insert(0, str(upstream))
                 agent, obs_space, agent_source_sha256 = make_agent(
                     run, output, worker, args.action_selection,
-                    args.policy_platform, pinned=pinned)
+                    args.policy_platform, pinned=pinned, **({'overrides':overrides} if overrides else {}))
                 if getattr(agent.model,'nsr_enabled',False):
                     from c3_nsr_evaluation import validate_binding
                     import elements
@@ -211,7 +236,8 @@ def evaluate(args):
                         dict(elements.Config.load(pinned['config_path']).agent))
                     if stress:
                         if not agent.model.kb_enabled: raise ValueError('stress three arms require common KB checkpoint')
-                        if args.nsr_stress_arm in ('static_rules','dynamic_kb'): agent.model.lambda_res=0.
+                        if args.nsr_stress_arm=='kb_residual' and agent.model.lambda_res<=0:
+                            raise ValueError('residual comparison requires a positive scale')
                 if getattr(args,'nsr_explanations',False):
                     from c3_nsr_diagnostics import model_snapshot_identity
                     if not getattr(agent.model,'nsr_enabled',False):
@@ -227,7 +253,7 @@ def evaluate(args):
             carry = agent.init_policy(1) if agent is not None else None
             rewards = []
             steps = 0
-            stress_attempted=0; stress_alternatives=0
+            decisions=[]
             stage_latency=[]
             for step in range(args.max_segments):
                 decision_start=time.perf_counter()
@@ -264,10 +290,8 @@ def evaluate(args):
                     from c3_nsr_diagnostics import action_identity
                     menu=[plan_from_dict(p) for p in json.loads((Path(worker.worker_info['nsr_directory'])/
                         f'menu_{step:06d}.json').read_text())]
-                    chosen=menu[slot]
-                    stress_attempted+=any((c.robot_id,c.arm.value,c.target_id)==
-                        (stress['robot_id'],stress['skill'],stress['target_id']) for c in chosen.controls)
-                    stress_alternatives+=any(action_identity(p) in stress['alternatives'] for p in menu)
+                    from c3_nsr_stress import choice_record
+                    decisions.append(choice_record(stress,menu,slot))
                 candidate_audit = observed_candidate_audit(observation)
                 ranking = None
                 if agent is not None and args.action_selection == 'greedy':
@@ -351,11 +375,15 @@ def evaluate(args):
                 config_sha256=config_sha256, evaluation_config=evaluation_config,
                 checkpoint=pinned, **identity)
             if stress:
-                from c3_nsr_stress import summarize
+                from c3_nsr_stress import recovery, summarize
                 fault_path=Path(worker.worker_info['nsr_directory'])/'stress_faults.json'
-                faults=json.loads(fault_path.read_text())['events'] if fault_path.exists() else []
-                row['nsr_stress']=summarize(stress,faults,attempted=stress_attempted,
-                    alternatives_available=stress_alternatives)
+                history=json.loads(fault_path.read_text())
+                if history['protocol']!=stress:
+                    raise ValueError('stress history protocol mismatch')
+                faults=history['events']
+                row['nsr_stress']=summarize(stress,faults,attempted=sum(d['attempt'] for d in decisions),
+                    alternatives_available=sum(d['alternative_available'] for d in decisions))
+                row['nsr_stress'].update(decisions=decisions,recovery=recovery(stress,decisions,faults))
             row['stage_latency']=stage_latency
             # Keep prior Dev report fields as aliases of the v2 accounting.
             totals = row['physical_totals']
@@ -407,6 +435,11 @@ def evaluate(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dev-plan-horizon', type=int, choices=(0,1,3,5))
+    parser.add_argument('--dev-plan-tau', type=float, default=.5)
+    parser.add_argument('--dev-plan-risk-weight', type=float, default=1.)
+    parser.add_argument('--dev-failure-gain', type=float)
+    parser.add_argument('--dev-lambda-res', type=float)
     parser.add_argument('--run', type=Path, help='required for actor evaluation')
     parser.add_argument('--checkpoint-sha256')
     parser.add_argument('--config-sha256')
@@ -441,6 +474,9 @@ def main():
     if (min(args.episodes, args.max_segments, args.worker_timeout) < 1
             or min(args.start_index, args.worker_gpu_offset) < 0):
         parser.error('episodes, max-segments and worker-timeout must be positive')
+    if args.dev_plan_horizon is None and (args.dev_plan_tau!=.5 or args.dev_plan_risk_weight!=1.
+            or args.dev_lambda_res is not None or args.dev_failure_gain is not None):
+        parser.error('Dev tuning requires --dev-plan-horizon')
     evaluate(args)
 
 

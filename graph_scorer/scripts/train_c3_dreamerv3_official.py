@@ -1256,6 +1256,10 @@ def train(args):
             teacher_bc_soft_targets=args.teacher_bc_soft_targets,
             teacher_bc_filter_enabled=args.teacher_bc_filter_enabled,
             teacher_bc_filter_margin=args.teacher_bc_filter_margin)
+        for key,default in (('graph_decoder_rank',0),('plan_tau',.5),('plan_risk_weight',1.),('failure_gain',0.)):
+            value=getattr(args,key,default)
+            if value!=default:
+                nested_config['agent'][key]=value
         # Absent defaults preserve existing disabled checkpoint/config identity.
         nested_config['agent'].update({k:v for k,v in optional.items() if v})
         if nsr_enabled:
@@ -1539,8 +1543,13 @@ def train(args):
             contract_path.write_text(json.dumps(action_contract, indent=2) + '\n')
         if nsr_enabled:
             from c3_nsr_baselines import parameter_counts
+            counts=parameter_counts(agent.params)
+            decoder=sum(int(v.size) for k,v in agent.params.items() if k.startswith('dec/'))
+            (logdir/'capacity.json').write_text(json.dumps(dict(
+                decoder=decoder,total=sum(counts.values()),decoder_under_18m=decoder<=18000000,
+                total_under_18m=sum(counts.values())<=18000000),indent=2)+'\n')
             (logdir/'nsr_parameter_counts.json').write_text(json.dumps(dict(
-                feasibility_mode=feasibility_mode,**parameter_counts(agent.params)),indent=2)+'\n')
+                feasibility_mode=feasibility_mode,**counts),indent=2)+'\n')
         replay = make_replay(config, 'replay')
         replay.save_wait = True
         step, updates = elements.Counter(), elements.Counter()
@@ -1644,12 +1653,20 @@ def train(args):
                 batch = {key: value for key, value in batch.items()
                          if key == 'seed' or key in agent.spaces}
                 validate_teacher_training_batch(batch, teacher_bc_enabled)
+                if getattr(args,'profile_updates',False):
+                    jax.block_until_ready(agent.params)
+                    update_start=time.perf_counter()
                 carry[0], outs, metrics = agent.train(carry[0], batch)
+                if getattr(args,'profile_updates',False):
+                    jax.block_until_ready(agent.params)
+                    elapsed_ms=(time.perf_counter()-update_start)*1000
                 if 'replay' in outs:
                     replay.update(outs['replay'])
                 scalar = {k: float(np.asarray(v)) for k, v in metrics.items()
                           if np.asarray(v).shape == ()}
                 validate_training_metrics(scalar, args.teacher_bc_scale)
+                if getattr(args,'profile_updates',False):
+                    scalar['profile/update_ms']=elapsed_ms
                 max_abs_policy_loss[0] = max(
                     max_abs_policy_loss[0], abs(scalar.get('loss/policy', 0.0)))
                 max_imag_invalid_action_rate[0] = max(
@@ -1810,6 +1827,12 @@ def argument_parser():
     p.add_argument('--nsr-critic-summary',action='store_true')
     p.add_argument('--nsr-rerank-enabled',action='store_true')
     p.add_argument('--nsr-plan-horizon',type=int,choices=(0,1,3,5),default=0)
+    p.add_argument('--profile-updates', action='store_true',
+                   help='Synchronize parameters for matched Dev throughput measurements')
+    p.add_argument('--graph-decoder-rank',type=int,default=0)
+    p.add_argument('--plan-tau',type=float,default=.5)
+    p.add_argument('--plan-risk-weight',type=float,default=1.)
+    p.add_argument('--failure-gain',type=float,default=0.)
     p.add_argument('--lightweight-decoder-units',type=int,default=0,
                    help='0 preserves decoder; positive uses this width and one hidden layer')
     p.add_argument('--semantic-teacher-train-pool',type=Path)

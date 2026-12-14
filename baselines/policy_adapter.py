@@ -100,6 +100,10 @@ class ExperimentRequest:
     checkpoint: Path | None = None
     checkpoint_sha256: str | None = None
     m1_variant: str = "semantic"
+    dev_decoder_units: int | None = None
+    dev_profile: bool = False
+    dev_horizon: int | None = None
+    dev_tau: float = .5
     teacher_pool: Path | None = None
     release: Path | None = None
     release_sha256: str | None = None
@@ -223,6 +227,14 @@ def _git(repo_root: Path, *args: str) -> str:
 
 
 def _validate_request(request: ExperimentRequest, definition: MethodDefinition) -> None:
+    if request.dev_decoder_units is not None or request.dev_profile:
+        if (request.phase!='smoke' or request.stage!='train' or request.method not in WORLD
+                or (request.dev_decoder_units is not None and request.dev_decoder_units<0)):
+            raise ValueError('仅 Dev 世界模型训练允许解码器宽度与计时选项')
+    if request.dev_horizon is not None or request.dev_tau!=.5:
+        if (request.phase!='smoke' or request.stage!='eval' or request.method not in {'nsr','lift_nsr'}
+                or request.dev_horizon not in (0,1,3,5) or not 0<request.dev_tau<=1):
+            raise ValueError('仅 Dev NSR 闭环允许调整 H 与 tau')
     if request.phase not in {"smoke", "baseline", "formal"}:
         raise ValueError("phase 必须是 smoke、baseline 或 formal")
     if request.steps < 1 or request.seed < 0:
@@ -337,6 +349,8 @@ def _command(
                       "--checkpoint-id", checkpoint.parent.name)
             if request.method in WORLD:
                 policy += ("--nsr-experiment", str(run_dir / "nsr_experiment.json"))
+                if request.dev_horizon is not None:
+                    policy += ("--dev-plan-horizon",str(request.dev_horizon),"--dev-plan-tau",str(request.dev_tau))
             if formal_binding is not None:
                 policy += ("--checkpoint-sha256", formal_binding["checkpoint_sha256"],
                            "--config-sha256", formal_binding["config_sha256"])
@@ -437,7 +451,10 @@ def world_command(req, root, run_dir, binding):
               "--min-new-updates", "20", "--save-every", "500", "--worker-timeout", "900",
               "--seed", str(req.seed), "--environment-seed", str(req.seed),
               "--envs", "2", "--worker-gpus", "1", "--worker-gpu-offset", "1",
-              "--lightweight-decoder-units", str((binding or {}).get("decoder_units", 128))]
+              "--lightweight-decoder-units", str((binding or {}).get("decoder_units",
+                  req.dev_decoder_units if req.dev_decoder_units is not None else 128))]
+    if req.dev_profile:
+        common.append("--profile-updates")
     if req.teacher:
         common.extend(["--teacher-dataset", str(req.teacher), "--semantic-teacher-train-pool",
                        str(req.teacher_pool), "--teacher-sampling-enabled", "--teacher-bc-scale",
@@ -445,10 +462,14 @@ def world_command(req, root, run_dir, binding):
     else:
         common.extend(["--no-teacher-sampling-enabled", "--teacher-bc-scale", "0"])
     if req.method == "lift_nsr":
+        options=full_options(req.full_config)
+        if not req.teacher and ('--teacher-bc-soft-targets' in options or '--teacher-bc-filter-enabled' in options
+                or int(options[options.index('--teacher-bc-anneal-updates')+1])):
+            raise ValueError('BC 调参需要明确的教师轨迹')
         return (str(req.learner_python), "-u", str(scripts / "train_c3_dreamerv3_official.py"),
                 *common, "--actor-type", "semantic_set", "--action-input", "semantic_action_v2",
                 "--nsr-enabled", "--feasibility-mode", "nsr", "--logdir", str(run_dir),
-                *full_options(req.full_config))
+                *options)
     from c3_nsr_experiments import fair_commands
     config = dict(schema="c3_nsr_fair_experiment_v1", learner_python=str(req.learner_python),
                   scope="formal_independent" if binding else "dev_engineering_smoke", common_args=common)

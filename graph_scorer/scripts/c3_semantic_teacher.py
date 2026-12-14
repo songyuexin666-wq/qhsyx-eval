@@ -49,17 +49,32 @@ def semantic_teacher_distribution(obs, target_plan):
     mapped=jnp.asarray(obs['nsr_candidate_mapped'],bool)
     pick=lambda value:jnp.take_along_axis(value,plan[...,None,None],-2).squeeze(-2)
     selected_skill,selected_entity,selected_mapped=map(pick,(skill,entity,mapped))
+    # Soften only when the same robots keep the same physical task.
+    # Navigation: even two frontier actions of the same skill can have
+    # unrelated destinations. Unknown routing never certifies equivalence.
+    idle=(skill==2)|(skill==3)
+    bound=mapped & selected_mapped[...,None,:] & (entity>=0) & (entity==selected_entity[...,None,:])
+    equivalent=jnp.all((skill==selected_skill[...,None,:]) & (idle | bound),-1)
     interaction=(skill>=4)&(skill<=8)
     selected_interaction=(selected_skill>=4)&(selected_skill<=8)
-    same=jnp.all((interaction==selected_interaction[...,None,:]) &
-        (~interaction | ((skill==selected_skill[...,None,:]) & mapped &
-         selected_mapped[...,None,:] & (entity==selected_entity[...,None,:]))),-1)
-    support=(skill==0).sum(-1)
-    selected_support=(selected_skill==0).sum(-1)
-    weights=jnp.where(same,jnp.where(support==selected_support[...,None],1.,.35),.02)
-    weights=jnp.where(jax.nn.one_hot(plan,valid.shape[-1],dtype=bool),1.,weights)
-    weights=jnp.where(valid,weights,0.)
-    return weights/jnp.maximum(weights.sum(-1,keepdims=True),1e-8)
+    same_task=jnp.all((interaction==selected_interaction[...,None,:]) &
+        (~interaction | ((skill==selected_skill[...,None,:]) & bound)),-1)
+    # With an interaction, assistance can vary. Keep total off-target
+    # mass bounded independently of the number of eligible completions.
+    has_task=jnp.any(selected_interaction,-1,keepdims=True)
+    active=jnp.any((selected_skill!=2)&(selected_skill!=3),-1,keepdims=True)
+    exact=jax.nn.one_hot(plan,valid.shape[-1],dtype=jnp.float32)
+    alternatives=jnp.where(equivalent & active,1.,jnp.where(has_task & same_task,.35,0.))
+    # Small interaction-only smoothing across different executors of the
+    # same mapped skill/target. Never transfer to another task or pure nav.
+    single=(interaction.sum(-1)==1) & (selected_interaction.sum(-1,keepdims=True)==1)
+    def task_key(sk,en,ok,inter):
+        return jnp.max(jnp.where(inter & ok & (en>=0),en*10+sk,-1),-1)
+    key=task_key(skill,entity,mapped,interaction)
+    same_object=single & (key>=0) & (key==jnp.take_along_axis(key,plan[...,None],-1))
+    alternatives=jnp.where(valid & (exact==0),jnp.maximum(alternatives,.02*same_object),0.)
+    mass=alternatives.sum(-1,keepdims=True)
+    return exact + .2*(alternatives-mass*exact)/jnp.maximum(mass,1.)
 
 
 def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
@@ -72,13 +87,21 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
     pick=lambda value,index:jnp.take_along_axis(value,index[...,None],-1)[...,0]
     requested=jnp.asarray(teacher_mask,bool) & ~obs['is_last']
     aligned=(plan>=0)&(plan<valid.shape[-1])&pick(valid,safe)
-    actor=jnp.argmax(jnp.where(valid,logits,-jnp.inf),-1)
+    # Conservative, permutation-invariant reference when actor logits tie.
+    top=jnp.max(jnp.where(valid,logits,-jnp.inf),-1,keepdims=True)
+    reference=jnp.max(jnp.where(valid & (logits==top),values,-jnp.inf),-1)
     acceptable=(jnp.isfinite(pick(values,safe)) &
-                (pick(values,safe)>=pick(values,actor)-margin))
+                (jnp.isfinite(reference) & (pick(values,safe)>=reference-margin)))
     keep=requested & aligned & (acceptable if filter_enabled else True)
     distribution=(semantic_teacher_distribution(obs,safe) if soft_targets else
                   jax.nn.one_hot(safe,valid.shape[-1],dtype=jnp.float32))
+    chosen_skill=jnp.take_along_axis(obs['nsr_candidate_skill'],safe[...,None,None],-2).squeeze(-2)
+    nav=jnp.any((chosen_skill==0)|(chosen_skill==1)|(chosen_skill==9),-1) & ~jnp.any(
+        (chosen_skill>=4)&(chosen_skill<=8),-1)
     return keep,distribution,{
+        'bc/nav_count':(requested & aligned & nav).sum().astype(jnp.float32),
+        'bc/nav_kept':(keep & nav).sum().astype(jnp.float32),
+        'bc/target_mass':jnp.where(keep,pick(distribution,safe),0.).sum()/jnp.maximum(keep.sum(),1),
         'bc/requested_count':requested.sum().astype(jnp.float32),
         'bc/aligned_count':(requested & aligned).sum().astype(jnp.float32),
         'bc/filter_kept_count':keep.sum().astype(jnp.float32),

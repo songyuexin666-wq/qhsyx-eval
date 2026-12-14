@@ -44,13 +44,30 @@ def full_options(path):
     config = read(path)
     flags = {'kb': '--nsr-kb-enabled', 'critic': '--nsr-critic-summary',
              'filter_bc': '--teacher-bc-filter-enabled'}
-    if set(config) != set(flags) | {'horizon', 'anneal_updates'} or any(
+    controls={'tau':'--plan-tau','risk_weight':'--plan-risk-weight','failure_gain':'--failure-gain',
+              'lambda_res':'--nsr-lambda-res','graph_rank':'--graph-decoder-rank',
+              'filter_margin':'--teacher-bc-filter-margin'}
+    if set(config) - set(controls) - {'soft_targets'} != set(flags) | {'horizon', 'anneal_updates'} or any(
             type(config[key]) is not bool for key in flags):
         raise ValueError('完整模型配置字段或开关类型不匹配')
     h, n = config['horizon'], config['anneal_updates']
     if type(h) is not int or h not in (0, 1, 3, 5) or type(n) is not int or n < 0:
         raise ValueError('invalid planning horizon or BC anneal budget')
     args = [v for k, v in flags.items() if config[k]]
+    if type(config.get('soft_targets',False)) is not bool:
+        raise ValueError('soft_targets must be boolean')
+    if config.get('soft_targets'):
+        args.append('--teacher-bc-soft-targets')
+    for name,flag in controls.items():
+        if name not in config:
+            continue
+        v=config[name]
+        if (type(v) not in (int,float) or not math.isfinite(v) or v<0
+                or (name=='graph_rank' and type(v) is not int)
+                or (name=='tau' and not 0<v<=1)
+                or (name in ('failure_gain','lambda_res') and not config['kb'])):
+            raise ValueError('invalid C2 option: '+name)
+        args.extend([flag,str(v)])
     if h:
         args.extend(['--nsr-rerank-enabled', '--nsr-plan-horizon', str(h)])
     return [*args, '--teacher-bc-anneal-updates', str(n), '--teacher-bc-final-scale', '0']

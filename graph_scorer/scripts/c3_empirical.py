@@ -10,7 +10,7 @@ KB_KEYS=('kb_reliability','kb_reliability_valid')
 EXEC_KEYS=('nsr_execution_label','nsr_execution_mask')
 
 
-def candidate_kb(obs,entity,skill,mapped):
+def candidate_kb(obs,entity,skill,mapped, *, with_weakest=False):
     values=obs['kb_reliability']; valid=obs['kb_reliability_valid']
     e,r=values.shape[-4:-2]; k=entity.shape[-2]; prefix=values.shape[:-4]
     en=entity.reshape((-1,k,r)); sk=skill.reshape((-1,k,r))
@@ -23,6 +23,8 @@ def candidate_kb(obs,entity,skill,mapped):
     kappa=jnp.prod(jnp.where(has,selected[...,0],1.),-1)
     reasons=(selected[...,1:]*has[...,None]).sum(-2)/jnp.maximum(has.sum(-1,keepdims=True),1)
     features=jnp.concatenate((kappa[...,None],reasons,has.any(-1)[...,None]),-1)
+    if with_weakest:
+        return kappa,features,jnp.min(jnp.where(has,selected[...,0],1.),-1)
     return kappa,features
 
 
@@ -49,3 +51,18 @@ def execution_success_loss(logit_kappa,residual,label,mask,lambda_res):
 def empirical_training_mask(kappa,delivered_mask):
     """The odds correction cannot learn at immutable reliability endpoints."""
     return delivered_mask & (kappa>0.) & (kappa<1.)
+
+
+def decision_reliability(kappa, residual, lambda_res, failure_gain=0., weakest=None):
+    """Extra caution below even odds. The empirical posterior is never modified.
+
+    A positive residual cannot erase repeated failures when gain is enabled.
+    It is the individual observed probability, not the number of interactions,
+    that determines whether a control has accumulated negative evidence.
+    """
+    odds = jnp.exp(jnp.clip(lambda_res * residual, -30., 30.))
+    calibrated = kappa * odds / (1. - kappa + kappa * odds)
+    if not failure_gain:
+        return calibrated
+    cap = jnp.minimum(1., 2. * (kappa if weakest is None else weakest)) ** failure_gain
+    return jnp.minimum(calibrated, cap)

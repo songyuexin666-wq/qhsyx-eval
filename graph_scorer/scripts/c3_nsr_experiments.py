@@ -152,7 +152,11 @@ def stress_summary(directory):
         report=json.loads((directory/arm/'report.json').read_text())
         if report.get('nsr_stress')!={'protocol':protocol,'arm':arm}:
             raise ValueError('stress report protocol/arm mismatch')
-        binding=(report['checkpoint_agent_sha256'],report['frozen_sha256'],report['episode_count'],report.get('evaluation_config'))
+        if not report['episodes'] or len(report['episodes'])!=report['episode_count']:
+            raise ValueError('incomplete stress report')
+        resets=[(r.get('scene_id'),r.get('variant_id'),r.get('episode_seed'),r.get('initial_observation_sha256'))
+                for r in report['episodes']]
+        binding=(resets,report['checkpoint_agent_sha256'],report['frozen_sha256'],report['episode_count'],report.get('evaluation_config'))
         if common is None: common=binding
         elif common!=binding: raise ValueError('stress arms differ in checkpoint/frozen episodes/quota')
         rows=report['episodes']
@@ -164,7 +168,26 @@ def stress_summary(directory):
             cases_without_feedback=sum(not r['post_admission_feedback'] for r in evidence),
             cases_without_alternatives=sum(not r['alternatives_available'] for r in evidence),
             all_cases_retained=True,source_sha256=file_sha256(directory/arm/'report.json'))
+        for r in evidence:
+            if 'recovery' in r:
+                from c3_nsr_stress import recovery
+                if (r['protocol_sha256']!=sha256_hex(protocol)
+                        or r['recovery']!=recovery(protocol,r['decisions'],r['faults'])):
+                    raise ValueError('stress recovery disagrees with recorded decisions')
+        arms[arm]['recovery']={}
+        for n in ('2','3'):
+            cases=[r.get('recovery',{}).get(n,{}) for r in evidence]
+            eligible=sum(bool(c.get('eligible')) for c in cases)
+            successes=sum(bool(c.get('avoided')) for c in cases)
+            arms[arm]['recovery'][n]=dict(eligible=eligible,avoided=successes,
+                unavailable=len(rows)-eligible,rate=successes/eligible if eligible else None,
+                all_episode_rate=successes/len(rows) if all(cases) else None)
+    gates={}
+    for n in ('2','3'):
+        static,dynamic=[arms[a]['recovery'][n]['all_episode_rate'] for a in ('static_rules','kb_residual')]
+        gates[n]=None if static is None or dynamic is None else dynamic>=.9 and dynamic>static
     return dict(schema='c3_nsr_stress_comparison_v1',protocol=protocol,arms=arms,
+                avoidance_gate_by_failures=gates,
                 scope='synthetic post-admission faults with unchanged actual hard gate')
 
 
