@@ -142,7 +142,7 @@ def test_bfs_returns_a_bounded_induced_subgraph():
     shuffled = deepcopy(topology)
     shuffled["nodes"].reverse()
     shuffled["edges"].reverse()
-    assert bfs_subgraph(shuffled, "r")["nodes"] == selected["nodes"]
+    assert bfs_subgraph(shuffled, "r") == selected
 
 
 @pytest.mark.parametrize(
@@ -153,3 +153,44 @@ def test_malformed_executed_geometry_is_rejected(points, floors):
     ledger = RobotLocalRouteLedger("r")
     with pytest.raises(ValueError):
         _append(ledger, points=points, floors=floors)
+
+
+@pytest.mark.parametrize("max_nodes", [3, 4])
+def test_bfs_orders_branches_and_edges_independently_of_episode_uuid(max_nodes):
+    root, left, right, upstairs = [0, 0, 0], [-1, 0, 0], [2, 0, 0], [-4, 3, 0]
+    digests = set()
+    for episode_id in ("00000000-0000-4000-8000-000000000001",
+                       "00000000-0000-4000-8000-000000000002"):
+        ledger = RobotLocalRouteLedger("r")
+        _append(ledger, episode_id=episode_id,
+                points=[left, root, right, root, upstairs, root],
+                floors=[0, 0, 0, 0, 1, 0])
+        topology = _memory([ledger], 1, {"r": 1})["traversed_topology"]
+        original = deepcopy(topology)
+        sub = bfs_subgraph(topology, "r", max_nodes=max_nodes)
+        assert topology == original
+        digests.add(topology["topology_sha256"])
+
+        positions = {node["node_id"]: node["position_xyz"] for node in sub["nodes"]}
+        assert list(positions.values()) == [root, left, right, upstairs][:max_nodes]
+        assert sub["hops"] == [0] + [1] * (max_nodes - 1)
+        edges = [(positions[e["source"]], positions[e["target"]], e["length_m"])
+                 for e in sub["edges"]]
+        assert edges == [(left, root, 1), (root, right, 2), (root, upstairs, 5)][:max_nodes - 1]
+    assert len(digests) == 2
+
+
+def test_bfs_signed_zero_branches_keep_the_same_successor_across_episode_uuids():
+    root, neg, pos = [0, 0, 2], [-0.0, 0, 0], [+0.0, 0, 0]
+    left, right = [-2, 0, 0], [2, 0, 0]
+    # These UUIDs reverse the ID order of the two zero nodes.
+    for episode_id in ("00000000-0000-4000-8000-000000000001",
+                       "00000000-0000-4000-8000-000000000006"):
+        ledger = RobotLocalRouteLedger("r")
+        _append(ledger, episode_id=episode_id,
+                points=[left, neg, root, pos, right, pos, root])
+        topology = _memory([ledger], 1, {"r": 1})["traversed_topology"]
+        sub = bfs_subgraph(topology, "r", max_nodes=4)
+        positions = [node["position_xyz"] for node in sub["nodes"]]
+        assert positions == [root, neg, pos, left]
+        assert [p[0].hex() for p in positions[1:3]] == [(-0.0).hex(), (+0.0).hex()]

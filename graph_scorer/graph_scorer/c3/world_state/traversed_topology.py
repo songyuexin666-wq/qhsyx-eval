@@ -134,6 +134,15 @@ def bfs_subgraph(topology: Mapping[str, Any], robot_id: str, *, max_hops: int = 
     if root is None:
         return {}
     nodes = {n["node_id"]: n for n in topology["nodes"]}
+
+    # IDs include the episode UUID. Use geometry for both BFS ties and packing.
+    def node_order(node_id: str):
+        node = nodes[node_id]
+        xyz = tuple(node["position_xyz"])
+        # JSON distinguishes -0.0 and +0.0 even though their numeric values tie.
+        signs = tuple(math.copysign(1.0, value) for value in xyz)
+        return node["floor"], xyz, signs, node_id
+
     adjacency = {key: [] for key in nodes}
     for edge in topology["edges"]:
         adjacency[edge["source"]].append(edge["target"])
@@ -144,17 +153,24 @@ def bfs_subgraph(topology: Mapping[str, Any], robot_id: str, *, max_hops: int = 
         current = queue.popleft()
         if hops[current] >= max_hops:
             continue
-        for neighbor in sorted(adjacency[current]):
+        for neighbor in sorted(adjacency[current], key=node_order):
             if neighbor in hops:
                 continue
             hops[neighbor] = hops[current] + 1
             queue.append(neighbor)
             if len(hops) == max_nodes:
                 break
-    selected = sorted(hops, key=lambda key: (hops[key], key))
+    selected = sorted(hops, key=lambda key: (hops[key], node_order(key)))
+    edges = []
+    for edge in topology["edges"]:
+        a, b = edge["source"], edge["target"]
+        if a in hops and b in hops:
+            source, target = sorted((a, b), key=node_order)
+            edges.append({**edge, "source": source, "target": target})
+    edges.sort(key=lambda e: (node_order(e["source"]), node_order(e["target"])))
     return {
         "nodes": [nodes[key] for key in selected], "hops": [hops[key] for key in selected],
-        "edges": [e for e in topology["edges"] if e["source"] in hops and e["target"] in hops],
+        "edges": edges,
     }
 
 

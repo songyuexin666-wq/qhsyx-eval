@@ -294,10 +294,11 @@ def test_semantic_teacher_controls_fail_explicitly():
 
 @pytest.mark.parametrize('sampling', [False, True])
 @pytest.mark.parametrize('scale', [0., .1])
-def test_four_controls_on_actual_upstream_replay(tmp_path, sampling, scale):
+@pytest.mark.parametrize('compression', ['none', 'zlib1'])
+def test_four_controls_on_actual_upstream_replay(tmp_path, sampling, scale, compression):
     import embodied
     from train_c3_dreamerv3_official import resolve_teacher_controls, configure_teacher_replay, TeacherSequenceSelector
-    replay=embodied.Replay(length=2,capacity=8,chunksize=2,directory=str(tmp_path/'replay'))
+    replay=embodied.Replay(compression=compression, length=2,capacity=8,chunksize=2,directory=str(tmp_path/'replay'))
     for index in range(4):
         replay.add(dict(teacher_mask=np.bool_(index < 2),is_first=np.bool_(index%2==0),
                         is_last=np.bool_(index%2==1), plan=np.int32(0),
@@ -309,3 +310,46 @@ def test_four_controls_on_actual_upstream_replay(tmp_path, sampling, scale):
     assert (stats is not None) is sampling
     if sampling or scale: assert audit['teacher_actionable_rows']==1
     replay.workers.shutdown(wait=True)
+
+
+@pytest.mark.parametrize('compression', ['none', 'zlib1'])
+@pytest.mark.parametrize('semantic', [False, True])
+def test_teacher_selector_and_audit_skip_non_teacher_candidates(monkeypatch, compression, semantic):
+    import embodied
+    from embodied.core.chunk import Chunk
+    from train_c3_dreamerv3_official import configure_teacher_replay, resolve_teacher_controls
+
+    replay = embodied.Replay(length=3, capacity=128, chunksize=1024, compression=compression)
+    for index in range(81):
+        # Teacher-false OPEN directly before GOTO must not supply a teacher event.
+        skill = 0 if index == 68 else 7
+        if semantic:
+            candidates = np.zeros((2, 3, 10), np.float32)
+            candidates[0, 0, skill] = 1
+            payload = dict(candidate_valid=np.ones(2, bool), candidate_semantics=candidates)
+        else:
+            candidates = np.zeros((2, 3, 12), np.float32)
+            candidates[0, 0, 5 if skill == 0 else 6] = 1
+            payload = dict(candidatevalid=np.ones(2, np.float32), candidates=candidates.flatten())
+        graph = np.zeros((3, 70), np.float32)
+        graph[:, 45] = index >= 69
+        replay.add(dict(teacher_mask=np.bool_(index in (68, 80)), plan=np.int32(0),
+                        is_first=np.bool_(index == 0), is_last=np.bool_(index == 80),
+                        graphnodes=graph.flatten(), **payload))
+    reads = []
+    original = Chunk.slice
+
+    def track(chunk, index, length, keys=None):
+        reads.append((index, length, set(keys or chunk.keys())))
+        return original(chunk, index, length, keys)
+
+    monkeypatch.setattr(Chunk, 'slice', track)
+    controls = resolve_teacher_controls(True, 0., 0, 1.)
+    audit, mask, sampler = configure_teacher_replay(replay, controls, 1., 0, 123)
+    assert mask and audit['teacher_actionable_rows'] == 1
+    assert max(length for _, length, _ in reads) <= 16
+    assert {index for start, length, keys in reads if any(
+        key.startswith('candidate') for key in keys) for index in range(start, start + length)} == {68}
+    assert sampler['event_items']['GOTO'] == 3
+    assert sampler['event_items']['FLOOR_TRANSITION'] == 2
+    assert sampler['event_items']['ENTER_BEHIND_DOOR'] == 0

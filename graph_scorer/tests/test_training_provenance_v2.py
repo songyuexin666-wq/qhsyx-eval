@@ -116,10 +116,11 @@ def test_b_checks_evicted_reset_history_and_accepts_empty_current_view(request):
         finalize('task_disjoint')
 
 
-def test_real_replay_records_actual_stepids_across_chunk_and_eviction(tmp_path):
+@pytest.mark.parametrize('compression', ['none', 'zlib1'])
+def test_real_replay_records_actual_stepids_across_chunk_and_eviction(compression, tmp_path):
     import embodied
     from c3_training_provenance import add_replay_row, publish_reset_identities
-    replay=embodied.Replay(length=2, capacity=3, chunksize=2, directory=str(tmp_path/'replay'))
+    replay=embodied.Replay(compression=compression, length=2, capacity=3, chunksize=2, directory=str(tmp_path/'replay'))
     replay.save_wait=True
     reset=dict(scene_id='s',episode_seed=1,spawn_center_xyz=[0,0,0],robot_spawns_xyz={'g1':[0,0,0]})
     for i in range(12):
@@ -139,7 +140,8 @@ def test_real_replay_records_actual_stepids_across_chunk_and_eviction(tmp_path):
 
 
 @pytest.mark.parametrize('tamper', [None, 'x', 'plan', 'immutable_extra'])
-def test_actual_teacher_import_and_mutable_cache_pass_c5(request, tamper):
+@pytest.mark.parametrize('compression', ['none', 'zlib1'])
+def test_actual_teacher_import_and_mutable_cache_pass_c5(compression, request, tamper):
     import embodied
     import elements
     import shutil
@@ -168,12 +170,12 @@ def test_actual_teacher_import_and_mutable_cache_pass_c5(request, tamper):
     shutil.copytree(source/'ckpt',run/'ckpt')
     shutil.copy2(source/'config.yaml',run/'config.yaml')
     shutil.copy2(source/'integration.json',run/'integration.json')
-    replay=embodied.Replay(length=2,capacity=8,chunksize=2,directory=str(run/'replay'),save_wait=True)
+    replay=embodied.Replay(compression=compression, length=2,capacity=8,chunksize=2,directory=str(run/'replay'),save_wait=True)
     spaces={k:elements.Space(v.dtype,v.shape[1:]) for k,v in obs.items()}
     ext={k:elements.Space(v.dtype,v.shape[1:]) for k,v in extras.items()}
     import_scratch_teachers(replay,[teacher],spaces,ext,run)
     chunk=next(chunk for chunk in replay.chunks.values() if chunk.length==2)
-    replay.update({'stepid':chunk.data['stepid'][None].copy(),
+    replay.update({'stepid':chunk.slice(0, 2, ['stepid'])['stepid'][None],
                    'dyn/deter':np.ones((1,2,4),np.float32),
                    'dyn/stoch':np.ones((1,2,2,2),np.float32)})
     replay.save(); replay.workers.shutdown(wait=True)
@@ -197,11 +199,12 @@ def test_actual_teacher_import_and_mutable_cache_pass_c5(request, tamper):
 
 
 @pytest.mark.parametrize('damage', [None, 'delete_middle', 'delete_tail_chunk', 'extra', 'hash', 'nonempty_tail', 'undeclared'])
-def test_real_replay_inventory_accepts_only_recorded_empty_tails(tmp_path, damage):
+@pytest.mark.parametrize('compression', ['none', 'zlib1'])
+def test_real_replay_inventory_accepts_only_recorded_empty_tails(compression, tmp_path, damage):
     import embodied
     from c3_training_provenance import publish_replay_inventory, verify_replay_inventory
     from c3_holdout_audit import replay_contains_trajectory
-    replay=embodied.Replay(length=2,capacity=20,chunksize=2,directory=str(tmp_path/'replay'),save_wait=True)
+    replay=embodied.Replay(compression=compression, length=2,capacity=20,chunksize=2,directory=str(tmp_path/'replay'),save_wait=True)
     for i in range(6):
         replay.add(dict(is_first=np.bool_(i==0),is_last=np.bool_(i==5),plan=np.int32(0),
                         x=np.int32(i),candidates=np.ones(3,np.float32),candidatevalid=np.ones(1,np.float32)))
@@ -235,11 +238,12 @@ def test_selected_asset_failure_is_recorded_and_closed(tmp_path):
 
 
 
-def test_real_replay_inventory_retains_empty_tail_after_resume(tmp_path):
+@pytest.mark.parametrize('compression', ['none', 'zlib1'])
+def test_real_replay_inventory_retains_empty_tail_after_resume(compression, tmp_path):
     import embodied
     from c3_training_provenance import publish_replay_inventory, verify_replay_inventory
     def new():
-        return embodied.Replay(length=2,capacity=20,chunksize=2,directory=str(tmp_path/'replay'),save_wait=True)
+        return embodied.Replay(compression=compression, length=2,capacity=20,chunksize=2,directory=str(tmp_path/'replay'),save_wait=True)
     replay=new()
     for i in range(2): replay.add(dict(is_first=np.bool_(i==0),is_last=np.bool_(i==1),plan=np.int32(0)))
     replay.save(); replay.workers.shutdown(wait=True)

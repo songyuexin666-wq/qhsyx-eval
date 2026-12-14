@@ -1,7 +1,8 @@
 """Opt-in fixed-location synthetic post-admission faults; real gates stay authoritative."""
-import json
+from copy import deepcopy
 from pathlib import Path
 import numpy as np
+from c3_evaluation_contract import file_sha256
 from graph_scorer.c3.planning.canonical import sha256_hex
 from graph_scorer.c3.planning.feasibility_contract import CHANNELS,SKILLS,require_sha256
 
@@ -29,6 +30,99 @@ def validate_protocol(value):
     if value['skill'] not in SKILLS or len(set(value['rule_mask']))!=len(value['rule_mask']):
         raise ValueError('invalid stress skill or repeated rule mask')
     return dict(value)
+
+
+_FIXED_PREFIX = 'nsr-stress-fixed-'
+_SEEDS = ('reset_seed', 'semantic_seed', 'interaction_failure_seed')
+
+
+def _fixed_protocol(row):
+    """Bind the exact expanded assignment (including all three seeds) in the v1 ID."""
+    variants = row.get('task_variants', ())
+    if len(variants) != 1:
+        raise ValueError('fixed stress requires one variant')
+    variant = variants[0]
+    if any(k in variant for k in ('scene', 'scene_id', 'scene_sha256', 'navmesh',
+                                  'scene_dataset_config', 'scene_schedule', 'task_variants')):
+        raise ValueError('stress variant cannot override scene or schedule')
+    if any(row.get(k) != v for k, v in variant.items()):
+        raise ValueError('stress assignment differs from its variant')
+    if (variant.get('condition_id') != 'default' or not variant.get('protocol_episode_id')
+            or not variant.get('spawn_center_xyz')
+            or any(type(variant.get(k)) is not int or variant[k] < 0 for k in _SEEDS)):
+        raise ValueError('fixed stress requires a default episode, spawn and three seeds')
+    if row.get('interaction_failure_probability', 0):
+        raise ValueError('stress requires its own exclusive fault stream')
+
+    targets = variant.get('skill_targets', ())
+    goal = next((t.get('semantic_goal', {}) for t in variant['taskir']['subtasks']
+                 if t['type'] == 'manipulate'), {})
+    target = targets[0] if targets else {}
+    facility = target.get('facility', {})
+    if target.get('kind') == 'door':
+        skill = 'OPEN'
+    elif (target.get('kind') == 'button' and facility.get('type') == 'elevator'
+          and facility.get('action') == 'call' and facility.get('served_floor') == 0):
+        skill = 'PRESS'
+    else:
+        raise ValueError('expected first door or ground-floor elevator call button')
+    if goal.get('operation') != skill.lower() or goal.get('label') != target.get('label'):
+        raise ValueError('first stress target differs from task')
+    return validate_protocol(dict(schema='c3_nsr_stress_v1', scope='formal_independent',
+        protocol_id=_FIXED_PREFIX + sha256_hex(row), scene_sha256=row['scene_sha256'],
+        robot_id='g1', skill=skill, target_id=target['target_id'],
+        seed=variant['interaction_failure_seed'], failure_probability=.10, window=64,
+        alternatives=[], rule_mask=['interactable'], arms=['static_rules', 'dynamic_kb', 'kb_residual']))
+
+
+def fixed_stress_cases(default_spec):
+    """Split a default benchmark into independent one-reset stress workers."""
+    kwargs = default_spec['kwargs']
+    if (kwargs.get('schedule_semantics') != 'benchmark_per_scene_v1'
+            or kwargs.get('episode_segments') != 64
+            or any(kwargs.get(k) for k in ('scene_schedule', 'task_variants',
+                    'episode_index_offset', 'interaction_failure_probability', 'nsr_stress_protocol'))):
+        raise ValueError('unmodified default benchmark required')
+    cases = []
+    seen = set()
+    for scene in default_spec['worker_scenes']:
+        if scene['scene_sha256'] != file_sha256(scene['scene']):
+            raise ValueError('stress scene asset mismatch')
+        if scene.get('interaction_failure_probability') or not scene.get('task_variants'):
+            raise ValueError('default scene with variants and no faults required')
+        for variant in scene['task_variants']:
+            # Mirror worker_specs: expand the sole variant onto the scene as well.
+            row = deepcopy({**scene, **variant, 'task_variants': [variant]})
+            protocol = _fixed_protocol(row)
+            episode_id = variant['protocol_episode_id']
+            if episode_id in seen:
+                raise ValueError('duplicate stress episode')
+            seen.add(episode_id)
+            output = Path(kwargs['output']).parent / 'nsr-stress' / protocol['protocol_id']
+            worker = deepcopy({k: v for k, v in default_spec.items() if k != 'worker_scenes'})
+            worker['worker_scenes'] = [row]
+            worker['kwargs'].update(output=str(output), nsr_enabled=True, kb_enabled=True,
+                                    nsr_entity_capacity=128, nsr_stress_protocol=deepcopy(protocol))
+            cases.append(dict(episode_id=episode_id, worker_spec=worker, protocol=protocol))
+    return cases
+
+
+def validate_stress_assignment(protocol, base, schedule, semantics, offset, probability, segments):
+    """Keep legacy fixed scenes, or admit one fully bound benchmark assignment."""
+    if protocol['scene_sha256'] != file_sha256(base['scene']):
+        raise ValueError('stress scene asset mismatch')
+    if probability:
+        raise ValueError('stress requires its own exclusive fault stream')
+    if not schedule and not base['task_variants'] and not protocol['protocol_id'].startswith(_FIXED_PREFIX):
+        return
+    if semantics != 'benchmark_per_scene_v1' or len(schedule) != 1 or offset != 0:
+        raise ValueError('fixed stress requires a single benchmark scene at offset zero')
+    row = schedule[0]
+    # worker_specs also mirrors task_variants and other scene fields into kwargs.
+    if sha256_hex(base) != sha256_hex({k: row.get(k) for k in base}):
+        raise ValueError('stress scene schedule differs from worker assignment')
+    if _fixed_protocol(row) != protocol or segments != protocol['window']:
+        raise ValueError('stress assignment differs from bound protocol')
 
 
 class PostAdmissionFault:

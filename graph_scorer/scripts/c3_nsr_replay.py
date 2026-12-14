@@ -96,6 +96,8 @@ def validate_target_fields(rows):
 
 def validate_target_replay(replay):
     for chunk in replay.chunks.values():
-        if chunk.data and chunk.length:
-            validate_target_fields({k:v[:chunk.length] for k,v in chunk.data.items()
-                                    if k.startswith('nsr_next_')})
+        if chunk.length:
+            keys = [k for k in chunk.keys() if k.startswith('nsr_next_')]
+            # Bound the target audit independently of the logical chunk size.
+            for start in range(0, chunk.length, 16):
+                validate_target_fields(chunk.slice(start, min(16, chunk.length-start), keys))

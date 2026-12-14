@@ -34,7 +34,10 @@ def fair_commands(config, output):
         *common,'--actor-type','semantic_set','--action-input','semantic_action_v2','--nsr-enabled',
         '--feasibility-mode',mode,'--logdir',str(Path(output)/mode)] for mode in MODES}
     from train_c3_dreamerv3_official import argument_parser
-    for command in commands.values(): argument_parser().parse_args(command[2:])
+    for command in commands.values():
+        parsed=argument_parser().parse_args(command[2:])
+        if parsed.replay_size!=100000 or parsed.replay_compression!='zlib1':
+            raise ValueError('fair NSR runs require replay-size100000 and replay-compression zlib1')
     spec=json.loads(Path(common[common.index('--worker-spec')+1]).read_text())
     if spec.get('kwargs',{}).get('kb_enabled') or spec.get('kwargs',{}).get('nsr_stress_protocol'):
         raise ValueError('fair comparison requires a common KB-off, non-stress worker spec')
@@ -66,6 +69,9 @@ def verify_fair_runs(runs):
         if reference is None: reference=cfg
         elif cfg!=reference: raise ValueError('actual training backbone/decoder/BC/budget configs differ')
         integration=json.loads((run/'integration.json').read_text())
+        for storage,key in ((cfg.get('replay'),'size'),(integration.get('replay_storage'),'capacity')):
+            if not isinstance(storage,dict) or storage.get(key)!=100000 or storage.get('compression')!='zlib1':
+                raise ValueError(f'{mode} requires replay capacity 100000 and zlib1 in config and integration')
         # These bind environment budgets/source/teacher/C6 independently of model capacity.
         normalized=deepcopy(integration)
         normalized.pop('nsr_evaluation_binding',None)

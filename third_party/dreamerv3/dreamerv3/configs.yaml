@@ -44,6 +44,8 @@ defaults:
     priosignal: model
     recexp: 1.0
     chunksize: 1024
+    compression: none
+    migrate_legacy: False
 
   run:
     steps: 1e10

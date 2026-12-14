@@ -28,7 +28,8 @@ def test_actual_b_finalize_preserves_reset_coverage_through_alias(request,aliase
 
 
 @pytest.mark.parametrize('tamper',[None,'x'])
-def test_real_teacher_import_alias_keeps_owner_and_inventory_tails(request,monkeypatch,tamper):
+@pytest.mark.parametrize('compression',['none','zlib1'])
+def test_real_teacher_import_alias_keeps_owner_and_inventory_tails(request,monkeypatch,tamper,compression):
     import c3_training_provenance as provenance
     from test_training_provenance_v2 import test_actual_teacher_import_and_mutable_cache_pass_c5
     original=provenance.publish_reset_identities
@@ -39,4 +40,4 @@ def test_real_teacher_import_alias_keeps_owner_and_inventory_tails(request,monke
     monkeypatch.setattr(provenance,'publish_reset_identities',publish_then_alias)
     # Executes real Replay, teacher import, persisted empty-tail inventory and
     # actual finalize. The tampered teacher must still be rejected by its owner.
-    test_actual_teacher_import_and_mutable_cache_pass_c5(request,tamper)
+    test_actual_teacher_import_and_mutable_cache_pass_c5(compression,request,tamper)
