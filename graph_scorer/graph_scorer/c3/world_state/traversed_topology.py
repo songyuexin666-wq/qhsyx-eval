@@ -138,7 +138,10 @@ def bfs_subgraph(topology: Mapping[str, Any], robot_id: str, *, max_hops: int = 
     # IDs include the episode UUID. Use geometry for both BFS ties and packing.
     def node_order(node_id: str):
         node = nodes[node_id]
-        return node["floor"], tuple(node["position_xyz"]), node_id
+        xyz = tuple(node["position_xyz"])
+        # JSON distinguishes -0.0 and +0.0 even though their numeric values tie.
+        signs = tuple(math.copysign(1.0, value) for value in xyz)
+        return node["floor"], xyz, signs, node_id
 
     adjacency = {key: [] for key in nodes}
     for edge in topology["edges"]:

@@ -178,3 +178,19 @@ def test_bfs_orders_branches_and_edges_independently_of_episode_uuid(max_nodes):
                  for e in sub["edges"]]
         assert edges == [(left, root, 1), (root, right, 2), (root, upstairs, 5)][:max_nodes - 1]
     assert len(digests) == 2
+
+
+def test_bfs_signed_zero_branches_keep_the_same_successor_across_episode_uuids():
+    root, neg, pos = [0, 0, 2], [-0.0, 0, 0], [+0.0, 0, 0]
+    left, right = [-2, 0, 0], [2, 0, 0]
+    # These UUIDs reverse the ID order of the two zero nodes.
+    for episode_id in ("00000000-0000-4000-8000-000000000001",
+                       "00000000-0000-4000-8000-000000000006"):
+        ledger = RobotLocalRouteLedger("r")
+        _append(ledger, episode_id=episode_id,
+                points=[left, neg, root, pos, right, pos, root])
+        topology = _memory([ledger], 1, {"r": 1})["traversed_topology"]
+        sub = bfs_subgraph(topology, "r", max_nodes=4)
+        positions = [node["position_xyz"] for node in sub["nodes"]]
+        assert positions == [root, neg, pos, left]
+        assert [p[0].hex() for p in positions[1:3]] == [(-0.0).hex(), (+0.0).hex()]
