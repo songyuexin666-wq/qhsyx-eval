@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from formal_protocol import file_sha256, verified_file
-from study import (ARMS, BASELINES, MAIN, ROOT, SUITES, TRAINABLE, freeze_commit, full_options,
+from study import (WORLD, ARMS, BASELINES, MAIN, ROOT, SUITES, TRAINABLE, freeze_commit, full_options,
                    key, matrix, read, study_config, verify_receipts, write_once)
 
 METRICS = ('task_complete', 'coverage_fraction', 'minimum_floor_coverage_fraction', 'return_',
@@ -95,6 +95,10 @@ def read_result(args, lock, suite, stage, method, seed, steps, provenance):
     req, binding = manifest['request'], read(run / 'suite_binding.json')
     if any(binding.get(k) != v for k,v in manifest['formal_binding'].items()):
         raise ValueError('评估数据绑定偏离预注册计划')
+    from study import opening_approval
+    if binding.get('opening_sha256') != opening_approval(args.protocol.parent/'opening.json',
+                                                         args.protocol_sha256, args.release_sha256):
+        raise ValueError('开封记录不一致')
     if (claim['release_sha256'] != args.release_sha256 or manifest['run_id'] != claim['run_id']
             or binding['release_sha256'] != args.release_sha256
             or binding['protocol_sha256'] != args.protocol_sha256 or req['phase'] != 'formal'
@@ -156,7 +160,7 @@ def tables(args, p):
             summary = dict(header, **dict(zip(METRICS, data.mean((0,1)))))
             if method in MAIN and steps == p['budgets'][-1]:
                 outputs['main'].append(summary)
-            if method in ARMS:
+            if method in WORLD:
                 outputs['sample_efficiency'].append(summary)
             for scene in sorted(set(scenes)):
                 part = data[:,np.asarray(scenes)==scene,:]
@@ -164,6 +168,8 @@ def tables(args, p):
                                                  **dict(zip(METRICS,part.mean((0,1))))))
             targets = []
             if method in MAIN - {'lift_nsr'} and steps == p['budgets'][-1]:
+                targets.append('lift_nsr')
+            if method in {'m2_blackbox','no_feas'} and steps != p['budgets'][-1]:
                 targets.append('lift_nsr')
             if method in {'m2_blackbox','no_feas'}:
                 targets.append('nsr')

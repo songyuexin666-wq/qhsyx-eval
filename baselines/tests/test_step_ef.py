@@ -17,7 +17,7 @@ def inputs(tmp_path):
     train = tmp_path / 'train.json'
     write_once(train, dict(qualification='habitat_observed_exploration',
                            kwargs={'candidate_abi': 'semantic_v2'}))
-    suites = {s: dict(parent_frozen_sha256=str(i+1)*64, episodes=2, max_segments=64)
+    suites = {s: dict(parent_frozen_sha256=str(i+1)*64, episodes=(60,120)[i], max_segments=64)
               for i, s in enumerate(SUITES)}
     handoff = tmp_path / 'handoff.json'
     write_once(handoff, dict(accepted=True, suites=suites))
@@ -172,6 +172,8 @@ def test_paired_tables(tmp_path, monkeypatch):
     import study_reports as reports
     req = inputs(tmp_path)
     p = read(req.protocol)
+    for suite in p['suites'].values():
+        suite['episodes'] = 2  # synthetic table fixture only
     lock = dict(stage='F', protocol_sha256=req.protocol_sha256, runs={})
     path = tmp_path/'experiment_manifest.json'
     write_once(path, lock)
@@ -190,8 +192,8 @@ def test_paired_tables(tmp_path, monkeypatch):
     def rows(name):
         with (args.output/(name+'.csv')).open() as f:
             return list(csv.DictReader(f))
-    assert len(rows('main')) == 14 and len(rows('sample_efficiency')) == 12
-    assert len(rows('per_scene')) == 44
+    assert len(rows('main')) == 14 and len(rows('sample_efficiency')) == 16
+    assert len(rows('per_scene')) == 48
     for row in rows('paired_ci'):
         assert float(row['low']) == float(row['high']) == int(row['target']=='nsr')
     assert len(read(args.output/'table_provenance.json')['outputs']) == 5
@@ -219,7 +221,7 @@ def test_step_e_receipts_and_f_training_gate(tmp_path, monkeypatch, capsys):
     request = replace(request, protocol_sha256=file_sha256(request.protocol))
     reports.print_matrix(protocol)
     rows = capsys.readouterr().out.splitlines()
-    assert len(rows) == 1 + 30 + 66 + 18
+    assert len(rows) == 1 + 33 + 72 + 24
     cfg = tmp_path/'full.json'
     write_once(cfg, dict(kb=False,critic=True,filter_bc=True,horizon=3,anneal_updates=10))
     runs = []
@@ -264,3 +266,27 @@ def test_step_e_receipts_and_f_training_gate(tmp_path, monkeypatch, capsys):
     (runs[0]/'console.log').write_text('modified')
     with pytest.raises(ValueError,match='SHA-256'):
         plan(f)
+
+
+def test_opening_bound_to_release_and_not_pending(tmp_path):
+    from study import opening_approval
+    path = tmp_path/'opening.json'
+    record = dict(status='pending', approved_by='reviewer', protocol_sha256='a'*64,
+                  experiment_manifest_sha256='b'*64)
+    write_once(path, record)
+    with pytest.raises(ValueError):
+        opening_approval(path, 'a'*64, 'b'*64)
+    path.write_text(json.dumps(dict(record,status='approved')))
+    assert opening_approval(path, 'a'*64, 'b'*64) == file_sha256(path)
+    with pytest.raises(ValueError):
+        opening_approval(path, 'a'*64, 'c'*64)
+
+
+def test_no_partial_suite_or_missing_lift_budget(tmp_path):
+    req = inputs(tmp_path)
+    p = read(req.protocol)
+    assert len(list(matrix(p, {'lift_nsr'}))) == 6
+    p['suites']['suite_b']['episodes'] = 10
+    req.protocol.write_text(json.dumps(p))
+    with pytest.raises(ValueError, match='120'):
+        plan(replace(req,protocol_sha256=file_sha256(req.protocol)))

@@ -108,7 +108,9 @@ def study_config(path, sha):
         check_hash(p[key])
     if set(p['suites']) != set(SUITES):
         raise ValueError('必须同时签收 Suite-A/B')
-    for s in p['suites'].values():
+    for name, s in p['suites'].items():
+        if s['episodes'] != {'suite_a': 60, 'suite_b': 120}[name]:
+            raise ValueError('Step B 20261214 要求完整的 A 60、B 120 回合')
         check_hash(s['parent_frozen_sha256'])
         if any(type(s[k]) is not int or s[k] < 1 for k in ('episodes', 'max_segments')):
             raise ValueError('invalid suite quota')
@@ -125,7 +127,7 @@ def study_config(path, sha):
 def matrix(p, methods):
     for method in sorted(methods):
         for seed in p['training_seeds']:
-            for steps in (p['budgets'] if method in ARMS else p['budgets'][-1:]):
+            for steps in (p['budgets'] if method in WORLD else p['budgets'][-1:]):
                 yield method, seed, steps
 
 
@@ -137,9 +139,10 @@ def freeze_commit(root, head):
     target = subprocess.run(['git', '-C', str(root), 'rev-parse', '--verify',
                              f'refs/tags/{TAG}^{{commit}}'], capture_output=True, text=True)
     commit = target.stdout.strip()
-    if target.returncode or subprocess.run(['git', '-C', str(root), 'merge-base',
-                                           '--is-ancestor', commit, head]).returncode:
-        raise ValueError('未合入冻结版本')
+    actual = subprocess.run(['git', '-C', str(root), 'rev-parse', '--verify', head + '^{commit}'],
+                            capture_output=True, text=True)
+    if target.returncode or actual.returncode or actual.stdout.strip() != commit:
+        raise ValueError('正式运行需检出冻结标签对应的精确提交')
     return commit
 
 
@@ -217,6 +220,16 @@ def validate_suite(req, p, binding):
                    independence_scope=scope_for(req.suite))
 
 
+def opening_approval(path, protocol_sha, release_sha):
+    """Custodian decision is separate from receiving the sealed files."""
+    approval = read(path)
+    if (approval.get('status') != 'approved' or not str(approval.get('approved_by') or '').strip()
+            or approval.get('protocol_sha256') != protocol_sha
+            or approval.get('experiment_manifest_sha256') != release_sha):
+        raise ValueError('正式评测未获得对应冻结清单的开封授权')
+    return file_sha256(path)
+
+
 def load_study(req, root, head):
     p = study_config(req.protocol, req.protocol_sha256)
     verified_file(req.worker_spec, p['train_worker_spec_sha256'])
@@ -267,6 +280,8 @@ def load_study(req, root, head):
         if req.method == 'lift_nsr':
             binding['full_config_sha256'] = verified_file(req.full_config, lock['full_config_sha256'])
         return binding
+    binding['opening_sha256'] = opening_approval(req.protocol.parent / 'opening.json',
+                                                 req.protocol_sha256, req.release_sha256)
     if req.method != 'priority':
         run = Path(lock['runs'][key(req.method, req.seed, req.steps)]['run']).resolve()
         receipt = read(run / 'training_receipt.json')

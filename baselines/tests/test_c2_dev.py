@@ -91,3 +91,77 @@ def test_teacher_check_rejects_missing_kb_or_changed_file(tmp_path):
     path.write_bytes(b"changed")
     with pytest.raises(ValueError, match="校验"):
         check_teacher_arrays(tmp_path, manifest, False)
+
+
+def test_single_train_eval_bound_to_final_agent(tmp_path):
+    from c2_ready import final_agent, summarize, check_dev
+    import json
+    path = tmp_path/'ckpt'/'a'
+    path.mkdir(parents=True)
+    (path.parent/'latest').write_text('a')
+    (path/'agent.pkl').touch()
+    audit = dict(active_teacher_rows=5, last_effective_scale=0)
+    result = dict(trained=True,new_steps=2000,new_updates=30,teacher_bc=dict(semantic_audit=audit))
+    write_once(tmp_path/'result.json',result)
+    with pytest.raises(ValueError):
+        final_agent(tmp_path,2000)
+    (path/'done').touch()
+    assert final_agent(tmp_path,2000) == path/'agent.pkl'
+    audit['active_teacher_rows']=0
+    (tmp_path/'result.json').write_text(json.dumps(result))
+    with pytest.raises(ValueError):
+        final_agent(tmp_path,2000)
+    rows = [dict(scene_id=str(i%5),variant_id='cups' if i<2 else 'other',task_complete=i==0,
+                 collision_count=0,return_=1,coverage_fraction=.9) for i in range(10)]
+    metrics = summarize(dict(episodes=rows,episode_count=10),'cups')
+    assert metrics['scenes']==5 and metrics['cups']['task_complete']==.5
+    write_once(tmp_path/'manifest.json',dict(nsr_derivation={'parent':'sealed'}))
+    with pytest.raises(ValueError):
+        check_dev(tmp_path,tmp_path/'unused','cups')
+
+
+def test_one_dev_run_reuses_checkpoint_without_retraining(tmp_path, monkeypatch):
+    import c2_ready as ready
+    from dataclasses import replace
+    from formal_protocol import file_sha256
+    for name in ('DEV_TRAIN_SPEC','DEV_EVAL_SPEC','DEV_DATA','DEV_KB_TEACHER','TRAIN_POOL'):
+        monkeypatch.setenv(name,str(tmp_path/name))
+    monkeypatch.setenv('CUPS_ID','cups')
+    monkeypatch.setattr(ready,'check_dev',lambda *args:'dev')
+    original = ready.build_plan
+    def plan(req, root):
+        actual = original(replace(req, output_root=tmp_path),root)
+        return replace(actual,run_dir=tmp_path/(req.stage+str(len(calls))))
+    calls = []
+    monkeypatch.setattr(ready,'build_plan',plan)
+    def simulate(plan):
+        calls.append(plan.request.stage)
+        directory = plan.run_dir
+        directory.mkdir()
+        write_once(directory/'run_manifest.json', plan.manifest())
+        if plan.request.stage == 'train':
+            assert plan.request.dev_bc_arm == 'annealed'
+            path = directory/'ckpt'/'id'
+            path.mkdir(parents=True)
+            (path/'agent.pkl').write_bytes(b'agent')
+            (path/'done').touch()
+            (path.parent/'latest').write_text('id')
+            write_once(directory/'capacity.json',dict(decoder=100))
+            write_once(directory/'result.json',dict(trained=True,new_steps=2000,new_updates=30,
+                teacher_bc=dict(semantic_audit=dict(active_teacher_rows=4,last_effective_scale=0))))
+        else:
+            assert plan.request.dev_horizon == 3 and plan.request.teacher is None
+            (directory/'evaluation').mkdir()
+            row = dict(scene_id='a',variant_id='cups',task_complete=True,collision_count=0,return_=1,
+                coverage_fraction=.9,stage_latency=[dict(includes_lazy_compile=True,policy_ms=999),
+                                                    dict(includes_lazy_compile=False,policy_ms=5)])
+            write_once(directory/'evaluation/report.json',dict(episodes=[row]*10,episode_count=10,
+                frozen_sha256='dev',checkpoint_agent_sha256=file_sha256(plan.request.checkpoint)))
+        return 0
+    monkeypatch.setattr(ready,'run',simulate)
+    monkeypatch.setattr(sys,'argv',['c2_ready','run'])
+    ready.main()
+    assert ready.read(tmp_path/'eval1/dev_summary.json')['policy_p95_ms']==5
+    monkeypatch.setattr(sys,'argv',['c2_ready','run','--trained-run',str(tmp_path/'train0')])
+    ready.main()
+    assert calls == ['train','eval','eval']

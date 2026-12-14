@@ -1,3 +1,5 @@
+import os
+import sys
 import tempfile
 import json
 import hashlib
@@ -151,7 +153,10 @@ class HoldoutAuditV2Tests(unittest.TestCase):
              'risk_attitude':'mean', 'precedence':[], 'subtasks':[
             {'id':'coverage_new', 'type':'coverage', 'coverage_target_pct':95, 'priority':2},
             {'id':'relay_new', 'type':'comm_relay', 'support':'coverage_new', 'priority':2}]}
-        result = subprocess.run(['/home/aslam/c3/bin/c3-habitat-python', '-c',
+        # TaskIR schema parsing also runs in the local learner test environment.
+        habitat = '/home/aslam/c3/bin/c3-habitat-python'
+        python = os.environ.get('WORKER_PYTHON') or (habitat if Path(habitat).is_file() else sys.executable)
+        result = subprocess.run([python, '-c',
             'import json,sys; from graph_scorer.c3.task_ir.schema import parse_taskir_auto; '
             '[parse_taskir_auto(x) for x in json.load(sys.stdin)]'],
             input=json.dumps([a, b]), text=True, capture_output=True, check=False)

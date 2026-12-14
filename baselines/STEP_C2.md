@@ -1,6 +1,20 @@
 # 玥鑫的 Step C2 本地实现与 Dev 验收
 
-依据 12 月 14 日重分配方案。当前分支已包含主干 ff36576 和个人 bb57bdf。只使用 Dev。本文给出起始配置，训练预算、阈值和损失权重都尚未通过真实场景选优。新代码改变了模型运行时来源摘要，旧 checkpoint 仍须通过主线绑定校验，不能靠重写摘要强行复用。
+依据 12 月 14 日重分配方案。当前分支已包含主干 38d3af1 和个人 bb57bdf。只使用 Dev。本文给出起始配置，训练预算、阈值和损失权重都尚未通过真实场景选优。新代码改变了模型运行时来源摘要，旧 checkpoint 仍须通过主线绑定校验，不能靠重写摘要强行复用。
+
+## 当前先跑一次完整 Dev 闭环
+
+暂缓下方消融。只用独立 Dev 数据，训练池教师需带 KB 扩展。设置 DEV_TRAIN_SPEC、TRAIN_POOL、DEV_KB_TEACHER、DEV_EVAL_SPEC、DEV_DATA 与实际变体 CUPS_ID。前十个回合需包含该任务，检查汇总的 scenes 是否覆盖五场景。使用服务器 c3-dreamer 环境，GPU0 学习，GPU1 仿真。
+
+```bash
+bash Coding/start_session.sh "C2 Dev 单次验收"
+PY=/home/aslam/anaconda3/envs/c3-dreamer/bin/python
+nvidia-smi
+df -h /home/aslam/c3/outputs_ijcai2027
+"$PY" baselines/c2_ready.py check && "$PY" baselines/c2_ready.py run
+```
+
+默认单种子 2000 步、语义教师过滤和退火、H=3 贪心闭环。输出位于评估运行目录 dev_summary.json。训练成功但评估失败时，保持代码和参数不变，用 `"$PY" baselines/c2_ready.py run --trained-run "$TRAIN_DIR"` 复用训练目录。单次结果只有绝对延迟，无增量延迟与对照收益。不得直接进入主表。
 
 ## 从观测到一次决策
 

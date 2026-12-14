@@ -22,8 +22,8 @@ python baselines/run_yuexin_experiment.py plan --method no_feas --worker-spec "$
   "train_worker_spec_sha256":"...","teacher_manifest_sha256":"...","teacher_pool_sha256":"...",
   "teacher_base":"teacher_base","teacher_kb_manifest_sha256":"...","handoff_sha256":"...",
   "suites":{
-    "suite_a":{"parent_frozen_sha256":"...","episodes":10,"max_segments":64},
-    "suite_b":{"parent_frozen_sha256":"...","episodes":10,"max_segments":64}
+    "suite_a":{"parent_frozen_sha256":"...","episodes":60,"max_segments":64},
+    "suite_b":{"parent_frozen_sha256":"...","episodes":120,"max_segments":64}
   }
 }
 ```
@@ -66,3 +66,10 @@ python baselines/study_reports.py tables "${common[@]}" "${f[@]}" --output "$TAB
 ```
 
 按矩阵替换方法与阶段。Priority 不传 checkpoint。只有 nsr、lift_nsr 输出三通道开环指标。check 不做实际数据审计。run 在读取派生包前独占登记 evaluation_claims，失败后保留记录，需人工核查。所有执行者共用同一个协议目录。表格需集齐所有凭据，包含主表、场景表、样本效率、按训练种子和场景聚类配对的 5000 次 bootstrap 区间及开环 JSON。比例单位为 0 到 1，差值为 target 减 method，成本越低越好。table_provenance.json 保存来源和哈希。
+
+
+## 2026-12-14 交接后的执行约束
+
+Step B 私有包的摘要与套件父清单摘要不同。按 docs/yingqi/STEP_B_HANDOFF_20261214.md 私下核对包和 189 个文件，确认实际签收后再登记 handoff.json。只允许 A 60、B 120 条的完整配额，残缺规则 30 例独立报告。Step E 无需冻结标签即可先训练，Priority 无训练任务。Step E 的 seal 需等 Step D。在 v2.1-nsr-frozen 精确提交上封存和运行 Step F。完整 lift_nsr 与 no_feas、m2_blackbox、nsr 均覆盖各预算，三臂公平审计仍只比较后三者。旧矩阵不能直接复用，须在开跑前确定训练成本与协议。
+
+正式开封前由保管人将团队的真实授权记录写入协议同级 opening.json。字段为 status（获准时为 approved）、approved_by（签收负责人）、protocol_sha256 与 experiment_manifest_sha256（最终 F 清单摘要）。此文件用于记录授权，无法验证签名人身份。pending 时不运行正式评测。授权摘要进入评估绑定，汇总时再次核对。切勿为通过检查自行填入批准状态。
