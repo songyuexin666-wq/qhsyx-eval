@@ -102,6 +102,7 @@ class ExperimentRequest:
     m1_variant: str = "semantic"
     dev_decoder_units: int | None = None
     dev_profile: bool = False
+    dev_bc_arm: str | None = None
     dev_horizon: int | None = None
     dev_tau: float = .5
     teacher_pool: Path | None = None
@@ -193,6 +194,8 @@ class PolicyAdapter:
         run_id = (
             f"yuexin_{request.phase}_{request.method}_{request.suite}_"
             f"s{request.seed}_b{request.steps}_{git_sha[:7]}_{timestamp}")
+        if request.dev_bc_arm:
+            run_id += "_bc_" + request.dev_bc_arm
         if request.m1_variant == "slot_ablation":
             run_id += "_slot_ablation"
         if request.stage != "train":
@@ -227,6 +230,12 @@ def _git(repo_root: Path, *args: str) -> str:
 
 
 def _validate_request(request: ExperimentRequest, definition: MethodDefinition) -> None:
+    if request.dev_bc_arm is not None:
+        from study import BC_ARMS
+        if (request.dev_bc_arm not in BC_ARMS or request.phase != "smoke"
+                or request.method != "lift_nsr" or request.stage != "train"
+                or bool(request.teacher) != (request.dev_bc_arm != "none")):
+            raise ValueError("BC 分组仅限 Dev LIFT-NSR 训练，除 none 外需同一教师池")
     if request.dev_decoder_units is not None or request.dev_profile:
         if (request.phase!='smoke' or request.stage!='train' or request.method not in WORLD
                 or (request.dev_decoder_units is not None and request.dev_decoder_units<0)):
@@ -456,13 +465,16 @@ def world_command(req, root, run_dir, binding):
     if req.dev_profile:
         common.append("--profile-updates")
     if req.teacher:
+        scale = 0 if req.dev_bc_arm == "sample" else (binding or {}).get("bc_scale", .03)
+        if scale > 0:
+            common.extend(["--min-teacher-rows-per-update", "1"])
         common.extend(["--teacher-dataset", str(req.teacher), "--semantic-teacher-train-pool",
                        str(req.teacher_pool), "--teacher-sampling-enabled", "--teacher-bc-scale",
-                       str((binding or {}).get("bc_scale", .03))])
+                       str(scale)])
     else:
         common.extend(["--no-teacher-sampling-enabled", "--teacher-bc-scale", "0"])
     if req.method == "lift_nsr":
-        options=full_options(req.full_config)
+        options=full_options(req.full_config, req.dev_bc_arm)
         if not req.teacher and ('--teacher-bc-soft-targets' in options or '--teacher-bc-filter-enabled' in options
                 or int(options[options.index('--teacher-bc-anneal-updates')+1])):
             raise ValueError('BC 调参需要明确的教师轨迹')

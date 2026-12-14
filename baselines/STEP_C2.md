@@ -57,3 +57,47 @@ python baselines/c2_dev_report.py pareto "$E0" "$E1" "$E3" "$E5" --output "$OUT/
 使用独立 Dev 压力数据。主线 c3_nsr_stress_v1 需预注册固定 robot_id、target_id、skill、scene_sha256、seed、故障概率、window、rule_mask 和 alternatives 物理动作 ID。用 c3_nsr_experiments.py stress 先生成 stress-worker.json，再按此配置采集独立压力集并绑定模型。另建运行目录用相同配置执行 --execute。三臂共用 checkpoint 和输入，evaluation_args 用 --action-selection greedy，--max-segments 与 window 一致，调整 --dev-plan-horizon、--dev-failure-gain、--dev-lambda-res。静态组去除经验，动态组关闭残差，第三组保留两者。stress-summary 同时给出可比决策条件下的避坑率、全回合保守比例和任务完成率。以全回合避坑率达到 90% 且高于静态组判定，未触发、无替代和提前结束不算避坑成功。
 
 Suite-C 使用 `python graph_scorer/scripts/run_c3_nsr_pair.py --config "$PAIR_CONFIG" --output "$OUT/suite_c"`。顶层 schema 为 c3_suite_c_v1，scope 为 dev_engineering_smoke，cases 至少包含 split_floor 和 tool_return 各一项。每项指定 kind、worker_sha256、scene_sha256、task_sha256 和 pair。前两项摘要取文件字节，任务摘要用主线 sha256_hex 计算 worker_spec.kwargs.taskir。pair 沿用 c3_nsr_pair_protocol_v1，增加 suite_c 等于 kind，填写唯一 nsr-pair- 开头的 protocol_id、scope、worker_spec、worker_python、worker_timeout、prefix_actions、actions、window、followup_seed 和 actor_robot。actions 内 baseline 和 intervention 必须填两个不同的物理动作摘要。场景真实语义和动作需由 Dev 任务清单指定，不能用槽位号或伪造目标代替。该协议验证同观测分叉，无法单凭观测哈希证明所有模拟器隐藏状态相同。
+
+## 合入 38d3af1 后的 M4a 教师实验
+
+在服务器个人仓库根目录运行。仅对未封存 Dev 做调试。训练 worker 使用声明的训练场景，教师仅来自训练池。不要使用 Suite A/B、QA 或旧版 M1 轨迹。先设置 DEV_TRAIN_SPEC（训练 worker JSON）、TRAIN_POOL（声明的训练池 JSON）、DEV_KB_TEACHER（含 manifest.json 的语义教师目录）。如需采集，在可用 GPU 与输出空间核验后，用 kwargs.kb_enabled=true 的训练 worker 配置运行下列命令。输出必须为新的个人目录，保留全部回合。
+
+```bash
+bash Coding/start_session.sh "C2 Dev 教师实验"
+export LEARNER_PYTHON=/home/aslam/anaconda3/envs/c3-dreamer/bin/python
+export WORKER_PYTHON=/home/aslam/c3/bin/c3-habitat-python
+export PYTHONPATH="$PWD/graph_scorer:$PWD/graph_scorer/scripts:$PWD/third_party/dreamerv3"
+nvidia-smi
+df -h /home/aslam/c3/outputs_ijcai2027
+# 仅在缺少同源 KB 教师数据时执行
+"$LEARNER_PYTHON" graph_scorer/scripts/collect_c3_semantic_teacher.py \
+  --worker-spec "${DEV_TRAIN_SPEC:?}" --train-pool "${TRAIN_POOL:?}" --worker-python "$WORKER_PYTHON" \
+  --worker-gpu-offset 1 --output "${DEV_KB_TEACHER:?}" --episodes 32 --max-segments 64 --seed 20261208
+```
+
+六臂依次为无教师、只采样教师、固定硬标签、语义软标签、增加优势过滤、再叠加退火。sample 与 hard 分离教师轨迹进入 Replay 的影响和 BC 梯度的影响。过滤组将低于 Actor 参考值减 margin 的备选概率归还教师首选。参考值来自候选 TD 头，早期估值噪声可能导致误过滤。默认权重 0.03，第 20 个 optimizer step 起 annealed 权重为零，其他 BC 组保持常数。仅用于 2000 步短跑。长跑复制 c2_dev.json，以 C2_CONFIG 指向新文件，按实际更新预算预先设定 anneal_updates。不同组共用该配置。
+
+```bash
+export SEED=20261208 STEPS=2000
+for a in none sample hard soft filtered annealed; do
+  bash baselines/run_c2_teacher_dev.sh check "$a" || break
+done
+# 先单跑退火组，检查 result.json，再串行运行其余组
+bash baselines/run_c2_teacher_dev.sh run annealed
+for a in none sample hard soft filtered; do
+  bash baselines/run_c2_teacher_dev.sh run "$a" || break
+done
+```
+
+检查 result.json 的 teacher_bc.semantic_audit。active_teacher_rows 应大于零，退火结束后 last_effective_scale 应为零。nav_kept/nav_count 是有效权重期间的导航保留比例，nav_soft_count/nav_kept 衡量保留后真正发生平滑的比例。分母为零时不报告比率。退火后教师 Replay 采样仍开启。active_updates 是有正权重的已回传更新数，异步日志可能少末次。
+
+每组指定 AGENT 为该组 RUN/ckpt/ID/agent.pkl，使用相同的 DEV_EVAL_SPEC 和 DEV_DATA（带 KB 字段的未封存 Dev 评估目录），固定 H=0 分离 Actor 收益。默认前 10 回合须包含声明的 cups 变体。按实际输出目录指定 HARD_EVAL、ANNEALED_EVAL 和真实 CUPS_ID，报告输出文件不可复用。
+
+```bash
+H=0 bash baselines/run_c2_teacher_dev.sh check eval
+H=0 bash baselines/run_c2_teacher_dev.sh run eval
+"$LEARNER_PYTHON" baselines/c2_dev_report.py cups "$HARD_EVAL" "$ANNEALED_EVAL" \
+  --cups-variant "$CUPS_ID" --output "$ANNEALED_EVAL/cups_vs_hard.json"
+```
+
+同样比较 none 与 hard、none 与 annealed、sample 与 hard、hard 与 soft、soft 与 filtered、filtered 与 annealed。优先看配对任务完成率，同时看碰撞与回报。只有硬 BC 相对无教师出现退化，才讨论是否消除了负迁移。短跑只判断链路和信号，正式判断前需相同预算多种子复核。

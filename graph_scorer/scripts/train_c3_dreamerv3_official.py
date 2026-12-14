@@ -866,6 +866,9 @@ def validate_training_progress(report, min_new_updates):
         if audited < max(1, new_updates - 1):
             raise RuntimeError(
                 f'teacher BC audited only {audited}/{new_updates} new updates')
+        active = teacher.get('semantic_audit')
+        if active and active['active_updates'] and not active['active_teacher_rows']:
+            raise RuntimeError('no retained teacher rows while semantic BC had positive weight')
         minimum_rows = int(teacher.get('min_teacher_rows_per_update', 0))
         total = float(teacher.get('total_teacher_rows', 0.0))
         required = minimum_rows * audited
@@ -1673,6 +1676,8 @@ def train(args):
         eligible_env_steps = [0]
         max_abs_policy_loss = [0.0]
         max_imag_invalid_action_rate = [0.0]
+        semantic_audit = dict(nav_count=0, nav_kept=0, nav_soft_count=0,
+                              active_teacher_rows=0, active_updates=0, last_effective_scale=None)
         teacher_bc_audit = dict(
             audited_updates=0, total_teacher_rows=0.0,
             weighted_loss=0.0, weighted_accuracy=0.0,
@@ -1717,6 +1722,14 @@ def train(args):
                     scalar.get('imag/invalid_action_rate', 0.0))
                 if teacher_bc_enabled and 'bc/teacher_count' in scalar:
                     count = scalar['bc/teacher_count']
+                    if semantic_set and 'bc/effective_scale' in scalar:
+                        effective = scalar['bc/effective_scale']
+                        semantic_audit['last_effective_scale'] = effective
+                        if effective > 0:
+                            semantic_audit['active_updates'] += 1
+                            semantic_audit['active_teacher_rows'] += int(count)
+                            for name in ('nav_count', 'nav_kept', 'nav_soft_count'):
+                                semantic_audit[name] += int(scalar['bc/' + name])
                     teacher_bc_audit['audited_updates'] += 1
                     teacher_bc_audit['total_teacher_rows'] += count
                     teacher_bc_audit['weighted_loss'] += scalar['bc/loss'] * count
@@ -1828,6 +1841,8 @@ def train(args):
             loss=teacher_loss,
             accuracy=teacher_accuracy,
             valid_teacher_fraction=teacher_valid_fraction)
+        if semantic_set and teacher_bc_enabled:
+            teacher_bc_report['semantic_audit'] = semantic_audit
         report = dict(steps=int(step), updates=int(updates), upstream_commit=UPSTREAM_COMMIT,
                     runtime_lock_sha256=RUNTIME_LOCK_SHA256,
                       qualification=spec['qualification'], trained=bool(int(updates)),

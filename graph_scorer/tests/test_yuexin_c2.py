@@ -188,3 +188,16 @@ def test_stress_gate_uses_all_cases_and_rechecks_decisions(tmp_path):
     (out/'report.json').write_text(json.dumps(report))
     with pytest.raises(ValueError,match='recovery'):
         stress_summary(tmp_path)
+
+
+@pytest.mark.parametrize("q", [-1., float("nan"), 2.])
+def test_filtered_soft_labels_return_rejected_mass_to_demonstration(q):
+    obs = nav()
+    keep, target, audit = semantic_bc_policy(
+        jnp.array([[0.,3.,0.,0.,0.,0.,0.]]), jnp.array([[2.,1.,q,0.,0.,0.,0.]]),
+        obs, jnp.array([0]), jnp.array([True]), True, 0., True)
+    assert keep[0] and audit["bc/nav_soft_count"] == int(q >= 1.)
+    np.testing.assert_allclose(target.sum(), 1.)
+    assert bool(target[0,2] > 0) == (q >= 1.)
+    if not q >= 1.:
+        assert target[0,0] == 1.

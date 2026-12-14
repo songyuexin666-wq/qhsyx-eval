@@ -40,7 +40,10 @@ def write_once(path, value):
         f.write('\n')
 
 
-def full_options(path):
+BC_ARMS = ("none", "sample", "hard", "soft", "filtered", "annealed")
+
+
+def full_options(path, arm=None):
     config = read(path)
     flags = {'kb': '--nsr-kb-enabled', 'critic': '--nsr-critic-summary',
              'filter_bc': '--teacher-bc-filter-enabled'}
@@ -53,6 +56,13 @@ def full_options(path):
     h, n = config['horizon'], config['anneal_updates']
     if type(h) is not int or h not in (0, 1, 3, 5) or type(n) is not int or n < 0:
         raise ValueError('invalid planning horizon or BC anneal budget')
+    if arm is not None:
+        if arm not in BC_ARMS or (arm == "annealed" and n == 0):
+            raise ValueError("unknown BC arm or missing annealing budget")
+        config.update(filter_bc=arm in ("filtered", "annealed"),
+                      soft_targets=arm in ("soft", "filtered", "annealed"))
+        if arm != "annealed":
+            n = 0
     args = [v for k, v in flags.items() if config[k]]
     if type(config.get('soft_targets',False)) is not bool:
         raise ValueError('soft_targets must be boolean')

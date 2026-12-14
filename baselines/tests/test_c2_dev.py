@@ -54,3 +54,40 @@ def test_decoder_rejects_fake_speedup(tmp_path):
     write_once(tmp_path/'capacity.json',dict(decoder=42))
     with pytest.raises(ValueError,match='GPU'):
         decoder([tmp_path,tmp_path])
+
+
+@pytest.mark.parametrize("arm", ["none", "sample", "hard", "soft", "filtered", "annealed"])
+def test_teacher_matrix_passes_actual_runner_controls(tmp_path, arm):
+    from train_c3_dreamerv3_official import argument_parser, resolve_teacher_controls
+    from c3_semantic_teacher import SEMANTIC_TEACHER_SCHEMA
+    teacher = {} if arm == "none" else dict(teacher=tmp_path, teacher_pool=tmp_path/"pool.json")
+    req = ExperimentRequest(method="lift_nsr", full_config=BASE/"c2_dev.json",
+                            dev_bc_arm=arm, **teacher)
+    plan = build_plan(req, BASE.parent, git_sha="test")
+    args = argument_parser().parse_args(plan.command[3:])
+    controls = resolve_teacher_controls(args.teacher_sampling_enabled, args.teacher_bc_scale,
+        args.min_teacher_rows_per_update, args.teacher_sample_fraction, actor_type=args.actor_type,
+        semantic_teacher_schema=SEMANTIC_TEACHER_SCHEMA if args.semantic_teacher_train_pool else "")
+    assert controls["sampling_enabled"] == (arm != "none")
+    assert controls["bc_enabled"] == (arm not in ("none", "sample"))
+    assert args.teacher_bc_soft_targets == (arm in ("soft", "filtered", "annealed"))
+    assert args.teacher_bc_filter_enabled == (arm in ("filtered", "annealed"))
+    assert args.teacher_bc_anneal_updates == (20 if arm == "annealed" else 0)
+    assert args.replay_compression == "zlib1" and args.replay_size == 100000
+    assert args.nsr_kb_enabled and args.nsr_plan_horizon == 3
+    with pytest.raises(ValueError):
+        build_plan(replace(req, phase="formal"), BASE.parent, git_sha="test")
+
+
+def test_teacher_check_rejects_missing_kb_or_changed_file(tmp_path):
+    import numpy as np
+    from run_yuexin_experiment import check_teacher_arrays, file_sha256
+    path = tmp_path/"ep.npz"
+    np.savez(path, plan=[0], obs__candidate_valid=[[True]], obs__is_last=[False])
+    manifest = dict(episodes=[dict(file=path.name, sha256=file_sha256(path))])
+    check_teacher_arrays(tmp_path, manifest, False)
+    with pytest.raises(ValueError, match="KB"):
+        check_teacher_arrays(tmp_path, manifest, True)
+    path.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="校验"):
+        check_teacher_arrays(tmp_path, manifest, False)

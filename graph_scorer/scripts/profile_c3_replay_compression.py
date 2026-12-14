@@ -26,6 +26,12 @@ def atomic_json(path, data):
 
 
 def resources():
+    if sys.platform == 'darwin':
+        import psutil
+        rss = psutil.Process().memory_info().rss
+        # Darwin reports ru_maxrss in bytes, Linux in KiB.
+        return dict(rss_bytes=rss, peak_rss_bytes=max(rss, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss),
+                    available_ram_bytes=psutil.virtual_memory().available)
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
     memory = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())
     return dict(rss_bytes=int(status['VmRSS'].split()[0]) * 1024,

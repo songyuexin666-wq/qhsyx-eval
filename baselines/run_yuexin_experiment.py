@@ -69,7 +69,7 @@ def request_from_args(args: argparse.Namespace) -> ExperimentRequest:
         checkpoint=args.checkpoint,
         checkpoint_sha256=args.checkpoint_sha256,
         m1_variant=args.m1_variant,
-        dev_decoder_units=args.dev_decoder_units, dev_profile=args.dev_profile,
+        dev_bc_arm=args.dev_bc_arm, dev_decoder_units=args.dev_decoder_units, dev_profile=args.dev_profile,
         dev_horizon=args.dev_horizon, dev_tau=args.dev_tau,
     )
 
@@ -97,11 +97,30 @@ def add_plan_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--protocol-sha256")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--checkpoint-sha256")
+    from study import BC_ARMS
+    parser.add_argument("--dev-bc-arm", choices=BC_ARMS)
     parser.add_argument("--dev-decoder-units",type=int)
     parser.add_argument("--dev-profile",action="store_true")
     parser.add_argument("--dev-horizon",type=int,choices=(0,1,3,5))
     parser.add_argument("--dev-tau",type=float,default=.5)
     parser.add_argument("--m1-variant", choices=("semantic", "slot_ablation"), default="semantic")
+
+
+def check_teacher_arrays(dataset, manifest, kb):
+    from teacher_view import KB_FIELDS, inside
+    import numpy as np
+    episodes = manifest.get("episodes", [])
+    if not episodes:
+        raise ValueError("教师轨迹为空")
+    for episode in episodes:
+        path = inside(dataset.resolve(), episode["file"])
+        if file_sha256(path) != episode["sha256"]:
+            raise ValueError(f"教师文件校验失败 {path.name}")
+        with np.load(path, allow_pickle=False) as data:
+            if KB_FIELDS.intersection(data.files) != (KB_FIELDS if kb else set()):
+                raise ValueError(f"教师 KB 字段与训练配置不一致 {path.name}")
+            if not {"plan", "obs__candidate_valid", "obs__is_last"} <= set(data.files):
+                raise ValueError(f"缺少语义教师动作或掩码 {path.name}")
 
 
 def verify_run_preconditions(plan) -> None:
@@ -166,6 +185,14 @@ def verify_run_preconditions(plan) -> None:
                 spec["kwargs"].update(nsr_enabled=True, nsr_entity_capacity=128)
                 if args.nsr_kb_enabled:
                     spec["kwargs"]["kb_enabled"] = True
+            from train_c3_dreamerv3_official import resolve_teacher_controls
+            from c3_semantic_teacher import SEMANTIC_TEACHER_SCHEMA
+            resolve_teacher_controls(args.teacher_sampling_enabled, args.teacher_bc_scale,
+                args.min_teacher_rows_per_update, args.teacher_sample_fraction,
+                actor_type=args.actor_type,
+                semantic_teacher_schema=SEMANTIC_TEACHER_SCHEMA if args.semantic_teacher_train_pool else "")
+            if req.teacher:
+                check_teacher_arrays(req.teacher, read(req.teacher / "manifest.json"), args.nsr_kb_enabled)
             verify_upstream(args.upstream)
             with TemporaryDirectory() as scratch:
                 resolved = freeze_worker_spec(args.worker_spec, scratch, resolved=spec)
