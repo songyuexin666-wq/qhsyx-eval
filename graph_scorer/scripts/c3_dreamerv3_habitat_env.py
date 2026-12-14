@@ -391,13 +391,12 @@ class HabitatObservedProvider:
         self.schedule_semantics = schedule_semantics
         self.nsr_stress=None
         if nsr_stress_protocol is not None:
-            from c3_nsr_stress import PostAdmissionFault
-            from c3_evaluation_contract import file_sha256
-            self.nsr_stress=PostAdmissionFault(nsr_stress_protocol)
-            if nsr_stress_protocol['scene_sha256']!=file_sha256(scene):
-                raise ValueError('stress scene asset mismatch')
-            if scene_schedule or task_variants or interaction_failure_probability:
-                raise ValueError('stress requires fixed scene and its own exclusive fault stream')
+            from c3_nsr_stress import PostAdmissionFault, validate_stress_assignment
+            self.nsr_stress = PostAdmissionFault(nsr_stress_protocol)
+            self.scene_schedule = deepcopy(self.scene_schedule)
+            validate_stress_assignment(self.nsr_stress.protocol, self.base_assignment,
+                self.scene_schedule, schedule_semantics, episode_index_offset,
+                interaction_failure_probability, episode_segments)
         self.base_interaction_failure_probability = float(interaction_failure_probability)
         if not 0 <= self.base_interaction_failure_probability <= 1:
             raise ValueError("interaction failure probability must be in [0,1]")
