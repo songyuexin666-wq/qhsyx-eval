@@ -83,7 +83,8 @@ def test_teacher_check_rejects_missing_kb_or_changed_file(tmp_path):
     import numpy as np
     from run_yuexin_experiment import check_teacher_arrays, file_sha256
     path = tmp_path/"ep.npz"
-    np.savez(path, plan=[0], obs__candidate_valid=[[True]], obs__is_last=[False])
+    np.savez(path, plan=np.array([0,0],np.int32), obs__candidate_valid=[[True],[False]],
+             obs__is_last=[False,True])
     manifest = dict(episodes=[dict(file=path.name, sha256=file_sha256(path))])
     check_teacher_arrays(tmp_path, manifest, False)
     with pytest.raises(ValueError, match="KB"):

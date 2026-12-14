@@ -17,7 +17,7 @@ from tempfile import TemporaryDirectory
 from typing import Iterable
 
 from formal_protocol import load_protocol, record_training_completion, file_sha256
-from study import ARMS, WORLD, SCHEMA, scope_for, read, write_once
+from study import ARMS, BC, WORLD, SCHEMA, scope_for, read, write_once
 from policy_adapter import (
     DEFAULT_DEV_HOLDOUT,
     DEFAULT_LEARNER_PYTHON,
@@ -112,8 +112,12 @@ def check_teacher_arrays(dataset, manifest, kb):
     episodes = manifest.get("episodes", [])
     if not episodes:
         raise ValueError("教师轨迹为空")
+    seen = set()
     for episode in episodes:
         path = inside(dataset.resolve(), episode["file"])
+        if path in seen:
+            raise ValueError("重复教师轨迹文件")
+        seen.add(path)
         if file_sha256(path) != episode["sha256"]:
             raise ValueError(f"教师文件校验失败 {path.name}")
         with np.load(path, allow_pickle=False) as data:
@@ -121,6 +125,14 @@ def check_teacher_arrays(dataset, manifest, kb):
                 raise ValueError(f"教师 KB 字段与训练配置不一致 {path.name}")
             if not {"plan", "obs__candidate_valid", "obs__is_last"} <= set(data.files):
                 raise ValueError(f"缺少语义教师动作或掩码 {path.name}")
+            plan, valid, last = data["plan"], data["obs__candidate_valid"], data["obs__is_last"]
+            if (plan.ndim != 1 or plan.dtype != np.int32 or len(plan)<2 or valid.ndim != 2
+                    or len(valid) != len(plan) or valid.dtype != np.bool_
+                    or last.shape != plan.shape or last.dtype != np.bool_ or not last[-1]
+                    or last[:-1].any() or plan[-1] != 0 or (plan[:-1]<0).any()
+                    or (plan[:-1]>=valid.shape[1]).any()
+                    or not valid[np.arange(len(plan)-1),plan[:-1]].all()):
+                raise ValueError(f"教师选择了无效槽位或回合边界不一致 {path.name}")
 
 
 def verify_run_preconditions(plan) -> None:
@@ -163,8 +175,14 @@ def verify_run_preconditions(plan) -> None:
     req = plan.request
     if req.teacher:
         from c3_semantic_teacher import validate_semantic_dataset
-        validate_semantic_dataset(read(req.teacher / "manifest.json"), req.teacher,
-                                  read(req.worker_spec), read(req.teacher_pool))
+        from formal_protocol import verified_file
+        teacher_manifest = read(req.teacher / "manifest.json")
+        validate_semantic_dataset(teacher_manifest, req.teacher, read(req.worker_spec), read(req.teacher_pool))
+        verified_file(req.teacher_pool, teacher_manifest["train_pool_sha256"])
+        verified_file(req.teacher/"worker_spec.json", teacher_manifest["worker_spec_sha256"])
+        verified_file(req.teacher/"collector_selected_worker.json", teacher_manifest["selected_worker_sha256"])
+        if req.method in BC:
+            check_teacher_arrays(req.teacher, teacher_manifest, False)
     if req.method in WORLD and req.stage != "train":
         check_world_method(req)
     if req.method in WORLD | {"dreamerv3_graph"} and req.stage == "train":

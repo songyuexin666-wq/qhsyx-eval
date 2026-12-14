@@ -115,3 +115,14 @@ H=0 bash baselines/run_c2_teacher_dev.sh run eval
 ```
 
 同样比较 none 与 hard、none 与 annealed、sample 与 hard、hard 与 soft、soft 与 filtered、filtered 与 annealed。优先看配对任务完成率，同时看碰撞与回报。只有硬 BC 相对无教师出现退化，才讨论是否消除了负迁移。短跑只判断链路和信号，正式判断前需相同预算多种子复核。
+
+## 比较后续团队更新
+
+保留个人提交，用相同的 Dev 配置分别训练和评估。新版需保留同一评估入口，在各自提交下重新运行。不要在正式套件上据此选择版本。下面的参数是两个评估目录，须保留它们各自关联的训练目录、最终权重和运行清单。
+
+```bash
+python baselines/compare_dev_versions.py "$PERSONAL_EVAL" "$CANDIDATE_EVAL" \
+  --cups-id "$CUPS_ID" --output "$CANDIDATE_EVAL/against_personal.json"
+```
+
+差值方向为新版减个人版。要求预算、更新数、训练配置、设备、教师来源、冻结 Dev 数据、场景起点和评估设置一致。只能比较同一训练和评估协议下的代码改动；更换架构开关或数据需另行设计对照。先看完成率、cups 与碰撞，再结合回报及去除编译后的 p95。单种子结果仅用于排查，禁止自动覆盖个人版本。跨版本工具不修改正式绑定和同提交消融检查。
