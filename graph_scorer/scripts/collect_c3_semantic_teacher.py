@@ -23,6 +23,46 @@ from graph_scorer.c3.world_model.symbolic_feasibility_explainer import (
 from explain_c3_feasibility import plan_from_dict
 
 
+def choose_interaction_plan(obs, step, seed):
+    """Rank delivered legal plans only. Never edit a joint plan or inspect outcomes."""
+    from graph_scorer.c3.planning.candidate_semantics import SKILLS, SEMANTIC_FIELDS, ROUTE_FIELDS
+    valid = np.flatnonzero(obs['candidate_valid'])
+    if not len(valid):
+        raise ValueError('interaction teacher received an empty menu')
+    tensor = np.asarray(obs['candidate_semantics'])[valid]
+    one_hot = tensor[..., :len(SKILLS)]
+    present = one_hot.sum(-1) > .5
+    skills = one_hot.argmax(-1)
+    bound = (tensor[..., SEMANTIC_FIELDS.index('task_bound')] > .5) & present
+    active = present & ~np.isin(skills, [SKILLS.index('HOLD'), SKILLS.index('KEEP')])
+    manipulation = np.isin(skills, [SKILLS.index('PICK'), SKILLS.index('PLACE')])
+    interaction = active & (manipulation | np.isin(skills, [SKILLS.index('OPEN'),
+                            SKILLS.index('PRESS'), SKILLS.index('CLOSE')]))
+    # Do not undo an opened route just to generate CLOSE examples.
+    unrequested_close = interaction & (skills == SKILLS.index('CLOSE')) & ~bound
+    useful = interaction & ~unrequested_close
+    if useful.any():
+        # Compare routes only using delivered evidence, never simulator poses.
+        route = np.asarray(obs['candidate_route_summary'])[valid]
+        known = np.asarray(obs['candidate_route_known'])[valid]
+        flags = [ROUTE_FIELDS.index(k) for k in ('stalled','deadlock_cycle','quarantine')]
+        blocked = (known[..., flags] & (route[..., flags] > .5)).any(-1) & useful
+        distance = ROUTE_FIELDS.index('distance_m')
+        cost = np.where(useful, np.where(known[..., distance], route[..., distance], np.inf), 0.)
+        # Prefer a task interaction, then fewer concurrent controls which
+        # could fail independently. Coalition members remain part of the plan.
+        rank = np.stack([useful.any(-1), ~unrequested_close.any(-1),
+                         ~blocked.any(-1), (useful & bound & manipulation).any(-1),
+                         (useful & bound).any(-1), -active.sum(-1), -cost.max(-1)], axis=-1)
+    else:
+        rank = np.stack([~unrequested_close.any(-1), bound.sum(-1),
+                         (present & (skills != SKILLS.index('HOLD'))).sum(-1)], axis=-1)
+    best = np.arange(len(valid))
+    for column in rank.T:
+        best = best[column[best] == column[best].max()]
+    return int(np.random.default_rng([int(seed), int(step)]).choice(valid[best]))
+
+
 def variant_coverage_budget(scenes):
     """Smallest prefix covering every declared variant under round-robin resets."""
     return max(i + 1 + len(scenes) * (max(1, len(row.get('task_variants') or ())) - 1)
@@ -46,6 +86,9 @@ def collect(args):
         scenes.append(scene)
     if spec.get('qualification')!='habitat_observed_exploration':
         raise ValueError('semantic teacher collector requires observed Habitat source')
+    focused = getattr(args, 'interaction_focused', False)
+    if focused and not spec.get('kwargs', {}).get('kb_enabled'):
+        raise ValueError('interaction-focused collection requires KB execution receipts')
     output.mkdir(parents=True,exist_ok=True)
     spec=deepcopy(spec)
     spec['kwargs']=dict(spec.get('kwargs',{}),candidate_abi='semantic_v2',nsr_enabled=True,
@@ -81,7 +124,12 @@ def collect(args):
                 frame_path=directory/f'frame_{step:06d}.npz'
                 frame=frame_from_audit(read_record(frame_path).audit)
                 terminal=bool(obs['is_last']) or step==args.max_segments
-                slot=0 if terminal else choose_observed_plan(obs,step,1,args.seed+episode)
+                if terminal:
+                    slot = 0
+                elif focused:
+                    slot = choose_interaction_plan(obs, step, args.seed + episode)
+                else:
+                    slot = choose_observed_plan(obs,step,1,args.seed+episode)
                 actions.append(slot)
                 record=dict(frame_file=f'context_{episode:03d}/'+frame_path.name,
                     frame_sha256=file_sha256(frame_path),frame_identity=frame_identity(frame),plan=None)
@@ -121,13 +169,15 @@ def collect(args):
                 train_pool=pool,train_pool_sha256=file_sha256(args.train_pool),
                 observation_contract=OBSERVATION_CONTRACT,
                 selection_policy='all_collected_episodes_no_success_filter',
-                generator=dict(kind='model_free',actor='choose_observed_plan',
-                    actor_source_sha256=file_sha256(Path(__file__).with_name('evaluate_c3_world_model.py')),
+                generator=dict(kind='model_free',actor='choose_interaction_plan' if focused else 'choose_observed_plan',
+                    actor_source_sha256=file_sha256(Path(__file__) if focused else Path(__file__).with_name('evaluate_c3_world_model.py')),
                     collector_source_sha256=file_sha256(__file__),seed=args.seed),source_datasets=[],
                 worker_spec_sha256=file_sha256(output/'worker_spec.json'),
                 selected_worker_sha256=file_sha256(output/'collector_selected_worker.json'),
                 episodes=episodes)
             (output/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
+            print(f"Collected {episode+1}/{budget} scene={row['scene_id']} "
+                  f"variant={row['variant_id']} transitions={row['transitions']}", flush=True)
         if cover:
             missing = {(k, v) for k, variants in declared.items() for v in variants} - {
                 (row['scene_id'], row['variant_id']) for row in episodes}
@@ -147,6 +197,8 @@ def main():
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--cover-declared-variants',action='store_true',
         help='Expand the training-only episode budget to visit every declared task variant')
+    p.add_argument('--interaction-focused', action='store_true',
+        help='Prefer task interactions with fewer concurrent actions in the delivered menu')
     p.add_argument('--episodes',type=int,default=1)
     p.add_argument('--max-segments',type=int,default=8)
     p.add_argument('--seed',type=int,default=3)

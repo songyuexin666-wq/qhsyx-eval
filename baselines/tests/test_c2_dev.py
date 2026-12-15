@@ -197,11 +197,106 @@ def test_receipt_coverage_counts_selected_skills_only(tmp_path):
         obs__nsr_candidate_skill=np.array([[[7,3,3],[5,3,3]]]*3),
         extra__nsr_execution_mask=[True,True,False],extra__nsr_execution_label=np.array([1,0,0],np.float32))
     audit=check_teacher_arrays(tmp_path,dict(episodes=[dict(file=path.name,sha256=file_sha256(path))]),True)
-    assert audit['OPEN']==dict(selected=1,joint_success=1,joint_failure=0)
-    assert audit['PICK']==dict(selected=1,joint_success=0,joint_failure=1)
+    assert audit['OPEN']==dict(available=2,selected=1,joint_success=1,joint_failure=0,joint_unknown=0)
+    assert audit['PICK']==dict(available=2,selected=1,joint_success=0,joint_failure=1,joint_unknown=0)
+
+
+def test_teacher_excludes_padding_terminal_and_unknown(tmp_path):
+    import numpy as np
+    from run_yuexin_experiment import check_teacher_arrays, file_sha256
+    path=tmp_path/'ep.npz'
+    np.savez(path,plan=np.array([0,0],np.int32),obs__candidate_valid=np.array([[1,0],[1,1]],bool),
+        obs__is_last=[False,True],obs__kb_reliability=[0],obs__kb_reliability_valid=[True],
+        obs__nsr_candidate_skill=np.array([[[5,5,3],[6,3,3]],[[6,3,3],[6,3,3]]]),
+        extra__nsr_execution_mask=[False,False],extra__nsr_execution_label=np.array([1,0],np.float32))
+    audit=check_teacher_arrays(tmp_path,dict(episodes=[dict(file=path.name,sha256=file_sha256(path))]),True)
+    assert audit['PICK']==dict(available=1,selected=1,joint_success=0,joint_failure=0,joint_unknown=1)
+    assert not any(audit['PLACE'].values())
+
+
+def test_interaction_teacher_uses_delivered_menu_only():
+    import numpy as np
+    from collect_c3_semantic_teacher import choose_interaction_plan
+    from graph_scorer.c3.planning.candidate_semantics import SKILLS, SEMANTIC_FIELDS, ROUTE_FIELDS
+    rows = [('OPEN','ASSIGN_FRONTIER'), ('OPEN','HOLD'), ('PICK','HOLD'),
+            ('CLOSE','HOLD'), ('ASSIGN_FRONTIER','HOLD')]
+    tensor = np.zeros((len(rows),3,len(SEMANTIC_FIELDS)),np.float32)
+    for i, row in enumerate(rows):
+        for r, name in enumerate((*row,'HOLD')):
+            tensor[i,r,SKILLS.index(name)] = 1
+    tensor[2,0,SEMANTIC_FIELDS.index('task_bound')] = 1
+    valid = np.ones(len(rows),bool)
+    routes = np.zeros((len(rows),3,len(ROUTE_FIELDS)), np.float32)
+    known = np.zeros_like(routes, bool)
+    obs = dict(candidate_semantics=tensor, candidate_valid=valid,
+               candidate_route_summary=routes, candidate_route_known=known)
+    routes[2,0,ROUTE_FIELDS.index('stalled')] = 1
+    assert choose_interaction_plan(obs, 1, 42) == 2
+    known[2,0,ROUTE_FIELDS.index('stalled')] = True
+    assert choose_interaction_plan(obs, 1, 42) == 1
+    valid[2] = False
+    assert choose_interaction_plan(obs, 1, 42) == 1
+    valid[:2] = False
+    assert choose_interaction_plan(obs, 1, 42) == 4
+    valid[:] = False
+    with pytest.raises(ValueError,match='empty menu'):
+        choose_interaction_plan(obs, 1, 42)
+
+
+def test_teacher_receipt_audit_keeps_teammate_failure(tmp_path):
+    import json
+    from c2_ready import interaction_receipts
+    from graph_scorer.c3.planning.canonical import sha256_hex
+    path=tmp_path/'habitat/worker/nsr_native_receipts.jsonl'
+    path.parent.mkdir(parents=True)
+    rows=[]
+    for robot,skill,reason in [('G1','OPEN',''),('R2','ASSIGN_STATIC','stalled')]:
+        row=dict(episode_id='a',before_step=4,plan_id='b',robot_id=robot,skill=skill,
+                 status='failed' if reason else 'completed',failure_reason=reason,collision_count=0)
+        rows.append(json.dumps(dict(row,receipt_sha256=sha256_hex(row))))
+    path.write_text('\n'.join(rows))
+    result=interaction_receipts(tmp_path,[dict(episode_id='a')])
+    assert len(result)==1 and [r['status'] for r in result[0]['controls']]==['completed','failed']
+    path.write_text(rows[0].replace('completed','failed'))
+    with pytest.raises(ValueError,match='摘要'):
+        interaction_receipts(tmp_path,[dict(episode_id='a')])
 
 
 def test_training_teacher_variant_coverage_uses_round_robin():
     from collect_c3_semantic_teacher import variant_coverage_budget
     scenes=[{},dict(task_variants=[1,2,3]),{}]
     assert variant_coverage_budget(scenes)==8
+
+
+def test_collection_respects_train_declarations_and_dev_exclusions(tmp_path,monkeypatch):
+    from argparse import Namespace
+    import c2_ready
+    import c3_semantic_teacher as teacher
+    import collect_c3_semantic_teacher as collector
+    scene='s'
+    find, grab='s:explore_and_find_cup','s:pick_place_cup'
+    variants=[dict(variant_id=k) for k in (find,grab)]
+    spec=tmp_path/'spec.json'
+    write_once(spec,dict(worker_scenes=[dict(scene_id=scene,task_variants=variants)]))
+    env=dict(DEV_TRAIN_SPEC=str(spec),DEV_DATA=str(tmp_path))
+    dev=tmp_path/'manifest.json'
+    write_once(dev,dict(episodes=[dict(scene_id='dev')]))
+    args=Namespace(action='teacher-collect',output=tmp_path/'new')
+    for index, ids in enumerate(([find],[find,grab])):
+        pool=tmp_path/f'pool{index}.json'
+        write_once(pool,dict(schema=teacher.POOL_SCHEMA,split='train',source_id='test',
+            observation_contract=teacher.OBSERVATION_CONTRACT, scenes=[dict(scene_id=scene,variant_ids=ids)]))
+        env['TRAIN_POOL']=str(pool)
+        if not index:
+            with pytest.raises(ValueError,match='无已声明'):
+                c2_ready.teacher_data(args,env)
+    def capture(config):
+        assert config.cover_declared_variants and config.interaction_focused
+        assert config.max_segments==64 and config.output==args.output
+        raise RuntimeError('collector reached')
+    monkeypatch.setattr(collector,'collect',capture)
+    with pytest.raises(RuntimeError,match='collector reached'):
+        c2_ready.teacher_data(args,env)
+    dev.write_text('{"episodes":[{"scene_id":"s"}]}')
+    with pytest.raises(ValueError,match='场景重叠'):
+        c2_ready.teacher_data(args,env)

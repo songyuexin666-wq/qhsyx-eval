@@ -140,11 +140,18 @@ def check_teacher_arrays(dataset, manifest, kb):
                         mask.shape != plan.shape or labels.shape != plan.shape or
                         mask[-1] or not np.isin(labels,[0.,1.]).all()):
                     raise ValueError(f'教师回执无效 {path.name}')
-                skills = data['obs__nsr_candidate_skill'][np.arange(len(plan)),plan]
+                menu = data['obs__nsr_candidate_skill']
+                if menu.shape != (*valid.shape, 3):
+                    raise ValueError(f'教师技能张量维度错误 {path.name}')
+                skills = menu[np.arange(len(plan)),plan]
                 for i,name in enumerate(('PRESS','PICK','PLACE','OPEN','CLOSE'),4):
+                    offered = ((menu == i).any(-1) & valid).any(-1) & ~last
                     selected = (skills==i).any(-1) & ~last
-                    item = skill_counts.setdefault(name,dict(selected=0,joint_success=0,joint_failure=0))
+                    item = skill_counts.setdefault(name,dict(available=0,selected=0,joint_success=0,
+                                                             joint_failure=0,joint_unknown=0))
+                    item['available'] += int(offered.sum())
                     item['selected'] += int(selected.sum())
+                    item['joint_unknown'] += int((selected & ~mask).sum())
                     item['joint_success'] += int((selected & mask & (labels==1)).sum())
                     item['joint_failure'] += int((selected & mask & (labels==0)).sum())
     if skill_counts:

@@ -135,6 +135,11 @@ def test_projection_and_generator_hash(tmp_path, monkeypatch):
     evidence = {}
     assert _semantic_generator(meta, base, evidence)['kind'] == 'model_free'
     assert len(evidence) == 4
+    focused=dict(generator, actor='choose_interaction_plan')
+    with pytest.raises(ValueError, match='provenance changed'):
+        _semantic_generator(dict(meta, generator=focused), base, {})
+    focused['actor_source_sha256']=focused['collector_source_sha256']
+    assert _semantic_generator(dict(meta, generator=focused), base, {})['kind']=='model_free'
     generator['collector_source_sha256'] = 'a'*64
     with pytest.raises(ValueError, match='provenance changed'):
         _semantic_generator(meta, base, {})

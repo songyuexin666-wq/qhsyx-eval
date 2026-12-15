@@ -571,12 +571,14 @@ def _semantic_generator(metadata, directory, evidence):
     from pathlib import Path
     from c3_semantic_teacher import validate_semantic_dataset
     generator = metadata.get('generator')
+    actors = {'choose_observed_plan': 'evaluate_c3_world_model.py',
+              'choose_interaction_plan': 'collect_c3_semantic_teacher.py'}
     if (not isinstance(generator, dict) or set(generator) != {
             'kind', 'actor', 'actor_source_sha256', 'collector_source_sha256', 'seed'}
-            or generator['kind'] != 'model_free' or generator['actor'] != 'choose_observed_plan'
+            or generator['kind'] != 'model_free' or generator['actor'] not in actors
             or type(generator['seed']) is not int):
         raise ValueError('semantic teacher generator provenance missing')
-    for relative, field in (('evaluate_c3_world_model.py','actor_source_sha256'),
+    for relative, field in ((actors[generator['actor']],'actor_source_sha256'),
                             ('collect_c3_semantic_teacher.py','collector_source_sha256'),
                             ('worker_spec.json','worker_spec_sha256'),
                             ('collector_selected_worker.json','selected_worker_sha256')):

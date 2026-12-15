@@ -12,6 +12,24 @@
 - 检查 `dev_summary.json` 的 `learning_health`。先看 structural_count、supported_count，再看 strict_empty、recovered、fallback_hold、choice_rate 与策略熵。严格筛选持续为空时，即便恢复率很高也不能认定推理器已收敛。每个条件通道的 Brier 和均值必须结合 count 解读，count 为零的批次不纳入统计。失败回合提供待完成目标和各技能可选、实际选择的决策次数。
 - 如需定位在线重排影响，可用 `"$PY" baselines/c2_ready.py run --trained-run "$TRAIN_DIR" --eval-horizon 0` 复用本版同一检查点。该操作保留训练阶段的世界模型、当前动作的风险修正以及 KB。不能跨版本改写来源绑定。
 
+## 关键交互教师数据
+
+在仓库根目录使用服务器的 C2 环境变量和下文的 PYTHONPATH。保留旧训练和旧教师。审计只读原始文件，不启动 Habitat。新采集使用 GPU 1，等旧任务释放资源后再运行。
+
+```bash
+bash Coding/start_session.sh "关键交互教师采集"
+"$PY" -u baselines/c2_ready.py teacher-audit
+new_teacher="$(mktemp -d "$C2_ROOT/interaction.XXXXXX")/teacher"
+"$PY" -u baselines/c2_ready.py teacher-collect --output "$new_teacher" &&
+  DEV_KB_TEACHER="$new_teacher" "$PY" -u baselines/c2_ready.py check
+```
+
+按以下顺序排查。训练配置中没有抓放时，先核对训练场景的可达性筛选和排除项。允许但没声明时，针对允许的训练任务单独生成新版声明，保留旧声明。已声明却没有采集时，按轮转覆盖所有已声明变体。不得使用 Dev 作为教师来源。
+
+每个技能按决策步计数。同一步有两个机器人执行同一技能只计一次。available 统计至少一个合法候选包含该技能的步数，跳过末帧。selected 分成 joint_success、joint_failure 和 joint_unknown。原始机器人回执只用于追查失败，不能替换联合标签。用 `teacher-audit --output "$new_teacher"` 可复查。
+
+新采集开启 `--cover-declared-variants --interaction-focused`，每回合最多 64 个决策。优先使用没有已知卡死信息的任务交互，在已有候选中偏好并发动作较少、已知路线较短的方案，不额外拼装动作。保留全部回合。该策略独立于 Priority。新入口以 PRESS、PICK、PLACE、OPEN 各至少一次成功联合回执作为这次 Dev 补采的最低检查。CLOSE 仅统计。覆盖缺口会停止后续检查并保留数据。最低检查只说明存在正例，不能说明训练中已采样或学会。比较时记录教师轨迹数量、更新次数、各技能 BC count/kept 和退火前实际权重。改变数据和教师选择策略的联合实验不能单独归因于其中一项。
+
 ## 当前先跑一次完整 Dev 闭环
 
 暂缓下方消融。只用独立 Dev 数据，训练池教师需带 KB 扩展。设置 DEV_TRAIN_SPEC、TRAIN_POOL、DEV_KB_TEACHER、DEV_EVAL_SPEC、DEV_DATA 与实际变体 CUPS_ID。前十个回合需包含该任务，检查汇总的 scenes 是否覆盖五场景。使用服务器 c3-dreamer 环境，GPU0 学习，GPU1 仿真。

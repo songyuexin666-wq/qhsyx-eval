@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from policy_adapter import ExperimentRequest, build_plan, DEFAULT_WORKER_PYTHON
-from run_yuexin_experiment import repo_root, run, verify_run_preconditions
+from run_yuexin_experiment import repo_root, run, verify_run_preconditions, check_teacher_arrays
 from formal_protocol import file_sha256
 from study import read, write_once
 
@@ -112,13 +112,83 @@ def summarize(report, cups):
                 scenes=len({r['scene_id'] for r in rows}))
 
 
+def interaction_receipts(directory, episodes):
+    """Show native evidence by joint step. Never use this report to relabel BC."""
+    from graph_scorer.c3.planning.canonical import sha256_hex
+    from graph_scorer.c3.planning.feasibility_contract import INTERACTION_SKILLS
+    identities = {row['episode_id'] for row in episodes}
+    groups = {}
+    for path in sorted((directory/'habitat').rglob('nsr_native_receipts.jsonl')):
+        with path.open() as stream:
+            for line in stream:
+                row = json.loads(line)
+                if row['episode_id'] not in identities or row['skill'] in ('KEEP','HOLD'):
+                    continue
+                if row.pop('receipt_sha256') != sha256_hex(row):
+                    raise ValueError('原始回执摘要不匹配')
+                key = (row['episode_id'], row['before_step'], row['plan_id'])
+                groups.setdefault(key, []).append({k:row[k] for k in
+                    ('robot_id','skill','status','failure_reason','collision_count')})
+    return [dict(episode_id=episode, step=step, controls=rows)
+            for (episode, step, _), rows in groups.items()
+            if any(r['skill'] in INTERACTION_SKILLS for r in rows)]
+
+
+def teacher_data(args, env):
+    from c3_semantic_teacher import validate_train_pool, validate_semantic_dataset
+    from train_c3_dreamerv3_official import _scene_pool
+    from collect_c3_semantic_teacher import collect
+    spec_path, pool_path = Path(env['DEV_TRAIN_SPEC']), Path(env['TRAIN_POOL'])
+    spec = read(spec_path)
+    pool = validate_train_pool(read(pool_path), spec)
+    declared = {(r['scene_id'], v) for r in pool['scenes'] for v in r['variant_ids']}
+    allowed_cups = {(r['scene_id'], v['variant_id']) for r in _scene_pool(spec)
+                    for v in r.get('task_variants') or () if v['variant_id'].endswith(':pick_place_cup')}
+    cups = declared & allowed_cups
+    held = {r['scene_id'] for r in read(Path(env['DEV_DATA'])/'manifest.json')['episodes']}
+    if held.intersection(scene for scene, _ in declared):
+        raise ValueError('教师训练池和 Dev 场景重叠')
+    print('训练配置允许的抓放变体', sorted(allowed_cups), '教师池已声明', sorted(cups), flush=True)
+    if args.action == 'teacher-collect':
+        if not cups:
+            raise ValueError('无已声明的训练抓放变体，停止采集。请先检查训练池、可达性筛选和排除项。')
+        if not args.output or args.output.exists():
+            raise ValueError('用 --output 指定全新的教师目录')
+        directory = args.output.resolve()
+        collect(argparse.Namespace(worker_spec=spec_path, train_pool=pool_path, output=directory,
+            worker_python=Path(env.get('WORKER_PYTHON', DEFAULT_WORKER_PYTHON)),
+            worker_gpu_offset=1, worker_timeout=900, seed=int(env.get('SEED', '20261208')),
+            cover_declared_variants=True, interaction_focused=True, episodes=1, max_segments=64))
+    else:
+        directory = args.output or Path(env['DEV_KB_TEACHER'])
+    manifest = read(directory/'manifest.json')
+    validate_semantic_dataset(manifest, directory, spec, pool)
+    visited = {(r['scene_id'], r['variant_id']) for r in manifest['episodes']}
+    print('已采集抓放变体', sorted(cups & visited), '未覆盖的训练变体', sorted(declared - visited, key=str))
+    counts = check_teacher_arrays(directory, manifest, True)
+    details = interaction_receipts(directory, manifest['episodes'])
+    if not details:
+        print('没有可匹配的原始交互回执，不能归因到单个机器人')
+    for row in details:
+        print('交互同一步回执', json.dumps(row, ensure_ascii=False))
+    print('教师目录', directory, flush=True)
+    if args.action == 'teacher-collect' and (declared - visited or
+            any(not counts[k]['joint_success'] for k in ('PICK','PLACE','OPEN','PRESS'))):
+        raise SystemExit('采集已保留，关键任务或成功联合回执仍有缺口。暂不切换训练数据。')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['check','run'])
+    parser.add_argument('action', choices=['check','run','teacher-audit','teacher-collect'])
+    parser.add_argument('--output', type=Path, help='教师审计目录或新采集目录')
     parser.add_argument('--eval-horizon', type=int, choices=(0,1,3,5), default=3)
     parser.add_argument('--trained-run', type=Path, help='resume at evaluation only')
     args = parser.parse_args()
     env = os.environ
+    if args.action.startswith('teacher-'):
+        return teacher_data(args, env)
+    if args.output:
+        parser.error('--output 只用于教师数据')
     required = ('CUPS_ID', 'DEV_EVAL_SPEC', 'DEV_DATA', 'DEV_TRAIN_SPEC', 'DEV_KB_TEACHER', 'TRAIN_POOL')
     missing = [key for key in required if not env.get(key, '').strip()]
     if missing:
