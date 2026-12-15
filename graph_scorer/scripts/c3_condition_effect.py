@@ -37,7 +37,18 @@ class ConditionEffectHead(nj.Module):
         return dict(condition=logits[...,:3],unlock=logits[...,3:6],block=logits[...,6:9])
 
 
-def condition_effect_loss(logits, before, before_mask, target, target_mask):
+def transition_logits(logits, obs, previous=None):
+    """Propagate only known applicable beliefs. Unknowns use direct readout."""
+    values, known, _, _ = jnp.split(condition_query_inputs(obs), 4, axis=-1)
+    p = values if previous is None else previous
+    up = jax.nn.sigmoid(logits['unlock'])
+    down = jax.nn.sigmoid(logits['block'])
+    prob = jnp.clip((1 - p) * up + p * (1 - down), 1e-6, 1 - 1e-6)
+    state = jnp.where(known > 0, jnp.log(prob) - jnp.log1p(-prob), logits['condition'])
+    return dict(logits, condition=state)
+
+
+def condition_effect_loss(logits, before, before_mask, target, target_mask, *, transition=False, unweighted=False):
     """Unknown, N/A and padding are removed before BCE and its denominator."""
     valid = jnp.asarray(target_mask,bool)
     pair = valid & jnp.asarray(before_mask,bool)
@@ -47,6 +58,9 @@ def condition_effect_loss(logits, before, before_mask, target, target_mask):
     weight = jnp.where(unlock|block,4.,1.)
     def focal(logit,label,mask,weight):
         logit = jnp.where(mask,logit,0.)
+        if unweighted:
+            bce = jax.nn.softplus(logit) - label * logit
+            return jnp.where(mask,bce,0.).sum()/jnp.maximum(mask.sum(),1)
         # Balance each channel over valid cells only. A single observed
         # class keeps weight one; no fabricated negatives or infinities.
         axes=tuple(range(mask.ndim-1))
@@ -60,9 +74,11 @@ def condition_effect_loss(logits, before, before_mask, target, target_mask):
         pt = jnp.where(label>.5,jax.nn.sigmoid(logit),jax.nn.sigmoid(-logit))
         bce = jax.nn.softplus(logit)-label*logit
         return (jnp.where(mask,(1-pt)**2*bce*weight,0.)).sum()/jnp.maximum(mask.sum(),1)
+    up_mask = pair & (old == 0) if transition else pair
+    down_mask = pair & (old == 1) if transition else pair
     losses = dict(condition=focal(logits['condition'],y,valid,weight),
-        unlock=focal(logits['unlock'],unlock.astype(jnp.float32),pair,jnp.where(unlock,4.,1.)),
-        block=focal(logits['block'],block.astype(jnp.float32),pair,jnp.where(block,4.,1.)))
+        unlock=focal(logits['unlock'],unlock.astype(jnp.float32),up_mask,jnp.where(unlock,4.,1.)),
+        block=focal(logits['block'],block.astype(jnp.float32),down_mask,jnp.where(block,4.,1.)))
     metrics = {'nsr/supervised':valid.sum().astype(jnp.float32),
         'nsr/paired':pair.sum().astype(jnp.float32),
         'nsr/unlock_count':unlock.sum().astype(jnp.float32),
@@ -82,6 +98,19 @@ def graph_condition_inputs(obs):
     robot=gather(obs['nsr_robot_node'],obs['nsr_robot_node']>=0)
     entity=jnp.concatenate((entity,task),-1)*obs['nsr_entity_present'][...,None]
     return entity,robot*obs['nsr_robot_present'][...,None]
+
+
+def condition_query_inputs(obs):
+    """Current delivered conditions only; unknown values carry separate flags.
+
+    Queries stay origin-bound during imagination. These are not next labels,
+    entity IDs, candidate positions or predicted execution outcomes.
+    """
+    appknown=jnp.asarray(obs['nsr_entity_feasibility_applicability_known'],bool)
+    applicable=jnp.asarray(obs['nsr_entity_feasibility_applicable'],bool)&appknown
+    known=jnp.asarray(obs['nsr_entity_feasibility_known'],bool)&applicable
+    values=jnp.where(known,obs['nsr_entity_feasibility'],0.)
+    return jnp.concatenate((values,known,applicable,appknown),-1).astype(jnp.float32)
 
 
 def template_pool(obs):

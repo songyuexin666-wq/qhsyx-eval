@@ -1345,9 +1345,13 @@ class SemanticSetAgent(GraphAgent):
                           nsr_execution_mask=elements.Space(bool,()))
         return spaces
 
-    def _condition_logits(self, feat, obs):
+    def _condition_logits(self, feat, obs, plan=None, template=False, previous=None):
         entities, robots = graph_condition_inputs(obs)
-        return self.condition(self.feat2tensor(feat),entities,robots)
+        logits = self.condition(self.feat2tensor(feat), entities, robots)
+        if getattr(self.config, 'nsr_transition', False):
+            from c3_condition_effect import transition_logits
+            return transition_logits(logits, obs, previous)
+        return logits
 
     def _causal_condition_logits(self, feat, obs, training):
         batch,length=obs['is_first'].shape
@@ -1357,13 +1361,16 @@ class SemanticSetAgent(GraphAgent):
             _semantic=flatten(self._select_context(self._action_context(obs),obs['_action_plan'])))
         _,(prior,_) = self.dyn.imagine(origin,action,1,training,single=True)
         physical={key:flatten(value) for key,value in obs.items() if key in self.obs_space}
-        predicted=self._condition_logits(prior,physical)
+        predicted=self._condition_logits(prior,physical,action['plan'])
         return {key:value.reshape((batch,length,*value.shape[1:])) for key,value in predicted.items()}
 
     def _value_input(self, feat, obs, probability=None):
         belief=self.feat2tensor(feat)
         if self.cooperation_schema:
-            belief=jnp.concatenate((belief,condition_summary(obs,probability)),-1)
+            summary=condition_summary(obs,probability)
+            if probability is not None:
+                summary=sg(summary,skip=self.config.ac_grads)
+            belief=jnp.concatenate((belief,summary),-1)
         return belief
 
     def forecast_conditions(self, origin_feat, origin_obs, first_plan, horizon,
@@ -1390,6 +1397,17 @@ class SemanticSetAgent(GraphAgent):
         reward=jnp.zeros_like(first_plan,jnp.float32)
         discount=jnp.ones_like(reward)
         template={key:origin_obs['nsr_template_'+key] for key in SET_KEYS}
+        transition = getattr(self.config, 'nsr_transition', False)
+        spatial = getattr(self.config, 'nsr_spatial_carry', 'off')
+        if spatial not in ('off', 'all_hold') or (spatial != 'off' and not transition):
+            raise ValueError('spatial carry requires transition mode')
+        carry = getattr(self.config, 'nsr_task_carry', 'off')
+        if carry not in ('off', 'hold', 'hold_move') or (carry != 'off' and not transition):
+            raise ValueError('nsr_task_carry requires transition mode and off/hold/hold_move')
+        policy_transition = getattr(self.config, 'nsr_policy_transition', False)
+        if (transition and not policy_transition) and horizon > 1 and origin_template_actions is None:
+            raise ValueError('Experimental condition rollout requires an explicit action sequence')
+        previous = None
         for step in range(horizon):
             if step==0:
                 pool=origin_obs;plan=first_plan
@@ -1397,7 +1415,7 @@ class SemanticSetAgent(GraphAgent):
                 pool=template;plan=jnp.asarray(origin_template_actions[...,step-1],jnp.int32)
                 matched=matched & jnp.asarray(action_valid[...,step-1],bool)
             else:
-                pool=self._future_pool(state,origin_obs)
+                pool=self._future_pool(state,origin_obs,condition=previous)
                 _,scores=self._set_policy(state,pool)
                 plan,unresolved=semantic_argmax(scores['logits'],pool)
                 matched=matched & ~unresolved
@@ -1407,10 +1425,19 @@ class SemanticSetAgent(GraphAgent):
                 valid,safe[...,None],-1)[...,0]
             action=dict(plan=safe,_semantic=self._select_context(self._action_context(pool),safe))
             _,(state,_) = self.dyn.imagine(state,action,1,False,single=True)
+            if transition or step == horizon - 1:
+                logits = self._condition_logits(state, origin_obs, safe, step > 0, previous)
+                if transition:
+                    if step > 0 and (carry != 'off' or spatial != 'off'):
+                        from c3_condition_carry import retain_conditions
+                        logits = dict(logits, condition=retain_conditions(
+                            logits['condition'], previous_logits, origin_obs,
+                            safe, matched, carry, spatial))
+                    previous_logits = logits['condition']
+                    previous = jax.nn.sigmoid(logits['condition'])
             inp=self.feat2tensor(state)
             reward=reward+discount*self.rew(inp,1).pred()
             discount=discount*(1 if self.config.contdisc else 1-1/self.config.horizon)*self.con(inp,1).prob(1)
-        logits=self._condition_logits(state,origin_obs)
         probabilities={key:jax.nn.sigmoid(value) for key,value in logits.items()}
         # Safe dummy transitions preserve JIT shapes; unavailable rows are never
         # exposed as forecasts or silently reinterpreted as HOLD interventions.
@@ -1445,7 +1472,7 @@ class SemanticSetAgent(GraphAgent):
         return ranked,dict(slots=slots,valid=mask,value=values,
             condition=conditions,fallback=empty,shortlist_ambiguous=ambiguous)
 
-    def _future_pool(self, feat, obs):
+    def _future_pool(self, feat, obs, condition=None):
         if self.feasibility_mode!='nsr':
             pool={key:obs['nsr_template_'+key] for key in SET_KEYS}
             structural=pool['candidate_valid']
@@ -1458,14 +1485,15 @@ class SemanticSetAgent(GraphAgent):
             return dict(pool,candidate_valid=valid,_nsr_rule_prob=probability,
                 _nsr_success_prob=probability,_nsr_condition=jnp.full_like(obs['nsr_entity_feasibility'],.5),
                 _nsr_empty_mask=empty,_nsr_fallback_hold=empty if self.feasibility_mode=='blackbox' else jnp.zeros_like(empty))
-        logits = self._condition_logits(feat,obs)
-        pool,result = imagined_template_pool(obs,jax.nn.sigmoid(logits['condition']))
+        if condition is None:
+            condition = jax.nn.sigmoid(self._condition_logits(feat,obs)['condition'])
+        pool,result = imagined_template_pool(obs,condition)
         if self.kb_enabled:
             kappa,features=candidate_kb(obs,obs['nsr_template_entity'],obs['nsr_template_skill'],obs['nsr_template_mapped'])
             residual=self.execution_residual(self.feat2tensor(feat),pool,features)
             odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
             result['success_prob']=result['rule_prob']*(kappa*odds/(1-kappa+kappa*odds))
-        return dict(pool,_nsr_condition=jax.nn.sigmoid(logits['condition']),_nsr_rule_prob=result['rule_prob'],
+        return dict(pool,_nsr_condition=condition,_nsr_rule_prob=result['rule_prob'],
                     _nsr_success_prob=result['success_prob'],
                     _nsr_empty_mask=result['empty_mask'],_nsr_fallback_hold=result['fallback_hold'])
 
@@ -1658,7 +1686,9 @@ class SemanticSetAgent(GraphAgent):
             active=obs['nsr_entity_present'][..., :,None,None,None] & obs['nsr_robot_present'][...,None,:,None,None]
             mask=obs['nsr_next_mask'] & active & obs['nsr_next_matched'][...,:,None,None,None] & ~obs['is_last'][...,None,None,None,None]
             effects,audit=condition_effect_loss(predicted,obs['nsr_entity_feasibility'],
-                obs['nsr_entity_feasibility_known'] & active,obs['nsr_next_labels'],mask)
+                obs['nsr_entity_feasibility_known'] & active,obs['nsr_next_labels'],mask,
+                transition=getattr(self.config, 'nsr_transition', False),
+                unweighted=getattr(self.config, 'nsr_policy_transition', False))
             losses.update({'nsr_'+key:value for key,value in effects.items()})
             metrics.update(audit)
             metrics['nsr/next_skill_supervised']=obs['nsr_next_skill_mask'].sum().astype(jnp.float32)

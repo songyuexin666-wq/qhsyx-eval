@@ -20,6 +20,8 @@ def runtime_binding(config, integration):
            'graph_scorer/c3/planning/feasibility_tensor.py',
            'graph_scorer/c3/world_model/nsr_delivered.py',
            'graph_scorer/c3/world_model/dynamic_semantic_kb.py']
+    if config.get('nsr_spatial_carry','off') != 'off' or config.get('nsr_task_carry','off') != 'off':
+        files.append('scripts/c3_condition_carry.py')
     return dict(schema='c3_nsr_evaluation_binding_v1',condition=schema_manifest(),
         sources={p:file_sha256(root/p) for p in files},
         agent=dict(config),nsr=integration['nsr'],
