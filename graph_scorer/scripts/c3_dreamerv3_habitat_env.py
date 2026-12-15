@@ -569,7 +569,7 @@ class HabitatObservedProvider:
         self.sim.pathfinder.seed(episode_seed)
         self.episode_count += 1
         self.episode_seed = episode_seed
-        self.episode_id = f'habitat-observed:{uuid.uuid4().hex}'
+        self.episode_id = getattr(self, 'frozen_reset_id', None) or f'habitat-observed:{uuid.uuid4().hex}'
         self.tick = self.segment = 0
         if getattr(self,'nsr_stress',None) is not None: self.nsr_stress.reset()
         self.only_hold_streak = 0

@@ -621,7 +621,7 @@ def train(args):
 
 def evaluate(args):
     """Closed-loop frozen-holdout scoring, aligned with evaluate_c3_policy."""
-    from evaluate_c3_policy import observation_sha256, verify_episode_start
+    from evaluate_c3_policy import observation_sha256, verify_episode_start, bind_frozen_ids
     from evaluate_c3_world_model import verify_dataset
 
     output = args.eval_out.resolve()
@@ -653,6 +653,7 @@ def evaluate(args):
     # One worker on gpu offset 0, mirroring evaluate_c3_policy.py.
     spec = worker_specs(spec, 1, 1, args.worker_gpu_offset,
                         output_root=output / 'habitat')[0]
+    bind_frozen_ids(spec, args.eval_dataset, frozen['episodes'][:args.start_index + args.eval_episodes])
     worker = WorkerEnv(str(args.worker_python), spec,
                        timeout=args.worker_timeout, threads=1)
     try:
@@ -681,7 +682,7 @@ def evaluate(args):
             if actual != wanted:
                 raise ValueError(f'holdout episode {index} changed: {actual} != {wanted}')
             start_hash = observation_sha256(observation, actual_spaces)
-            verify_episode_start(args.eval_dataset, reference, actual_spaces, start_hash)
+            verify_episode_start(args.eval_dataset, reference, actual_spaces, start_hash, observation)
             with (output / 'episode_starts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(index=index, scene_id=actual[0],
                     episode_seed=actual[2], observation_sha256=start_hash)) + '\n')

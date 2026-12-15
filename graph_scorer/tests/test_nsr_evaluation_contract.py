@@ -298,3 +298,37 @@ def test_agent_binding_config_roundtrip(tmp_path):
     assert not same_agent_config(restored, dict(saved, layers=[64, 32]))
     assert not same_agent_config(restored, dict(saved, nested={'enabled': 1}))
     assert not same_agent_config(restored, dict(saved, extra=None))
+
+
+def test_frozen_reset_identity_replays_absolute_index_and_checks_hash(tmp_path):
+    from evaluate_c3_policy import bind_frozen_ids, file_sha256
+    from train_c3_dreamerv3_official import episode_worker_spec
+    spec = {'kwargs': {'nsr_enabled': True}}
+    rows = []
+    for i in range(2):
+        path = tmp_path / f'nsr_{i}' / 'frame_000000.json'
+        path.parent.mkdir()
+        boundary = dict(step=0, episode_id=f'habitat-observed:{i:032x}')
+        path.write_text(json.dumps(dict(audit=dict(boundary=boundary))))
+        rows.append(dict(nsr_directory=path.parent.name,
+                         nsr_sidecars={str(path.relative_to(tmp_path)): file_sha256(path)}))
+    bind_frozen_ids(spec, tmp_path, rows)
+    worker = episode_worker_spec(spec, 1)
+    assert worker['frozen_reset_ids'][worker['worker_episode_index']] == boundary['episode_id']
+    with pytest.raises(ValueError, match='duplicate'):
+        bind_frozen_ids(spec, tmp_path, rows[:1]*2)
+    path.write_text('{}')
+    with pytest.raises(ValueError, match='hash mismatch'):
+        bind_frozen_ids(spec, tmp_path, rows)
+    legacy = {'kwargs': {}}
+    bind_frozen_ids(legacy, tmp_path, rows)
+    assert 'frozen_reset_ids' not in legacy
+
+
+def test_reset_diagnostic_rejects_changed_nsr_field(tmp_path):
+    from evaluate_c3_policy import verify_episode_start, observation_sha256
+    obs = dict(nsr_context_node=np.array([2, 1]), reward=np.array(0.))
+    np.savez(tmp_path/'episode.npz', obs__nsr_context_node=np.array([[1, 2]]),
+             obs__reward=np.array([0.]))
+    with pytest.raises(ValueError, match=r"changed_fields=\['nsr_context_node'\]"):
+        verify_episode_start(tmp_path, {'file':'episode.npz'}, obs, observation_sha256(obs, obs), obs)

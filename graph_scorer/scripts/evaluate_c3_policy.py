@@ -28,14 +28,43 @@ SKILL_STATE_WIDTH = 26
 
 
 
-def verify_episode_start(dataset, reference, spaces, actual_hash):
+def bind_frozen_ids(spec, dataset, rows):
+    """Replay only the reset identity. NSR orders contexts by episode-scoped hashes."""
+    if not spec['kwargs'].get('nsr_enabled'):
+        return
+    import re
+    root = Path(dataset).resolve()
+    ids = []
+    for row in rows:
+        relative = str(Path(row['nsr_directory']) / 'frame_000000.json')
+        path = (root / relative).resolve()
+        if root not in path.parents:
+            raise ValueError('NSR reset metadata escapes dataset')
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != row['nsr_sidecars'].get(relative):
+            raise ValueError('NSR reset metadata hash mismatch')
+        boundary = json.loads(raw)['audit']['boundary']
+        uid = boundary['episode_id']
+        if boundary['step'] != 0 or not re.fullmatch(r'habitat-observed:[0-9a-f]{32}', uid):
+            raise ValueError('invalid frozen Habitat reset identity')
+        ids.append(uid)
+    if len(ids) != len(set(ids)):
+        raise ValueError('duplicate frozen Habitat reset identity')
+    spec['frozen_reset_ids'] = ids
+
+
+def verify_episode_start(dataset, reference, spaces, actual_hash, observation=None):
     path = (dataset / reference['file']).resolve()
     if dataset.resolve() not in path.parents:
         raise ValueError('frozen episode path escapes the dataset')
     with np.load(path, allow_pickle=False) as episode:
         expected = {key: episode[f'obs__{key}'][0] for key in spaces}
     if observation_sha256(expected, spaces) != actual_hash:
-        raise ValueError('initial observation differs from the frozen trajectory')
+        changed = [] if observation is None else [
+            k for k in sorted(spaces)
+            if observation_sha256(expected, [k]) != observation_sha256(observation, [k])]
+        raise ValueError(f"initial observation differs from the frozen trajectory: "
+                         f"{reference['file']} changed_fields={changed}")
 
 
 def observed_candidate_audit(observation):
@@ -190,6 +219,7 @@ def evaluate(args):
         if args.method!='actor': raise ValueError('stress comparison requires NSR actor')
     spec = worker_specs(spec, 1, 1, args.worker_gpu_offset,
                         output_root=output / 'habitat')[0]
+    bind_frozen_ids(spec, args.dataset, frozen['episodes'][:args.start_index + args.episodes])
     worker = WorkerEnv(str(args.worker_python), spec, timeout=args.worker_timeout,
                        threads=1)
     try:
@@ -219,7 +249,7 @@ def evaluate(args):
             if actual != wanted:
                 raise ValueError(f'holdout episode {index} changed: {actual} != {wanted}')
             start_hash = observation_sha256(observation, actual_spaces)
-            verify_episode_start(args.dataset, reference, actual_spaces, start_hash)
+            verify_episode_start(args.dataset, reference, actual_spaces, start_hash, observation)
             if 'kb_reliability' in observation:
                 from c3_nsr_evaluation import audit_kb_reset
                 kb_resets.append(audit_kb_reset(worker.worker_info['nsr_directory'],observation))

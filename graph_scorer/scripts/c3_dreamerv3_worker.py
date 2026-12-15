@@ -55,6 +55,8 @@ def main():
         spec = conn.recv() if args.spec_from_pipe else json.loads(args.spec)
         module, name = spec['factory'].split(':')
         env = getattr(importlib.import_module(module), name)(**spec['kwargs'])
+        if 'frozen_reset_ids' in spec:
+            env.provider.frozen_reset_id = spec['frozen_reset_ids'][spec['worker_episode_index']]
         first = env.reset()
         conn.send(('ok', dict(observations={k: (v.dtype.str, v.shape) for k, v in first.items()},
                              max_plans=env.encoder.max_plans,
