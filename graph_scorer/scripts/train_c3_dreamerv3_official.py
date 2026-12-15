@@ -1057,7 +1057,10 @@ def validate_training_metrics(metrics, teacher_bc_scale=0.0):
     invalid_rate = float(metrics.get('imag/invalid_action_rate', 0.0))
     if invalid_rate != 0.0:
         raise FloatingPointError(
-            f'imagined action escaped its sampling mask: {invalid_rate}')
+            f'imagined action escaped its sampling mask: {invalid_rate}, '
+            f'empty_sampling_mask_rate={metrics.get("imag/empty_sampling_mask_rate")}, '
+            f'mask_disagreement_rate={metrics.get("imag/mask_disagreement_rate")}, '
+            f'recomputed_rejection_rate={metrics.get("imag/recomputed_rejection_rate")}')
     if float(teacher_bc_scale) > 0.0 and metrics:
         required = ('bc/loss', 'bc/teacher_count', 'bc/accuracy',
                     'bc/valid_teacher_fraction')

@@ -129,6 +129,50 @@ def test_suite_c_requires_both_cases_and_pinned_tasks(tmp_path,monkeypatch):
         pair.run_suite_c(cfg,tmp_path/'changed')
 
 
+def test_imagination_threshold_flip_preserves_sampling_support():
+    from c3_dreamerv3_graph_agent import align_imagined_support
+    from train_c3_dreamerv3_official import validate_training_metrics
+    from embodied.jax.outs import Categorical
+    # The Dev shape includes 15 imagined actions plus the bootstrap state.
+    shape=(8*4,16,3)
+    structural=jnp.broadcast_to(jnp.array([True,True,False]),shape)
+    obs=dict(nsr_template_candidate_valid=structural,
+             nsr_template_hold=jnp.broadcast_to(jnp.array([True,False,False]),shape))
+    def support(weak):
+        result=dict(rule_prob=jnp.broadcast_to(jnp.array([1.,.2,0.]),shape),
+                    weakest_condition=weak,template_supported=structural)
+        return threshold_templates({},result,obs,.5,recover=True)[0]
+    weak=jnp.full(shape,.25)
+    sampled=support(weak)['candidate_valid']
+    # Only the rescore crosses the recovery boundary for two steps.
+    rescored=support(weak.at[0,:2,1].set(.24999997))
+    action=dict(plan=jnp.ones(shape[:-1],jnp.int32),_candidatevalid=sampled)
+    pool,metrics=jax.jit(align_imagined_support)(rescored,action,structural)
+    np.testing.assert_array_equal(pool['candidate_valid'],sampled)
+    assert metrics['imag/recomputed_rejection_rate']==2/512
+    assert metrics['imag/mask_disagreement_rate']==2/512
+    assert metrics['imag/invalid_action_rate']==0
+    validate_training_metrics(metrics)
+    def loss(x):
+        dist=Categorical(jnp.where(pool['candidate_valid'],x,-1e30))
+        return -dist.logp(action['plan']).mean()
+    value,grad=jax.value_and_grad(loss)(jnp.zeros(shape))
+    assert np.isclose(value,np.log(2)) and grad[0,0,1]<0 and grad[0,0,2]==0
+
+
+@pytest.mark.parametrize('slot,sampled',[(1,[True,False,False]),(0,[False]*3),
+                                        (2,[True]*3),(-1,[True]*3),(3,[True]*3)])
+def test_imagination_true_mask_violation_still_fails(slot,sampled):
+    from c3_dreamerv3_graph_agent import align_imagined_support
+    from train_c3_dreamerv3_official import validate_training_metrics
+    structural=jnp.array([[[True,True,False]]])
+    action=dict(plan=jnp.array([[slot]]),_candidatevalid=jnp.array([[sampled]]))
+    _,metrics=align_imagined_support(dict(candidate_valid=structural),action,structural)
+    assert metrics['imag/invalid_action_rate']==1
+    with pytest.raises(FloatingPointError,match='escaped its sampling mask'):
+        validate_training_metrics(metrics)
+
+
 @pytest.mark.parametrize('recovery', [True, False])
 def test_c2_joint_update_and_policy(tmp_path, recovery):
     import elements

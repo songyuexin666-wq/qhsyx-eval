@@ -1130,6 +1130,31 @@ def semantic_graph_reconstruction(target, prediction, mask, types):
     return base, sum(terms) / len(terms)
 
 
+def align_imagined_support(pool, action, structural):
+    """Use the exact sampling support for the loss. Recomputed masks are diagnostics."""
+    sampled = action['_candidatevalid']
+    recomputed = pool['candidate_valid']
+    plan = action['plan']
+    if sampled.shape != recomputed.shape or sampled.shape != structural.shape or (
+            plan.shape != sampled.shape[:-1]):
+        raise ValueError('imagined actions, sampling masks and templates must align')
+    in_range = (plan >= 0) & (plan < sampled.shape[-1])
+    index = jnp.clip(plan, 0, sampled.shape[-1] - 1)[..., None]
+    def selected(mask):
+        return in_range & jnp.take_along_axis(mask, index, -1)[..., 0]
+    def rate(rows):
+        return rows.astype(jnp.float32).mean()
+    # Never enlarge support to admit a sampled action. Empty rows, invalid
+    # indices and actions outside the source vocabulary are genuine failures.
+    metrics = {
+        'imag/invalid_action_rate': rate(~selected(sampled & structural)),
+        'imag/empty_sampling_mask_rate': rate(~sampled.any(-1)),
+        'imag/mask_disagreement_rate': rate((sampled != recomputed).any(-1)),
+        'imag/recomputed_rejection_rate': rate(selected(sampled) & ~selected(recomputed)),
+    }
+    return dict(pool, candidate_valid=sampled), metrics
+
+
 class SemanticSetAgent(GraphAgent):
     """Set actor with versioned C2 legacy or C3 semantic action dynamics.
 
@@ -1479,7 +1504,7 @@ class SemanticSetAgent(GraphAgent):
         return ranked,dict(slots=slots,valid=mask,value=values,
             condition=conditions,fallback=empty,shortlist_ambiguous=ambiguous)
 
-    def _future_pool(self, feat, obs):
+    def _future_pool(self, feat, obs, sampled_valid=None):
         if self.feasibility_mode!='nsr':
             pool={key:obs['nsr_template_'+key] for key in SET_KEYS}
             structural=pool['candidate_valid']
@@ -1497,7 +1522,10 @@ class SemanticSetAgent(GraphAgent):
             obs, jax.nn.sigmoid(logits['condition']), self.plan_tau, recover=self.recover_uncertain)
         if self.kb_enabled:
             kappa,features,weakest=candidate_kb(obs,obs['nsr_template_entity'],obs['nsr_template_skill'],obs['nsr_template_mapped'],with_weakest=True)
-            residual=self.execution_residual(self.feat2tensor(feat),pool,features)
+            # semantic_descriptor zeroes masked candidates. Encode the same
+            # templates as at sampling even if the batched threshold flips.
+            residual_pool = pool if sampled_valid is None else dict(pool, candidate_valid=sampled_valid)
+            residual=self.execution_residual(self.feat2tensor(feat),residual_pool,features)
             result['success_prob']=result['rule_prob']*decision_reliability(
                 kappa,residual,self.lambda_res,self.failure_gain,weakest)
         return dict(pool,_nsr_condition=jax.nn.sigmoid(logits['condition']),_nsr_rule_prob=result['rule_prob'],
@@ -1799,6 +1827,11 @@ class SemanticSetAgent(GraphAgent):
                 future=self._future_pool(state,template_obs)
                 distribution,_=self._set_policy(state,future)
                 action=sample(distribution)
+                action['_candidatevalid'] = future['candidate_valid']
+                for name in ('empty_mask', 'fallback_hold', 'strict_empty', 'recovered',
+                             'structural_count', 'supported_count', 'max_rule'):
+                    if '_nsr_' + name in future:
+                        action['_nsr_' + name] = future['_nsr_' + name]
                 action['_semantic']=self._select_context(self._action_context(future),action['plan'])
                 return action
         else:
@@ -1817,8 +1850,10 @@ class SemanticSetAgent(GraphAgent):
                 valid, _, _ = self._condition_candidate_valid(state, source)
                 return dict(source, candidate_valid=valid)
             def policyfn(state):
-                distribution, _ = self._set_policy(state, active_pool(state, pool))
+                current = active_pool(state, pool)
+                distribution, _ = self._set_policy(state, current)
                 action = sample(distribution)
+                action['_candidatevalid'] = current['candidate_valid']
                 action['_semantic'] = self._select_context(pool_context, action['plan'])
                 return action
         _, imgfeat, imgprev = self.dyn.imagine(starts, policyfn, horizon, training)
@@ -1829,10 +1864,12 @@ class SemanticSetAgent(GraphAgent):
         if self.nsr_enabled:
             repeated_obs={key:jnp.broadcast_to(value[:,None],(batch*keep,horizon+1,*value.shape[1:]))
                           for key,value in template_obs.items()}
-            repeated=self._future_pool(imgfeat,repeated_obs)
+            structural = repeated_obs['nsr_template_candidate_valid']
+            repeated=self._future_pool(imgfeat,repeated_obs,sampled_valid=imgact['_candidatevalid'])
         else:
             repeated = {key: jnp.broadcast_to(value[:, None],
                         (batch * keep, horizon + 1, *value.shape[1:])) for key, value in pool.items()}
+            structural = repeated['candidate_valid']
             if self.condition_candidate_mask:
                 observed_valid = repeated['candidate_valid']
                 masked_valid, empty, fallback = self._condition_candidate_valid(
@@ -1846,6 +1883,8 @@ class SemanticSetAgent(GraphAgent):
                 metrics['imag/condition_masked_fraction'] = (
                     1.0 - kept / jnp.maximum(
                         observed_valid.astype(jnp.float32).sum(), 1.0))
+        repeated, support_metrics = align_imagined_support(repeated, imgact, structural)
+        metrics.update(support_metrics)
         distribution, _ = self._set_policy(imgfeat, repeated)
         inp = self.feat2tensor(imgfeat)
         value_inp=(self._value_input(imgfeat,repeated_obs,repeated['_nsr_condition'])
@@ -1857,22 +1896,19 @@ class SemanticSetAgent(GraphAgent):
             horizon=self.config.horizon, **self.config.imag_loss)
         losses.update({key: value.mean(1).reshape(batch, keep) for key, value in imagined.items()})
         metrics.update(imagined_metrics)
-        selected_valid = jnp.take_along_axis(
-            repeated['candidate_valid'], imgact['plan'][..., None], -1)[..., 0]
-        metrics['imag/invalid_action_rate'] = (~selected_valid).astype(jnp.float32).mean()
         metrics['imag/frozen_current_pool'] = jnp.asarray(0. if self.nsr_enabled else 1.)
         if self.nsr_enabled:
             metrics['imag/nsr_template_pool'] = jnp.asarray(1.)
             if self.feasibility_mode == 'nsr':
                 for name in ('strict_empty', 'recovered', 'structural_count', 'supported_count', 'max_rule'):
-                    metrics['imag/nsr_'+name] = repeated['_nsr_'+name].astype(jnp.float32).mean()
+                    metrics['imag/nsr_'+name] = imgact['_nsr_'+name].astype(jnp.float32).mean()
                 # Exclude the bootstrap-only state from policy diagnostics.
                 choices = repeated['candidate_valid'][:, :-1].sum(-1)
                 metrics['imag/nsr_choice_rate'] = (choices > 1).astype(jnp.float32).mean()
                 metrics['imag/nsr_policy_entropy'] = distribution['plan'].entropy()[:, :-1].mean()
                 metrics['imag/nsr_abs_policy'] = jnp.abs(imagined['policy']).mean()
-            metrics['imag/nsr_empty_mask'] = repeated['_nsr_empty_mask'].astype(jnp.float32).mean()
-            metrics['imag/nsr_fallback_hold'] = repeated['_nsr_fallback_hold'].astype(jnp.float32).mean()
+            metrics['imag/nsr_empty_mask'] = imgact['_nsr_empty_mask'].astype(jnp.float32).mean()
+            metrics['imag/nsr_fallback_hold'] = imgact['_nsr_fallback_hold'].astype(jnp.float32).mean()
         metrics['set/unknown_candidate_fraction'] = (obs['candidate_unknown'] * valid).sum() / jnp.maximum(valid.sum(), 1.)
         if self.config.repval_loss:
             state = sg(feat, skip=self.config.repval_grad)

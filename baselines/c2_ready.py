@@ -60,7 +60,8 @@ def learning_health(directory):
     keys = ('nsr_strict_empty', 'nsr_recovered', 'nsr_fallback_hold',
             'nsr_structural_count', 'nsr_supported_count', 'nsr_max_rule',
             'nsr_choice_rate', 'nsr_policy_entropy', 'nsr_abs_policy',
-            'invalid_action_rate')
+            'invalid_action_rate', 'empty_sampling_mask_rate',
+            'mask_disagreement_rate', 'recomputed_rejection_rate')
     means = {k:sum(r['imag/'+k] for r in rows)/len(rows)
              for k in keys if all('imag/'+k in r for r in rows)}
     active = [r for r in rows if r.get('bc/effective_scale',0)>0]

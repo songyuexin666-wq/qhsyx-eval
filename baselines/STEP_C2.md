@@ -12,6 +12,14 @@
 - 检查 `dev_summary.json` 的 `learning_health`。先看 structural_count、supported_count，再看 strict_empty、recovered、fallback_hold、choice_rate 与策略熵。严格筛选持续为空时，即便恢复率很高也不能认定推理器已收敛。每个条件通道的 Brier 和均值必须结合 count 解读，count 为零的批次不纳入统计。失败回合提供待完成目标和各技能可选、实际选择的决策次数。
 - 如需定位在线重排影响，可用 `"$PY" baselines/c2_ready.py run --trained-run "$TRAIN_DIR" --eval-horizon 0` 复用本版同一检查点。该操作保留训练阶段的世界模型、当前动作的风险修正以及 KB。不能跨版本改写来源绑定。
 
+## 想象动作掩码一致性
+
+语义 Actor 为每步想象及最后的自举状态保存实际采样掩码。计算策略对数概率、熵、候选编码和 KB 残差时复用该掩码，仍重新计算可微分的打分。真实首步选择、NSR 阈值和教师过滤均保持原样。
+
+- `imag/invalid_action_rate` 检查所选动作是否在实际采样掩码和结构候选中。非零时立即停止训练。空掩码会同时反映在 `imag/empty_sampling_mask_rate` 中。
+- `imag/mask_disagreement_rate` 统计重算掩码与原掩码存在任意差异的行比例。`imag/recomputed_rejection_rate` 统计采样合法、重算后却被拒绝的所选动作比例。两者可帮助排查临界值附近的翻转。若差异持续或很大，应检查状态对齐和精度。
+- 原 290243f 未保存逐步采样掩码，无法逆推出失败时的两份掩码。运行时文件摘要变化，需保留旧目录并以相同输入新开训练，不修改旧绑定。先用原教师完成对照，再单独换教师。
+
 ## 关键交互教师数据
 
 在仓库根目录使用服务器的 C2 环境变量和下文的 PYTHONPATH。保留旧训练和旧教师。审计只读原始文件，不启动 Habitat。新采集使用 GPU 1，等旧任务释放资源后再运行。
