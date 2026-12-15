@@ -133,3 +133,25 @@ def imagined_template_pool(obs, probability):
     valid=jnp.where(empty[...,None],hold,valid)
     result.update(empty_mask=empty,fallback_hold=empty)
     return dict(pool,candidate_valid=valid),result
+
+
+def forecast_events(logits, obs, previous):
+    """Convert conditional hazards to last-step event probabilities at inference."""
+    values, known, _, _ = jnp.split(condition_query_inputs(obs), 4, axis=-1)
+    up = jax.nn.sigmoid(logits['unlock'])
+    down = jax.nn.sigmoid(logits['block'])
+    if previous is None:
+        # Unknown starts are excluded by the event label mask. Keep their
+        # direct outputs instead of treating an unknown value as a false one.
+        return dict(unlock=jnp.where(known > 0, (1 - values) * up, up),
+                    block=jnp.where(known > 0, values * down, down))
+    unlock = (1 - previous) * up
+    block = previous * down
+    # Unknown origins use a direct condition readout. Project the two flows
+    # onto its feasible interval, preserving their difference as the state delta.
+    current = jax.nn.sigmoid(logits['condition'])
+    delta = current - previous
+    projected = jnp.clip((unlock + block + delta) * .5,
+                         jnp.maximum(0., delta), jnp.minimum(1 - previous, current))
+    return dict(unlock=jnp.where(known > 0, unlock, projected),
+                block=jnp.where(known > 0, block, jnp.maximum(0., projected - delta)))

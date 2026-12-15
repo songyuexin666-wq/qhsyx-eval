@@ -1217,6 +1217,16 @@ def train(args):
         spec['kwargs'] = dict(spec.get('kwargs',{}),nsr_enabled=True,nsr_entity_capacity=128)
         if kb_enabled: spec['kwargs']['kb_enabled']=True
     transition = getattr(args, 'nsr_policy_transition', False)
+    route_counts = None
+    if getattr(args, 'nsr_route_counts', None):
+        if not transition:
+            raise ValueError('--nsr-route-counts requires --nsr-policy-transition')
+        from c3_route_calibration import validate_counts
+        payload = json.loads(Path(args.nsr_route_counts).read_text(encoding='utf-8-sig'))
+        route_counts = validate_counts(payload).reshape(-1).tolist()
+        retry_scale = float(payload.get('open_retry_scale', 1.))
+        if not 0 <= retry_scale <= 1:
+            raise ValueError('invalid OPEN retry scale')
     if transition and (not nsr_enabled or feasibility_mode != 'nsr'):
         raise ValueError('--nsr-policy-transition requires NSR feasibility mode')
     if getattr(args, 'condition_effect_targets', False):
@@ -1287,6 +1297,8 @@ def train(args):
         nested_config['agent'].update({k:v for k,v in optional.items() if v})
         if nsr_enabled:
             nested_config['agent']['nsr_schema']='c3_condition_effect_single_control_v1'
+            if route_counts is not None:
+                nested_config['agent'].update(nsr_route_counts=route_counts, nsr_open_retry_scale=retry_scale)
             if transition:
                 nested_config['agent'].update(nsr_transition=True, nsr_policy_transition=True,
                                               nsr_task_carry='hold_move', nsr_spatial_carry='all_hold')
@@ -1870,6 +1882,7 @@ def argument_parser():
     p.add_argument('--nsr-kb-enabled',action='store_true',help='Episode-local delivered KB and execution residual; requires NSR')
     p.add_argument('--nsr-lambda-res',type=float,default=1.,help='Empirical residual log-odds scale')
     p.add_argument('--feasibility-mode',choices=('nsr','blackbox','no_feas'),default='nsr')
+    p.add_argument('--nsr-route-counts', help='Optional C1 calibration counts fitted on training data')
     p.add_argument('--nsr-policy-transition', action='store_true',
                    help='Propagate conditional change probabilities in multi-step forecasts')
     p.add_argument('--nsr-enabled', action='store_true',

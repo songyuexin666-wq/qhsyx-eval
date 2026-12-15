@@ -20,6 +20,9 @@ def runtime_binding(config, integration):
            'graph_scorer/c3/planning/feasibility_tensor.py',
            'graph_scorer/c3/world_model/nsr_delivered.py',
            'graph_scorer/c3/world_model/dynamic_semantic_kb.py']
+    files.extend(['scripts/c3_joint_actions.py', 'scripts/c3_frontier_tracking.py'])
+    if config.get('nsr_route_counts') is not None:
+        files.append('scripts/c3_route_calibration.py')
     if config.get('nsr_spatial_carry','off') != 'off' or config.get('nsr_task_carry','off') != 'off':
         files.append('scripts/c3_condition_carry.py')
     return dict(schema='c3_nsr_evaluation_binding_v1',condition=schema_manifest(),
@@ -132,12 +135,32 @@ def aligned_labels(origin, target):
     return labels,mask
 
 
-def score_episode(observations, plans, records, menus, predictor, *, burnin=1):
+def score_episode(observations, plans, records, menus, predictor, *, burnin=1,
+                  action_mode='single', frontier_sources=None):
     """Predictor sees only prefix; future frames supply action identities and labels."""
     from c3_nsr_diagnostics import map_origin_template_actions
     from graph_scorer.c3.world_model.symbolic_feasibility_explainer import frame_from_audit
     pairs={(h,event,c):PredictionPairs() for h in HORIZONS for event in ('condition','unlock','block') for c in range(3)}
     counts={h:Counter() for h in HORIZONS}
+    from c3_joint_actions import joint_actions
+    from c3_frontier_tracking import track_links, tracked_rows
+    if action_mode not in ('single','joint','joint_skill','joint_typed'):
+        raise ValueError('unsupported intervention mode')
+    links = None if frontier_sources is None else track_links(
+        [r.audit for r in records], frontier_sources)
+
+    def labels(t,h):
+        if links is None or h==0:
+            return aligned_labels(records[t],records[t+h])
+        origin=records[t].arrays
+        end=records[t+h].arrays
+        y=np.full_like(origin['entity_feasibility'],-1)
+        mask=np.zeros_like(origin['entity_feasibility_known'])
+        for i,j in tracked_rows(links,t,h).items():
+            y[i]=end['entity_feasibility'][j]
+            mask[i]=end['entity_feasibility_known'][j]
+        return y,mask
+
     length=len(plans)
     if len(records)!=length or len(menus)!=length: raise ValueError('record/menu/observation length mismatch')
     for t in range(burnin-1,length-1):
@@ -148,9 +171,18 @@ def score_episode(observations, plans, records, menus, predictor, *, burnin=1):
             origin_obs={k:v[t] for k,v in observations.items()}
             frame=frame_from_audit(records[t].audit)
             interventions=[(frame_from_audit(records[i].audit),menus[i][int(plans[i])]) for i in range(t+1,t+h)]
-            mapped=map_origin_template_actions(frame,origin_obs,interventions)
+            if action_mode=='single':
+                mapped=map_origin_template_actions(frame,origin_obs,interventions)
+            else:
+                mapped=joint_actions(frame,origin_obs,interventions,
+                                     allow_unseen=action_mode in ('joint_skill','joint_typed'),
+                                     typed=action_mode=='joint_typed')
+                counts[h]['joint_windows']+=int(((mapped['actions']!=0).sum(-1)>1).any())
             matched=bool(mapped['valid'].all())
-            counts[h]['identity_matched_windows']+=matched
+            partial=bool(np.any(mapped.get('skill_only', False)))
+            counts[h]['identity_matched_windows']+=int(matched and not partial)
+            if action_mode!='single':
+                counts[h]['typed_windows' if action_mode=='joint_typed' else 'skill_only_windows']+=int(matched and partial)
             for reason in mapped['reasons']:
                 if reason: counts[h][reason]+=1
             prediction=None
@@ -159,8 +191,8 @@ def score_episode(observations, plans, records, menus, predictor, *, burnin=1):
                 prediction=predictor(prefix,np.asarray(plans[:t+1]),h,mapped['actions'],mapped['valid'])
                 if not bool(np.asarray(prediction['matched']).all()): prediction=None
             counts[h]['predicted_windows']+=prediction is not None
-            y,mask=aligned_labels(records[t],records[t+h])
-            old,old_mask=aligned_labels(records[t],records[t+h-1])
+            y,mask=labels(t,h)
+            old,old_mask=labels(t,h-1)
             targets={'condition':(y,mask),'unlock':(((old==0)&(y==1)).astype(np.int8),mask&old_mask),
                      'block':(((old==1)&(y==0)).astype(np.int8),mask&old_mask)}
             for event,(label,valid) in targets.items():
@@ -227,7 +259,7 @@ def verify_sidecars(dataset, row):
     return directory
 
 
-def evaluate_dataset(agent, dataset, manifest, *, seed):
+def evaluate_dataset(agent, dataset, manifest, *, seed, action_mode='single', track_frontiers=False):
     from graph_scorer.c3.planning.feasibility_tensor import read_record
     from explain_c3_feasibility import plan_from_dict
     predictor=make_predictor(agent,seed=seed) if agent.model.feasibility_mode=='nsr' else None
@@ -251,8 +283,21 @@ def evaluate_dataset(agent, dataset, manifest, *, seed):
             if json.loads((directory/'kb_reset.json').read_text())['episode_id']!=records[0].audit['boundary']['episode_id']:
                 raise ValueError('KB reset belongs to another episode')
             resets.append(audit_kb_reset(directory,{k:v[0] for k,v in observations.items()}))
-        results.append(score_episode(observations,plans,records,menus,predictor,burnin=manifest['burnin']))
-    return dict(pooled_result(results),kb_resets=resets,stage_latency=predictor.timings if predictor else [])
+        sources=None
+        if track_frontiers:
+            sources=[]
+            for t in range(len(records)):
+                path=directory/f'sources_{t:06d}.json'
+                if str(path.relative_to(Path(dataset).resolve())) not in row['nsr_sidecars']:
+                    raise ValueError('unbound frontier source')
+                sources.append(json.loads(path.read_text())['observation'])
+        results.append(score_episode(observations,plans,records,menus,predictor,burnin=manifest['burnin'],
+                                     action_mode=action_mode,frontier_sources=sources))
+    report=dict(pooled_result(results),kb_resets=resets,stage_latency=predictor.timings if predictor else [])
+    if action_mode!='single' or track_frontiers:
+        report.update(schema='c3_nsr_joint_metrics_v1', conditioning=action_mode,
+                      identity_scope='continuous_frontier' if track_frontiers else 'exact')
+    return report
 
 
 def _verify_spec_extension(evidence, parent_hash, extension_hash):

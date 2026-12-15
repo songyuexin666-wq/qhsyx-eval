@@ -3,7 +3,7 @@ import jax.numpy as jnp
 from graph_scorer.c3.planning.feasibility_contract import SKILLS
 
 
-def retain_conditions(current, previous, obs, template_plan, matched, task_mode, spatial_mode):
+def retain_conditions(current, previous, obs, template_plan, matched, task_mode, spatial_mode, *, return_mask=False):
     """Reuse previous *logits* only on supported origin queries after step one."""
     skills = jnp.take_along_axis(
         obs['nsr_template_skill'], template_plan[..., None, None], -2)[..., 0, :]
@@ -27,4 +27,5 @@ def retain_conditions(current, previous, obs, template_plan, matched, task_mode,
         raise ValueError('unknown spatial carry mode')
     spatial_keep = still[..., None, :, None, None] & known[..., :2]
     keep = jnp.concatenate((spatial_keep, task_keep[..., None]), axis=-1)
-    return jnp.where(keep, previous, current)
+    updated = jnp.where(keep, previous, current)
+    return (updated, keep) if return_mask else updated
