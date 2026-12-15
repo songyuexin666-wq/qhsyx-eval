@@ -191,10 +191,15 @@ def test_c2_joint_update_and_policy(tmp_path, recovery):
              lightweight_decoder_units=16,logdir=str(tmp_path),seed=3,batch_size=1,batch_length=3,
              report_length=3,replica=0,replicas=1,jax=dict(platform='cpu',compute_dtype='float32',
                  prealloc=False,precompile=True,profiler=False,transfer_guard=False))
+    if recovery:
+        cfg.update(teacher_bc_partial=True,teacher_bc_filter_warmup_updates=1,
+                   teacher_bc_interaction_weight=4.,plan_score_mode='geo',imag_fallback_topk=8)
     agent=SemanticSetAgent(spaces(obs,2),{'plan':elements.Space(np.int32,(),0,5)},elements.Config(cfg))
     before=np.asarray(agent.params['dec/nodeprojection/kernel']).copy()
     data=dict(obs,**targets,plan=np.zeros((1,3),np.int32),teacher_mask=np.ones((1,3),bool),
               consec=np.zeros((1,3),np.int32),stepid=np.zeros((1,3,20),np.uint8))
+    if recovery:
+        data['bc_local_success']=np.zeros((1,3,3),bool)
     stream=iter(agent.stream(iter(lambda:dict(data),None)))
     carry=agent.init_train(1)
     scales=[]

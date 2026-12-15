@@ -152,12 +152,16 @@ def test_one_dev_run_reuses_checkpoint_without_retraining(tmp_path, monkeypatch)
             write_once(directory/'result.json',dict(trained=True,new_steps=2000,new_updates=30,
                 teacher_bc=dict(semantic_audit=dict(active_teacher_rows=4,last_effective_scale=0))))
         else:
-            assert plan.request.dev_horizon == 3 and plan.request.teacher is None
+            assert plan.request.dev_horizon in (0,3) and plan.request.teacher is None
             (directory/'evaluation').mkdir()
             row = dict(scene_id='a',variant_id='cups',task_complete=True,collision_count=0,return_=1,
                 coverage_fraction=.9,stage_latency=[dict(includes_lazy_compile=True,policy_ms=999),
                                                     dict(includes_lazy_compile=False,policy_ms=5)])
+            row.update(episode_seed=1,initial_observation_sha256='start')
+            h = plan.request.dev_horizon
             write_once(directory/'evaluation/report.json',dict(episodes=[row]*10,episode_count=10,
+                evaluation_config=dict(dev_settings=dict(plan_horizon=h,rerank_enabled=h>0)),
+                policy_platform='cpu',discount_gamma=.997,code_commit='mock',action_selection='greedy',
                 frozen_sha256='dev',checkpoint_agent_sha256=file_sha256(plan.request.checkpoint)))
         return 0
     monkeypatch.setattr(ready,'run',simulate)
@@ -167,6 +171,12 @@ def test_one_dev_run_reuses_checkpoint_without_retraining(tmp_path, monkeypatch)
     monkeypatch.setattr(sys,'argv',['c2_ready','run','--trained-run',str(tmp_path/'train0')])
     ready.main()
     assert calls == ['train','eval','eval']
+
+    pair = tmp_path/'pair.json'
+    monkeypatch.setattr(sys,'argv',['c2_ready','run','--trained-run',str(tmp_path/'train0'),'--pair-output',str(pair)])
+    ready.main()
+    assert calls.count('train')==1 and calls.count('eval')==4
+    assert ready.read(pair)['h3_minus_h0']['task_complete']==0
 
 
 def test_health_detects_degenerate_training_and_preserves_missing(tmp_path):
@@ -288,6 +298,10 @@ def test_collection_respects_train_declarations_and_dev_exclusions(tmp_path,monk
             observation_contract=teacher.OBSERVATION_CONTRACT, scenes=[dict(scene_id=scene,variant_ids=ids)]))
         env['TRAIN_POOL']=str(pool)
         if not index:
+            prepared = tmp_path/'expanded.json'
+            c2_ready.teacher_data(Namespace(action='teacher-prepare',output=prepared),env)
+            assert c2_ready.read(prepared)['scenes'][0]['variant_ids']==[find,grab]
+            assert c2_ready.read(pool)['scenes'][0]['variant_ids']==[find]
             with pytest.raises(ValueError,match='无已声明'):
                 c2_ready.teacher_data(args,env)
     def capture(config):
@@ -300,3 +314,79 @@ def test_collection_respects_train_declarations_and_dev_exclusions(tmp_path,monk
     dev.write_text('{"episodes":[{"scene_id":"s"}]}')
     with pytest.raises(ValueError,match='场景重叠'):
         c2_ready.teacher_data(args,env)
+
+
+def test_fusion_settings_and_resets(tmp_path):
+    from collect_c3_semantic_teacher import interaction_schedule
+    from train_c3_dreamerv3_official import episode_worker_spec, argument_parser
+    config = BASE/'c2_dev.json'
+    req = ExperimentRequest(method='lift_nsr',full_config=config,teacher=tmp_path,
+                            teacher_pool=config,dev_decoder_units=128,dev_bc_arm='annealed')
+    args = argument_parser().parse_args(build_plan(req,BASE.parent,git_sha='test').command[3:])
+    assert args.plan_score_mode=='geo' and args.imag_fallback_topk==8 and args.teacher_bc_partial
+    assert args.opt_warmup==args.teacher_bc_filter_warmup_updates==5
+    assert args.compute_dtype=='float32' and args.teacher_bc_interaction_weight==4
+    assert args.plan_risk_weight==.25 and args.teacher_bc_receipts
+    raw = [dict(scene_id='a',task_variants=[dict(variant_id='find'),
+           dict(variant_id='a:pick_place_cup',instruction='manipulate')]),
+           dict(scene_id='b',skill_targets=[dict(kind='door')]),dict(scene_id='c')]
+    sched = interaction_schedule(raw,2)
+    assert [a['scene_id'] for a in sched]==list('aabcabab')
+    spec = dict(kwargs=dict(scene_schedule=sched))
+    for i in (1,4,6):
+        reset = episode_worker_spec(spec,i)
+        assert reset['kwargs']['instruction']=='manipulate'
+        assert reset['kwargs']['episode_index_offset']==i
+    assert len(raw[0]['task_variants'])==2
+
+
+def test_partial_receipt_gradient_and_binding():
+    import numpy as np
+    import jax
+    import jax.numpy as jnp
+    from types import SimpleNamespace as Obj
+    from c3_semantic_teacher import partial_bc_loss,local_successes
+    obs = dict(candidate_valid=jnp.array([[True,True,True,False]]),
+               nsr_candidate_skill=jnp.array([[[7,1,3],[7,3,3],[7,3,3],[7,3,3]]]),
+               nsr_candidate_entity=jnp.array([[[1,2,-1],[1,-1,-1],[2,-1,-1],[1,-1,-1]]]),
+               nsr_candidate_mapped=jnp.ones((1,4,3),bool),bc_local_success=jnp.array([[True,False,False]]),
+               nsr_execution_mask=jnp.array([True]), nsr_execution_label=jnp.array([0.]),
+               is_last=jnp.array([False]))
+    def loss(x):
+        return partial_bc_loss(x,obs,jnp.array([0]),jnp.array([True]))[0].sum()
+    grad = jax.grad(loss)(jnp.zeros((1,4)))[0]
+    assert grad[0]>0 and grad[1]<0 and grad[2]>0 and grad[3]==0
+    obs['bc_local_success']=jnp.zeros((1,3),bool)
+    assert np.isfinite(jax.grad(loss)(jnp.zeros((1,4)))).all() and loss(jnp.zeros((1,4)))==0
+    plan=Obj(controls=[Obj(robot_id='g',arm=Obj(value='OPEN'),binding_id='b',target_id='door')])
+    target=dict(episode_id='e',plan_id='p',before_step=1,delivered_step=2,observation_sha256='x')
+    receipt=dict(target,robot_id='g',skill='OPEN',binding_id='b',target_id='door',
+                 status='completed',collision_count=0,failure_reason='')
+    target['receipt_sha256']=['hash']
+    assert local_successes(target,plan,['g','b','c'],{'hash':receipt}).tolist()==[True,False,False]
+    with pytest.raises(ValueError,match='misaligned'):
+        local_successes(target,plan,['g','b','c'],{'hash':dict(receipt,before_step=0)})
+
+
+def test_interaction_stages_exclude_padding_and_report_risk_flip():
+    import numpy as np
+    from evaluate_c3_policy import interaction_stages
+    out={'log/nsr_'+k:np.array([v]) for k,v in dict(raw_actor=[2.,1.,9.],adjusted_actor=[0.,1.,9.],
+         rerank_slots=[0,1,2],rerank_shortlist=[True,True,False],rerank_valid=[True,True,False],
+         rerank_forecast=[3.,2.,9.],rerank_value=[1.,2.,9.],rerank_fallback=False).items()}
+    result=interaction_stages(out,np.array([[7,3,3],[1,3,3],[5,3,3]]),np.array([True,True,False]),1)
+    assert result['shortlist']==result['raw_actor']==result['forecast_best']==['OPEN']
+    assert result['selected']==result['adjusted_actor']==result['value_best']==[]
+
+
+def test_rescue_skips_indistinguishable_group_and_preserves_zero_penalty(monkeypatch):
+    import jax.numpy as jnp
+    import c3_nsr_policy as policy
+    key=jnp.array([[7,7,8]],jnp.uint32)
+    monkeypatch.setattr(policy,'descriptor_tiebreak',lambda obs:(key,key))
+    mask=policy._select_topk_mask(jnp.array([[.4,.4,.35]]),jnp.ones((1,3),bool),
+                                  dict(candidate_semantics=True),2)
+    assert mask.tolist()==[[False,False,True]]
+    scores=policy.risk_adjusted_return(jnp.zeros((1,2)),jnp.array([[0,1]]),
+                                       dict(execution_probability=jnp.array([[0.,.5]])),.25)
+    assert scores[0,0]<-18 and scores[0,1]>-.2

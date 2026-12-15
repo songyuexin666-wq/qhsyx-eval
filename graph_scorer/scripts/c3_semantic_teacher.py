@@ -93,7 +93,7 @@ def confirmed_interactions(obs, plan):
 
 
 def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
-                       filter_enabled=False, margin=0., soft_targets=False, *, use_receipts=False):
+                       filter_enabled=False, margin=0., soft_targets=False, *, use_receipts=False, filter_active=True):
     import jax
     import jax.numpy as jnp
     valid=jnp.asarray(obs['candidate_valid'],bool)
@@ -107,7 +107,8 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
     reference=jnp.max(jnp.where(valid & (logits==top),values,-jnp.inf),-1)
     acceptable=(jnp.isfinite(pick(values,safe)) &
                 (jnp.isfinite(reference) & (pick(values,safe)>=reference-margin)))
-    keep=requested & aligned & (acceptable if filter_enabled else True)
+    use_filter = jnp.asarray(filter_enabled, bool) & jnp.asarray(filter_active, bool)
+    keep=requested & aligned & (~use_filter | acceptable)
     before_receipts = keep
     if use_receipts:
         # A failed joint action is not a successful demonstration. No receipt:
@@ -122,7 +123,7 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
     if filter_enabled and soft_targets:
         passes = valid & jnp.isfinite(values) & (values >= reference[..., None] - margin)
         exact = jax.nn.one_hot(safe, valid.shape[-1], dtype=jnp.float32)
-        rejected = jnp.where(~passes & (exact == 0), distribution, 0.)
+        rejected = jnp.where(use_filter & ~passes & (exact == 0), distribution, 0.)
         distribution = distribution - rejected + exact * rejected.sum(-1, keepdims=True)
     chosen_skill = selected_skills(obs, safe)
     audit = {}
@@ -132,12 +133,17 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
         audit['bc/'+name+'_kept'] = (keep & selected).sum().astype(jnp.float32)
     audit['bc/receipt_rescued'] = (keep & ~before_receipts).sum().astype(jnp.float32)
     audit['bc/receipt_rejected'] = (before_receipts & ~keep).sum().astype(jnp.float32)
+    interaction=jnp.any((chosen_skill>=4)&(chosen_skill<=8),-1)
     nav=jnp.any((chosen_skill==0)|(chosen_skill==1)|(chosen_skill==9),-1) & ~jnp.any(
         (chosen_skill>=4)&(chosen_skill<=8),-1)
     return keep,distribution,{**audit,
         'bc/nav_soft_count':(keep & nav & (pick(distribution,safe)<1.-1e-6)).sum().astype(jnp.float32),
         'bc/nav_count':(requested & aligned & nav).sum().astype(jnp.float32),
         'bc/nav_kept':(keep & nav).sum().astype(jnp.float32),
+        'bc/interaction_soft_count':(keep & interaction & (pick(distribution,safe)<1.-1e-6)).sum().astype(jnp.float32),
+        'bc/interaction_count':(requested & aligned & interaction).sum().astype(jnp.float32),
+        'bc/interaction_kept':(keep & interaction).sum().astype(jnp.float32),
+        'bc/filter_active':use_filter.astype(jnp.float32),
         'bc/target_mass':jnp.where(keep,pick(distribution,safe),0.).sum()/jnp.maximum(keep.sum(),1),
         'bc/requested_count':requested.sum().astype(jnp.float32),
         'bc/aligned_count':(requested & aligned).sum().astype(jnp.float32),
@@ -164,9 +170,73 @@ def validate_receipt(rows, index, episode_id, plan_id, directory):
         raise ValueError('teacher execution receipt does not match the replay action')
     for digest in target['receipt_sha256']:
         require_sha256(digest)
+    return target
 
 
-def validate_semantic_bindings(rows, episode, dataset):
+def native_index(dataset):
+    # Store only hash-bound metadata. Never feed native evidence to the policy.
+    from graph_scorer.c3.planning.canonical import sha256_hex
+    records = {}
+    for path in (Path(dataset)/'habitat').rglob('nsr_native_receipts.jsonl'):
+        with path.open() as stream:
+            for line in stream:
+                row = json.loads(line)
+                digest = row.pop('receipt_sha256')
+                if sha256_hex(row) != digest:
+                    raise ValueError('corrupt native teacher receipt')
+                row.pop('native_receipt', None)
+                records[digest] = row
+    return records
+
+
+def local_successes(target, plan, robot_ids, receipts):
+    # An incomplete or failed joint action is never turned into a success.
+    success = np.zeros(len(robot_ids),bool)
+    controls = {c.robot_id:c for c in plan.controls}
+    seen = set()
+    for digest in target['receipt_sha256']:
+        if digest not in receipts:
+            raise ValueError('missing hash-bound native teacher receipt')
+        row = receipts[digest]
+        if row['robot_id'] in seen or row['robot_id'] not in controls:
+            raise ValueError('duplicate or unknown native teacher robot')
+        seen.add(row['robot_id'])
+        control = controls[row['robot_id']]
+        if (any(row[k] != target[k] for k in ('episode_id','plan_id','before_step',
+                                             'delivered_step','observation_sha256'))
+                or row['skill'] != control.arm.value or row['binding_id'] != control.binding_id
+                or row['target_id'] != control.target_id):
+            raise ValueError('misaligned native teacher receipt')
+        if (row['status']=='completed' and row['collision_count']==0 and
+                not row['failure_reason'] and row['skill'] not in ('HOLD','KEEP')):
+            success[robot_ids.index(row['robot_id'])] = True
+    return success
+
+
+def partial_bc_loss(logits, obs, teacher_plan, teacher_mask):
+    # Optimize marginal mass on observed successful controls. A failed teammate
+    # may only HOLD. Do not label any alternative joint action as executed.
+    import jax
+    import jax.numpy as jnp
+    valid = obs['candidate_valid']
+    safe = jnp.clip(teacher_plan,0,valid.shape[-1]-1)
+    chosen = lambda x: jnp.take_along_axis(x,safe[...,None,None],-2)
+    skill, entity = obs['nsr_candidate_skill'], obs['nsr_candidate_entity']
+    mapped = obs['nsr_candidate_mapped']
+    same = (skill==chosen(skill)) & mapped & chosen(mapped) & (entity>=0) & (entity==chosen(entity))
+    ok = obs['bc_local_success'][...,None,:]
+    matches = (same & ok).any(-1) & ((same & ok) | (skill==3)).all(-1)
+    matches &= valid & (jnp.arange(valid.shape[-1])!=safe[...,None])
+    usable = (teacher_mask & ~obs['is_last'] & (teacher_plan==safe) &
+              jnp.take_along_axis(valid,safe[...,None],-1)[...,0] &
+              obs['nsr_execution_mask'] & (obs['nsr_execution_label']==0) & matches.any(-1))
+    logmass = lambda m: jax.scipy.special.logsumexp(jnp.where(m,logits,-1e30),axis=-1)
+    penalty = jnp.where(usable,logmass(valid)-logmass(matches),0.)
+    count = usable.sum().astype(jnp.float32)
+    return penalty * (usable.size/jnp.maximum(count,1.)), count
+
+
+def validate_semantic_bindings(rows, episode, dataset, *, receipts=None):
     """Exact producer context/action alignment; never infer an old slot mapping."""
     from c3_semantic_set import semantic_descriptor_numpy
     from explain_c3_feasibility import plan_from_dict
@@ -207,7 +277,15 @@ def validate_semantic_bindings(rows, episode, dataset):
                 or descriptor_sha256(descriptors[index,slot])!=record['descriptor_sha256']):
             raise ValueError('semantic teacher selected action identity mismatch')
         if 'nsr_execution_label' in rows:
-            validate_receipt(rows, index, episode['episode_id'], plan.plan_id, frame_path.parent)
+            target = validate_receipt(rows, index, episode['episode_id'], plan.plan_id, frame_path.parent)
+            if receipts is not None and target['mask']:
+                local = local_successes(target, plan, frame.robot_ids, receipts)
+                if target['label']==0:
+                    rows['bc_local_success'][index] = local
+                else:
+                    active = sum(c.arm.value not in ('HOLD','KEEP') for c in plan.controls)
+                    if not active or local.sum()!=active:
+                        raise ValueError('joint success lacks matching native teacher evidence')
         mapping=candidate_mapping(frame,(plan,),max_plans=1)
         for key,value in mapping.items():
             if not np.array_equal(rows[key][index,slot],value[0]):

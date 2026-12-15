@@ -50,10 +50,16 @@ def full_options(path, arm=None):
     controls={'tau':'--plan-tau','risk_weight':'--plan-risk-weight','failure_gain':'--failure-gain',
               'lambda_res':'--nsr-lambda-res','graph_rank':'--graph-decoder-rank',
               'filter_margin':'--teacher-bc-filter-margin'}
-    switches = {'recover_uncertain', 'receipt_bc'}
+    controls.update(imag_fallback_topk='--imag-fallback-topk',opt_warmup='--opt-warmup',
+                    filter_warmup='--teacher-bc-filter-warmup-updates',
+                    interaction_weight='--teacher-bc-interaction-weight')
+    switches = {'recover_uncertain', 'receipt_bc', 'partial_bc'}
     if any(type(config.get(k, False)) is not bool for k in switches):
         raise ValueError('NSR recovery and BC receipt options must be boolean')
-    if set(config) - set(controls) - switches - {'soft_targets'} != set(flags) | {'horizon', 'anneal_updates'} or any(
+    if config.get('plan_score_mode','conjunction') not in ('geo','conjunction') or (
+            config.get('compute_dtype','float32') not in ('float32','bfloat16')):
+        raise ValueError('invalid NSR gate or precision')
+    if set(config) - set(controls) - switches - {'soft_targets','compute_dtype','plan_score_mode'} != set(flags) | {'horizon', 'anneal_updates'} or any(
             type(config[key]) is not bool for key in flags):
         raise ValueError('完整模型配置字段或开关类型不匹配')
     h, n = config['horizon'], config['anneal_updates']
@@ -67,12 +73,19 @@ def full_options(path, arm=None):
         if arm != "annealed":
             n = 0
     args = [v for k, v in flags.items() if config[k]]
+    for k in ('plan_score_mode','compute_dtype'):
+        if k in config:
+            args.extend(['--'+k.replace('_','-'),config[k]])
+    if config.get('partial_bc') and not config.get('receipt_bc'):
+        raise ValueError('partial supervision requires receipt-aware BC')
     if config.get('recover_uncertain'):
         args.append('--nsr-recover-uncertain')
     if config.get('receipt_bc') and config['filter_bc']:
         if not config['kb']:
             raise ValueError('receipt-aware BC requires KB')
         args.append('--teacher-bc-receipts')
+        if config.get('partial_bc'):
+            args.append('--teacher-bc-partial')
     if type(config.get('soft_targets',False)) is not bool:
         raise ValueError('soft_targets must be boolean')
     if config.get('soft_targets'):
@@ -82,10 +95,14 @@ def full_options(path, arm=None):
             continue
         v=config[name]
         if (type(v) not in (int,float) or not math.isfinite(v) or v<0
-                or (name=='graph_rank' and type(v) is not int)
+                or (name in ('graph_rank','filter_warmup','imag_fallback_topk','opt_warmup') and type(v) is not int)
+                or (name=='interaction_weight' and v<1)
+                or (name=='filter_warmup' and n and v>=n)
                 or (name=='tau' and not 0<v<=1)
                 or (name in ('failure_gain','lambda_res') and not config['kb'])):
             raise ValueError('invalid C2 option: '+name)
+        if name in ('filter_warmup','interaction_weight') and not config['filter_bc']:
+            continue
         args.extend([flag,str(v)])
     if h:
         args.extend(['--nsr-rerank-enabled', '--nsr-plan-horizon', str(h)])

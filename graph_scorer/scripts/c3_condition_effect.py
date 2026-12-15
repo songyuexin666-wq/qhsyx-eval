@@ -89,7 +89,7 @@ def template_pool(obs):
     return {key:obs['nsr_template_'+key] for key in SET_KEYS}
 
 
-def imagined_template_pool(obs, probability, tau=.5, *, recover=False):
+def imagined_template_pool(obs, probability, tau=.5, *, recover=False, score_mode='conjunction', fallback_topk=0):
     pool=template_pool(obs)
     result=DifferentiableFeasibilityReasoner()(
         probability,obs['nsr_entity_feasibility_applicable'],
@@ -98,4 +98,4 @@ def imagined_template_pool(obs, probability, tau=.5, *, recover=False):
         obs['nsr_template_entity'],obs['nsr_template_skill'],obs['nsr_template_mapped'],
         obs['nsr_skill_avail'],obs['nsr_skill_avail_known'])
     from c3_nsr_policy import threshold_templates
-    return threshold_templates(pool, result, obs, tau, recover=recover)
+    return threshold_templates(pool, result, obs, tau, recover=recover, score_mode=score_mode, fallback_topk=fallback_topk)

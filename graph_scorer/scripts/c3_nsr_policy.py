@@ -1,4 +1,5 @@
 """Numeric-only cooperation summaries and bounded legal candidate selection."""
+import jax
 import jax.numpy as jnp
 from c3_semantic_set import semantic_argmax, descriptor_tiebreak
 
@@ -67,32 +68,64 @@ def legal_shortlist(logits, obs):
         remaining=remaining & ~(jnp.arange(valid.shape[-1])==slot[...,None])
     return jnp.stack(slots,-1),jnp.stack(masks,-1),ambiguous
 
-def threshold_templates(pool, result, obs, tau, *, recover=False):
-    """Relax only uncertain imagined continuations. Never touch the real menu."""
+def _select_topk_mask(score, eligible, pool, k):
+    """Select up to k eligible templates using permutation-equivariant tie-breaking."""
+    has_desc = isinstance(pool, dict) and 'candidate_semantics' in pool
+    keys = descriptor_tiebreak(pool) if has_desc else None
+    remaining = eligible
+    chosen = jnp.zeros_like(eligible)
+    slots = jnp.arange(eligible.shape[-1])
+    for _ in range(int(k)):
+        avail = jnp.any(remaining, -1, keepdims=True)
+        if has_desc:
+            slot, ambiguous = semantic_argmax(score, dict(pool, candidate_valid=remaining), keys)
+            # A descriptor tie cannot be split by slot. Skip just the tied
+            # group, leaving other distinct feasible templates recoverable.
+            key_match = jnp.ones_like(remaining)
+            for key in keys:
+                key_match &= key == jnp.take_along_axis(key,slot[...,None],-1)
+            tied = key_match & (score == jnp.take_along_axis(score,slot[...,None],-1))
+            remaining &= ~(ambiguous[...,None] & tied)
+            avail = avail & ~ambiguous[..., None]
+        else:
+            slot = jnp.argmax(jnp.where(remaining, score, -jnp.inf), -1).astype(jnp.int32)
+        pick = (slots == slot[..., None]) & avail & remaining
+        chosen = chosen | pick
+        remaining = remaining & ~pick
+    return chosen
+
+
+def threshold_templates(pool, result, obs, tau, *, recover=False,
+                        score_mode='conjunction', fallback_topk=0):
+    """Gate future templates only. Preserve the raw conjunction for calibration."""
+    if score_mode not in ('conjunction', 'geo') or fallback_topk < 0:
+        raise ValueError('invalid future gating configuration')
     structural = obs['nsr_template_candidate_valid']
     hold = obs['nsr_template_hold'] & structural
     active = structural & ~hold
-    score = result['rule_prob']
+    score = result['rule_prob_geo'] if score_mode == 'geo' else result['rule_prob']
+    score = jax.lax.stop_gradient(score)
     supported = active & result.get('template_supported', True)
-    valid = structural & (score >= tau)
-    if recover:
-        valid = valid & (hold | supported)
+    eligible = supported & jnp.isfinite(score) & (score > 0)
+    if recover or score_mode == 'geo' or fallback_topk:
+        eligible &= result['weakest_condition'] >= tau / 2
+    valid = (hold | eligible) & (score >= tau)
     strict_empty = ~jnp.any(valid & active, -1)
-    if recover:
-        # Products shrink with each additional condition. Keep plausible
-        # alternatives near the best score only on otherwise empty rows.
-        # A single strongly negative prediction still vetoes the template.
-        eligible = supported & (result['weakest_condition'] >= tau / 2) & (score > 0)
+    if recover or fallback_topk:
         best = jnp.max(jnp.where(eligible, score, 0.), -1, keepdims=True)
-        rescue = eligible & (score >= tau * best)
-        valid = valid | (strict_empty[..., None] & rescue)
+        rescue = eligible & (score >= tau * best) & strict_empty[..., None]
+        if fallback_topk:
+            rescue = _select_topk_mask(score, rescue, pool, fallback_topk)
+        valid |= rescue
     empty = ~jnp.any(valid & active, -1)
     valid = jnp.where(empty[..., None], hold, valid)
     return (dict(pool, candidate_valid=valid),
-            dict(result, empty_mask=empty, fallback_hold=empty,
+            dict(result, empty_mask=strict_empty, fallback_hold=empty, gate_score=score,
+                 soft_fallback=strict_empty & ~empty,
                  strict_empty=strict_empty, recovered=strict_empty & ~empty,
                  structural_count=active.sum(-1), supported_count=supported.sum(-1),
-                 max_rule=jnp.max(jnp.where(supported, score, 0.), -1)))
+                 max_rule=jnp.max(jnp.where(supported, result['rule_prob'], 0.), -1),
+                 max_gate=jnp.max(jnp.where(supported, score, 0.), -1)))
 
 
 def risk_adjusted_return(returns, slots, scores, risk_weight):
@@ -100,4 +133,5 @@ def risk_adjusted_return(returns, slots, scores, risk_weight):
     if 'execution_probability' not in scores or risk_weight==0:
         return returns
     prob=jnp.take_along_axis(scores['execution_probability'],slots,-1)
-    return returns + risk_weight*jnp.log(jnp.clip(prob,1e-8,1.))
+    strength = jnp.where(prob > 0,risk_weight,1.)
+    return returns + strength*jnp.log(jnp.clip(prob,1e-8,1.))

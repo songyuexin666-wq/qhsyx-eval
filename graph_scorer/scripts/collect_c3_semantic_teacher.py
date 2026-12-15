@@ -49,10 +49,24 @@ def choose_interaction_plan(obs, step, seed):
         blocked = (known[..., flags] & (route[..., flags] > .5)).any(-1) & useful
         distance = ROUTE_FIELDS.index('distance_m')
         cost = np.where(useful, np.where(known[..., distance], route[..., distance], np.inf), 0.)
+        # Compare alternative bindings using only previously delivered failures.
+        failed = np.zeros_like(useful)
+        if 'kb_reliability' in obs:
+            kb = np.asarray(obs['kb_reliability'])
+            entity = np.asarray(obs['nsr_candidate_entity'])[valid]
+            mapped = np.asarray(obs['nsr_candidate_mapped'])[valid]
+            index = (np.clip(entity,0,len(kb)-1), np.arange(skills.shape[-1]), skills)
+            has = (mapped & (entity>=0) & (entity<len(kb)) &
+                   np.asarray(obs['kb_reliability_valid'])[index])
+            failed = useful & has & (kb[index][...,1:] > 0).any(-1)
         # Prefer a task interaction, then fewer concurrent controls which
         # could fail independently. Coalition members remain part of the plan.
-        rank = np.stack([useful.any(-1), ~unrequested_close.any(-1),
-                         ~blocked.any(-1), (useful & bound & manipulation).any(-1),
+        # If every interaction is stalled, prefer a productive reposition
+        # over repeatedly issuing the same stalled command.
+        progress = (active & ~interaction).any(-1) & ~useful.any(-1)
+        rank = np.stack([~unrequested_close.any(-1),
+                         (useful.any(-1) & ~blocked.any(-1)) | progress,
+                         useful.any(-1), ~failed.any(-1), (useful & bound & manipulation).any(-1),
                          (useful & bound).any(-1), -active.sum(-1), -cost.max(-1)], axis=-1)
     else:
         rank = np.stack([~unrequested_close.any(-1), bound.sum(-1),
@@ -67,6 +81,28 @@ def variant_coverage_budget(scenes):
     """Smallest prefix covering every declared variant under round-robin resets."""
     return max(i + 1 + len(scenes) * (max(1, len(row.get('task_variants') or ())) - 1)
                for i, row in enumerate(scenes))
+
+
+def interaction_schedule(schedule, extra_rounds):
+    """Declare every reset before any outcome is observed."""
+    if not 0 <= extra_rounds <= 10:
+        raise ValueError('expected 0..10 extra interaction rounds')
+    base, targeted = [], []
+    for scene in schedule:
+        for variant in scene.get('task_variants') or ({},):
+            row = dict(deepcopy(scene), **deepcopy(variant))
+            row['task_variants'] = ()
+            base.append(row)
+            task = row.get('taskir') or {}
+            ops = {(t.get('semantic_goal') or {}).get('operation')
+                   for t in task.get('subtasks', ())} if isinstance(task,dict) else set()
+            kinds = {t.get('kind') for t in row.get('skill_targets') or ()}
+            variant_id = row.get('variant_id') or ''
+            if (variant_id.endswith(':pick_place_cup') or 'all_floors' in variant_id
+                    or ops.intersection({'open','press','pick','place'})
+                    or kinds.intersection({'door','elevator','elevator_button'})):
+                targeted.append(row)
+    return base + [deepcopy(row) for _ in range(extra_rounds) for row in targeted]
 
 
 def collect(args):
@@ -108,11 +144,24 @@ def collect(args):
         if selected['kwargs'].get('schedule_semantics') == 'benchmark_per_scene_v1':
             raise ValueError('variant expansion is only for the training round-robin schedule')
         budget = max(budget, variant_coverage_budget(scenes))
-        print(f'Train-only teacher collection: {budget} episodes', flush=True)
+
     resolved=worker_specs(selected,1,1,args.worker_gpu_offset,output_root=output/'habitat')[0]
+    rounds = getattr(args,'interaction_rounds',0)
+    if rounds and not (focused and cover):
+        raise ValueError('extra rounds require focused variant coverage')
+    if focused and cover:
+        schedule = interaction_schedule(resolved['kwargs']['scene_schedule'], rounds)
+        resolved['kwargs']['scene_schedule'] = schedule
+        resolved['scene_schedule_ids'] = [r['scene_id'] for r in schedule]
+        resolved['scene_assignment'] = schedule[0]
+        budget = max(args.episodes,len(schedule))
+    print(f'Train-only teacher collection: {budget} episodes', flush=True)
     (output/'collector_selected_worker.json').write_text(json.dumps(resolved,indent=2)+'\n')
     worker=WorkerEnv(str(args.worker_python),resolved,timeout=args.worker_timeout,threads=1)
     episodes=[]
+    from collections import Counter
+    from graph_scorer.c3.planning.feasibility_contract import INTERACTION_SKILLS, SKILLS
+    confirmed = Counter()
     try:
         obs_space={k:v for k,v in worker.obs_space.items() if not k.startswith('log/')}
         for episode in range(budget):
@@ -176,6 +225,12 @@ def collect(args):
                 selected_worker_sha256=file_sha256(output/'collector_selected_worker.json'),
                 episodes=episodes)
             (output/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
+            if focused:
+                successful = arrays['extra__nsr_execution_mask'] & (arrays['extra__nsr_execution_label']==1)
+                skills = arrays['obs__nsr_candidate_skill'][np.arange(len(actions)), arrays['plan']]
+                for name in INTERACTION_SKILLS:
+                    confirmed[name] += int((successful & (skills==SKILLS.index(name)).any(-1)).sum())
+                print('Cumulative joint successes',dict(confirmed),flush=True)
             print(f"Collected {episode+1}/{budget} scene={row['scene_id']} "
                   f"variant={row['variant_id']} transitions={row['transitions']}", flush=True)
         if cover:
@@ -199,6 +254,7 @@ def main():
         help='Expand the training-only episode budget to visit every declared task variant')
     p.add_argument('--interaction-focused', action='store_true',
         help='Prefer task interactions with fewer concurrent actions in the delivered menu')
+    p.add_argument('--interaction-rounds',type=int,default=0)
     p.add_argument('--episodes',type=int,default=1)
     p.add_argument('--max-segments',type=int,default=8)
     p.add_argument('--seed',type=int,default=3)

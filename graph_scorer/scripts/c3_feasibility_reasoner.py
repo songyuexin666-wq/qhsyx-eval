@@ -31,6 +31,14 @@ class DifferentiableFeasibilityReasoner:
         support_known=skn[b,rr,jnp.clip(s,0,9)].reshape((*prefix,k,r)) & (skill>=0)&(skill<10)
         support=jnp.where(support_known,support,.5)
         rule=jnp.prod(factors,(-1,-2))*jnp.prod(support,-1)
+        active_ch=~(targetless[...,None]|na)
+        ch_count=active_ch.sum((-1,-2))
+        any_zero=jnp.any(active_ch & (factors<=0.),(-1,-2))
+        safe_factors=jnp.where(active_ch & (factors>0.),factors,1.)
+        safe_log=jnp.where(active_ch & (factors>0.),jnp.log(jnp.clip(safe_factors,1e-8,1.)),0.)
+        cond_geo=jnp.where(any_zero,0.,jnp.where(
+            ch_count>0,jnp.exp(safe_log.sum((-1,-2))/jnp.maximum(ch_count,1)),1.))
+        rule_geo=cond_geo*jnp.prod(support,-1)
         known_false=jnp.any(ck & (factors==0),(-1,-2))|jnp.any(support_known & (support==0),-1)
         certain=known_false | (jnp.all(ck,(-1,-2)) & jnp.all(support_known,-1))
         # Odds correction written without logit(kappa) or logit(rule): safe at endpoints.
@@ -40,6 +48,6 @@ class DifferentiableFeasibilityReasoner:
         # Keep eligibility separate from confidence. An unsupported skill or
         # missing target binding must never be rescued by a relative threshold.
         supported = jnp.all((targetless | routed) & (support > 0), -1)
-        return dict(rule_prob=rule,known=certain,channel_contribution=jnp.prod(factors,-2),
+        return dict(rule_prob=rule,rule_prob_geo=rule_geo,known=certain,channel_contribution=jnp.prod(factors,-2),
                     template_supported=supported, weakest_condition=jnp.min(factors,(-1,-2)),
                     success_prob=success)

@@ -67,6 +67,32 @@ def verify_episode_start(dataset, reference, spaces, actual_hash, observation=No
                          f"{reference['file']} changed_fields={changed}")
 
 
+def interaction_stages(policy_out, skills, valid, selected):
+    """Count skills once per decision. Score ties include every maximum."""
+    from graph_scorer.c3.planning.feasibility_contract import INTERACTION_SKILLS, SKILLS
+    def names(indices):
+        unique = np.unique(skills[indices])
+        return [k for k in INTERACTION_SKILLS if SKILLS.index(k) in unique]
+    def field(name):
+        return np.asarray(policy_out['log/nsr_'+name])[0]
+    def maxima(scores, mask):
+        allowed = mask & np.isfinite(scores)
+        return allowed & (scores == np.max(np.where(allowed,scores,-np.inf)))
+    stages = dict(available=names(valid), selected=names([selected]))
+    if 'log/nsr_raw_actor' in policy_out:
+        for name in ('raw_actor','adjusted_actor'):
+            stages[name] = names(maxima(field(name),valid))
+    if 'log/nsr_rerank_shortlist' in policy_out:
+        slots, mask = field('rerank_slots'), field('rerank_valid')
+        stages['shortlist'] = names(slots[field('rerank_shortlist')])
+        stages['forecast_valid'] = names(slots[mask])
+        for name in ('forecast','value'):
+            stages[name+'_best'] = names(slots[maxima(field('rerank_'+name),mask)])
+        if field('rerank_fallback'):
+            stages['fallback'] = ['decisions']
+    return stages
+
+
 def observed_candidate_audit(observation):
     """Classify legal button plans from the delivered action and graph ABI."""
     if 'candidate_valid' in observation:
@@ -192,8 +218,9 @@ def evaluate(args):
                 or not args.nsr_experiment or frozen.get('independence') or frozen.get('nsr_derivation')
                 or json.loads(Path(args.nsr_experiment).read_text())['scope']!='dev_engineering_smoke'):
             raise ValueError('C2 sweep requires separate unsealed Dev data and a greedy NSR actor')
-        overrides.update(plan_horizon=dev,rerank_enabled=dev>0,plan_tau=args.dev_plan_tau,
-                         plan_risk_weight=args.dev_plan_risk_weight)
+        overrides.update(plan_horizon=dev,rerank_enabled=dev>0,plan_tau=args.dev_plan_tau)
+        if args.dev_plan_risk_weight is not None:
+            overrides['plan_risk_weight']=args.dev_plan_risk_weight
         if args.dev_failure_gain is not None:
             overrides['failure_gain']=args.dev_failure_gain
         if args.dev_lambda_res is not None:
@@ -286,6 +313,7 @@ def evaluate(args):
             decisions=[]
             selected_skills = Counter()
             available_skills = Counter()
+            stage_counts = {}
             stage_latency=[]
             for step in range(args.max_segments):
                 decision_start=time.perf_counter()
@@ -333,6 +361,11 @@ def evaluate(args):
                     available_skills.update(SKILLS[int(i)] for i in
                         np.unique(skills[np.asarray(observation[mask_key], bool)]) if 0 <= i < len(SKILLS))
                     candidate_audit['selected_skills'] = names
+                    if agent is not None and args.action_selection == 'greedy':
+                        stages = interaction_stages(policy_out,skills,np.asarray(observation[mask_key],bool),slot)
+                        candidate_audit['interaction_stages'] = stages
+                        for stage, items in stages.items():
+                            stage_counts.setdefault(stage,Counter()).update(items)
                 ranking = None
                 if agent is not None and args.action_selection == 'greedy':
                     logits = np.asarray(policy_out['log/policy_logits'])[0]
@@ -403,6 +436,7 @@ def evaluate(args):
                        task_order_rejected=last.get('task_order_rejected'),
                        pending_queries=last.get('pending_queries'),
                        pending_coverage=last.get('pending_coverage'),
+                       interaction_stages={k:dict(v) for k,v in stage_counts.items()},
                        decisions_with_skill_available=dict(available_skills),
                        decisions_with_skill_selected=dict(selected_skills),
                        failure_reason=last['failure_reason'])
@@ -481,7 +515,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dev-plan-horizon', type=int, choices=(0,1,3,5))
     parser.add_argument('--dev-plan-tau', type=float, default=.5)
-    parser.add_argument('--dev-plan-risk-weight', type=float, default=1.)
+    parser.add_argument('--dev-plan-risk-weight', type=float, default=None)
     parser.add_argument('--dev-failure-gain', type=float)
     parser.add_argument('--dev-lambda-res', type=float)
     parser.add_argument('--run', type=Path, help='required for actor evaluation')
@@ -518,7 +552,7 @@ def main():
     if (min(args.episodes, args.max_segments, args.worker_timeout) < 1
             or min(args.start_index, args.worker_gpu_offset) < 0):
         parser.error('episodes, max-segments and worker-timeout must be positive')
-    if args.dev_plan_horizon is None and (args.dev_plan_tau!=.5 or args.dev_plan_risk_weight!=1.
+    if args.dev_plan_horizon is None and (args.dev_plan_tau!=.5 or args.dev_plan_risk_weight is not None
             or args.dev_lambda_res is not None or args.dev_failure_gain is not None):
         parser.error('Dev tuning requires --dev-plan-horizon')
     evaluate(args)

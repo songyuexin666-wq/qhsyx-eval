@@ -284,6 +284,12 @@ def import_scratch_teachers(replay, datasets, obs_space, ext_space, run, *,
         if semantic:
             from c3_semantic_teacher import validate_semantic_dataset
             validate_semantic_dataset(manifest,dataset,semantic_worker_spec,semantic_train_pool)
+            receipts = None
+            if 'bc_local_success' in expected:
+                from c3_semantic_teacher import native_index
+                receipts = native_index(dataset)
+                if not receipts:
+                    raise ValueError('partial BC requires the native teacher receipt ledger')
         if manifest.get('generator', {}).get('kind') not in ('model', 'model_free'):
             raise ValueError('teacher generator provenance missing')
         if not isinstance(manifest.get('source_datasets'), list):
@@ -307,10 +313,12 @@ def import_scratch_teachers(replay, datasets, obs_space, ext_space, run, *,
             if 'nsr_next_labels' in expected:
                 from c3_nsr_replay import validate_target_fields
                 validate_target_fields(rows)
+            if 'bc_local_success' in expected:
+                rows['bc_local_success'] = np.zeros((len(rows['plan']),3),bool)
             _validate_teacher_rows(rows, expected, episode)
             if semantic:
                 from c3_semantic_teacher import validate_semantic_bindings
-                validate_semantic_bindings(rows,episode,dataset)
+                validate_semantic_bindings(rows,episode,dataset,receipts=receipts)
             for index in range(len(rows['plan'])):
                 row = {k:v[index] for k,v in rows.items()}
                 row['teacher_mask'] = np.bool_(True)
