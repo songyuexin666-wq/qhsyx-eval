@@ -67,14 +67,32 @@ def legal_shortlist(logits, obs):
         remaining=remaining & ~(jnp.arange(valid.shape[-1])==slot[...,None])
     return jnp.stack(slots,-1),jnp.stack(masks,-1),ambiguous
 
-def threshold_templates(pool, result, obs, tau):
-    """Rebuild from structural validity, so tau can move below as well as above .5."""
-    structural=obs['nsr_template_candidate_valid']
-    hold=obs['nsr_template_hold'] & structural
-    valid=structural & (result['rule_prob']>=tau)
-    empty=~jnp.any(valid & ~hold,-1)
-    return (dict(pool,candidate_valid=jnp.where(empty[...,None],hold,valid)),
-            dict(result,empty_mask=empty,fallback_hold=empty))
+def threshold_templates(pool, result, obs, tau, *, recover=False):
+    """Relax only uncertain imagined continuations. Never touch the real menu."""
+    structural = obs['nsr_template_candidate_valid']
+    hold = obs['nsr_template_hold'] & structural
+    active = structural & ~hold
+    score = result['rule_prob']
+    supported = active & result.get('template_supported', True)
+    valid = structural & (score >= tau)
+    if recover:
+        valid = valid & (hold | supported)
+    strict_empty = ~jnp.any(valid & active, -1)
+    if recover:
+        # Products shrink with each additional condition. Keep plausible
+        # alternatives near the best score only on otherwise empty rows.
+        # A single strongly negative prediction still vetoes the template.
+        eligible = supported & (result['weakest_condition'] >= tau / 2) & (score > 0)
+        best = jnp.max(jnp.where(eligible, score, 0.), -1, keepdims=True)
+        rescue = eligible & (score >= tau * best)
+        valid = valid | (strict_empty[..., None] & rescue)
+    empty = ~jnp.any(valid & active, -1)
+    valid = jnp.where(empty[..., None], hold, valid)
+    return (dict(pool, candidate_valid=valid),
+            dict(result, empty_mask=empty, fallback_hold=empty,
+                 strict_empty=strict_empty, recovered=strict_empty & ~empty,
+                 structural_count=active.sum(-1), supported_count=supported.sum(-1),
+                 max_rule=jnp.max(jnp.where(supported, score, 0.), -1)))
 
 
 def risk_adjusted_return(returns, slots, scores, risk_weight):

@@ -23,6 +23,12 @@ from graph_scorer.c3.world_model.symbolic_feasibility_explainer import (
 from explain_c3_feasibility import plan_from_dict
 
 
+def variant_coverage_budget(scenes):
+    """Smallest prefix covering every declared variant under round-robin resets."""
+    return max(i + 1 + len(scenes) * (max(1, len(row.get('task_variants') or ())) - 1)
+               for i, row in enumerate(scenes))
+
+
 def collect(args):
     output=args.output.resolve()
     if output.exists() and any(output.iterdir()):
@@ -50,14 +56,23 @@ def collect(args):
     allowed={row['scene_id'] for row in _scene_pool(spec)}
     if not {row['scene_id'] for row in scenes}<=allowed:
         raise ValueError('teacher selection outside resolved allowed training pool')
-    selected=deepcopy(spec);selected['worker_scenes']=scenes
+    selected=deepcopy(spec)
+    selected.pop('scene_manifest',None)
+    selected['worker_scenes']=scenes
+    budget = args.episodes
+    cover = getattr(args, 'cover_declared_variants', False)
+    if cover:
+        if selected['kwargs'].get('schedule_semantics') == 'benchmark_per_scene_v1':
+            raise ValueError('variant expansion is only for the training round-robin schedule')
+        budget = max(budget, variant_coverage_budget(scenes))
+        print(f'Train-only teacher collection: {budget} episodes', flush=True)
     resolved=worker_specs(selected,1,1,args.worker_gpu_offset,output_root=output/'habitat')[0]
     (output/'collector_selected_worker.json').write_text(json.dumps(resolved,indent=2)+'\n')
     worker=WorkerEnv(str(args.worker_python),resolved,timeout=args.worker_timeout,threads=1)
     episodes=[]
     try:
         obs_space={k:v for k,v in worker.obs_space.items() if not k.startswith('log/')}
-        for episode in range(args.episodes):
+        for episode in range(budget):
             obs=worker.step(dict(reset=True,plan=np.int32(0)))
             collected={k:[] for k in obs_space};actions=[];bindings=[]
             for step in range(args.max_segments+1):
@@ -113,6 +128,11 @@ def collect(args):
                 selected_worker_sha256=file_sha256(output/'collector_selected_worker.json'),
                 episodes=episodes)
             (output/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
+        if cover:
+            missing = {(k, v) for k, variants in declared.items() for v in variants} - {
+                (row['scene_id'], row['variant_id']) for row in episodes}
+            if missing:
+                raise ValueError(f'expected training variants missing: {missing}')
         return dict(episodes=len(episodes),output=str(output),schema=SEMANTIC_TEACHER_SCHEMA)
     finally:worker.close()
 
@@ -125,6 +145,8 @@ def main():
     p.add_argument('--worker-gpu-offset',type=int,required=True)
     p.add_argument('--worker-timeout',type=int,default=900)
     p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--cover-declared-variants',action='store_true',
+        help='Expand the training-only episode budget to visit every declared task variant')
     p.add_argument('--episodes',type=int,default=1)
     p.add_argument('--max-segments',type=int,default=8)
     p.add_argument('--seed',type=int,default=3)

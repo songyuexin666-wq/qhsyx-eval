@@ -129,16 +129,20 @@ def test_suite_c_requires_both_cases_and_pinned_tasks(tmp_path,monkeypatch):
         pair.run_suite_c(cfg,tmp_path/'changed')
 
 
-def test_c2_joint_update_and_policy(tmp_path):
+@pytest.mark.parametrize('recovery', [True, False])
+def test_c2_joint_update_and_policy(tmp_path, recovery):
     import elements
     from test_nsr_kb_learner import observations, KB_MODEL_SCHEMA
     from test_semantic_set_agent import spaces
     from c3_nsr_policy import COOPERATION_SCHEMA
     from c3_dreamerv3_graph_agent import SemanticSetAgent
     obs,targets=observations()
-    cfg=dict(config(),teacher_bc_scale=.1,teacher_bc_soft_targets=True,teacher_bc_filter_enabled=True,
+    obs['nsr_skill_avail'][..., 7] = 1.
+    obs['nsr_skill_avail_known'][..., 7] = True
+    targets['nsr_execution_label'][:, 0] = 1.
+    cfg=dict(config(),nsr_recover_uncertain=recovery,teacher_bc_receipts=True,teacher_bc_scale=.03,teacher_bc_soft_targets=True,teacher_bc_filter_enabled=True,
              teacher_bc_anneal_updates=2,teacher_bc_final_scale=0.,kb_schema=KB_MODEL_SCHEMA,
-             lambda_res=.5,failure_gain=2.,plan_tau=.4,plan_risk_weight=.5,plan_horizon=3,
+             lambda_res=.5,failure_gain=2.,plan_tau=.5,plan_risk_weight=1.,plan_horizon=3,
              rerank_enabled=True,cooperation_schema=COOPERATION_SCHEMA,graph_decoder_rank=2,
              lightweight_decoder_units=16,logdir=str(tmp_path),seed=3,batch_size=1,batch_length=3,
              report_length=3,replica=0,replicas=1,jax=dict(platform='cpu',compute_dtype='float32',
@@ -156,6 +160,17 @@ def test_c2_joint_update_and_policy(tmp_path):
             scales.append(float(metrics['bc/effective_scale']))
             assert np.isfinite([float(v) for v in metrics.values()]).all()
     assert scales[0]>scales[1]>scales[2]==0
+    if recovery:
+        assert metrics['bc/confirmed_interactions'] == 1
+        assert metrics['imag/nsr_choice_rate'] > 0
+        assert metrics['imag/nsr_policy_entropy'] > 0
+        assert metrics['imag/nsr_abs_policy'] > 0
+        assert metrics['imag/invalid_action_rate'] == 0
+    else:
+        assert metrics['imag/nsr_fallback_hold'] == 1
+        assert metrics['imag/nsr_abs_policy'] == 0
+    print('recovery', recovery, {k:float(v) for k,v in metrics.items()
+                                if k.startswith('imag/nsr') or k=='loss/policy'})
     assert not np.array_equal(before,np.asarray(agent.params['dec/nodeprojection/kernel']))
     current={k:v[:,0] for k,v in obs.items()}
     _,action,out=agent.policy(agent.init_policy(1),current,mode='eval')
@@ -201,3 +216,76 @@ def test_filtered_soft_labels_return_rejected_mass_to_demonstration(q):
     assert bool(target[0,2] > 0) == (q >= 1.)
     if not q >= 1.:
         assert target[0,0] == 1.
+
+
+def test_uncertain_recovery_respects_capability_and_is_permutation_equivariant():
+    from test_nsr_learner import nsr_observations
+    from c3_condition_effect import imagined_template_pool
+    x, _ = nsr_observations()
+    obs = {k:jnp.asarray(v[:,0]) for k,v in x.items() if k.startswith('nsr_')}
+    obs['nsr_skill_avail'] = jnp.ones_like(obs['nsr_skill_avail']).at[:,1,7].set(0)
+    obs['nsr_skill_avail_known'] = jnp.ones_like(obs['nsr_skill_avail_known'])
+    obs['nsr_template_mapped'] = obs['nsr_template_mapped'].at[:,3,2].set(False)
+    prob = jnp.full_like(obs['nsr_entity_feasibility'], .5, dtype=jnp.float32)
+    strict, _ = imagined_template_pool(obs, prob)
+    assert strict['candidate_valid'].sum() == 1
+    run = jax.jit(lambda x,p: imagined_template_pool(x,p,recover=True))
+    pool, stats = run(obs, prob)
+    assert stats['strict_empty'][0] and stats['recovered'][0] and not stats['fallback_hold'][0]
+    np.testing.assert_array_equal(jnp.flatnonzero(pool['candidate_valid'][0]),[0,1])
+    assert stats['max_rule'][0] == pytest.approx(.125)
+    moved = {k:(v[:,::-1] if k.startswith('nsr_template_') else v) for k,v in obs.items()}
+    np.testing.assert_array_equal(run(moved,prob)[0]['candidate_valid'],pool['candidate_valid'][:,::-1])
+    blocked, reason = run(obs,prob.at[:,0,0,7,0].set(.02))
+    assert reason['fallback_hold'][0] and blocked['candidate_valid'].sum() == 1
+    assert not run(obs,jnp.ones_like(prob))[1]['recovered'][0]
+    # No gradients through a deterministic HOLD-only distribution. A recovered
+    # non-HOLD option must restore an actual policy gradient, not just a count.
+    def loss(logits, valid):
+        return -jax.nn.log_softmax(jnp.where(valid, logits, -1e30))[0,0]
+    grad = jax.grad(loss)
+    zeros = jnp.zeros_like(pool['candidate_valid'],dtype=jnp.float32)
+    assert jnp.linalg.norm(grad(zeros,strict['candidate_valid'])) == 0
+    assert jnp.linalg.norm(grad(zeros,pool['candidate_valid'])) > 0
+
+
+def test_receipt_gate_uses_success_only_on_aligned_interactions():
+    x = nav()
+    obs = {k: jnp.repeat(jnp.asarray(v),6,axis=0) for k,v in x.items()}
+    obs.update(is_last=jnp.array([0,0,0,0,1,0],bool),
+               nsr_execution_mask=jnp.array([1,1,0,1,1,1],bool),
+               nsr_execution_label=jnp.array([1,0,1,1,1,1],jnp.float32))
+    logits = jnp.zeros((6,7)).at[:,1].set(1.)
+    values = logits.at[1,4].set(2.)
+    plan = jnp.array([4,4,4,0,4,6])
+    keep, _, stats = semantic_bc_policy(logits,values,obs,plan,jnp.ones(6,bool),
+                                        True,0.,True,use_receipts=True)
+    np.testing.assert_array_equal(keep,[1,0,0,0,0,0])
+    assert stats['bc/pick_count']==3 and stats['bc/pick_kept']==1
+    assert stats['bc/receipt_rescued']==stats['bc/receipt_rejected']==1
+
+
+def test_bc_row_weights_preserve_loss_scale_and_limit_gradient_ratio():
+    from c3_dreamerv3_graph_agent import teacher_behavior_cloning
+    def loss(x):
+        return teacher_behavior_cloning(
+            x,jnp.ones_like(x,bool),jnp.zeros(3,jnp.int32),jnp.array([1,1,0],bool),
+            jnp.zeros(3,bool),row_weight=jnp.array([4.,1.,4.]))[0].mean()
+    value, grad = jax.value_and_grad(loss)(jnp.zeros((3,2)))
+    assert float(value) == pytest.approx(np.log(2))
+    np.testing.assert_allclose(grad[0],4*grad[1])
+    assert not grad[2].any()
+
+
+def test_teacher_success_requires_same_execution_receipt(tmp_path):
+    from c3_semantic_teacher import validate_receipt
+    rows = dict(plan=[1], nsr_execution_mask=[True], nsr_execution_label=[1.])
+    target = dict(schema='delivered_execution_target_v1', episode_id='e',
+                  plan_id='p', requested_slot=1, before_step=0, delivered_step=1,
+                  invalid_proposal=False, mask=True, label=1., receipt_sha256=['a'*64])
+    (tmp_path/'execution_000000.json').write_text(json.dumps(target))
+    validate_receipt(rows, 0, 'e', 'p', tmp_path)
+    with pytest.raises(ValueError, match='receipt'):
+        validate_receipt(rows, 0, 'e', 'other', tmp_path)
+    with pytest.raises(ValueError, match='receipt'):
+        validate_receipt(dict(rows, nsr_execution_label=[0.]), 0, 'e', 'p', tmp_path)

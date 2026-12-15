@@ -75,6 +75,7 @@ def test_teacher_matrix_passes_actual_runner_controls(tmp_path, arm):
     assert args.teacher_bc_anneal_updates == (20 if arm == "annealed" else 0)
     assert args.replay_compression == "zlib1" and args.replay_size == 100000
     assert args.nsr_kb_enabled and args.nsr_plan_horizon == 3
+    assert args.nsr_recover_uncertain and args.teacher_bc_receipts == (arm in ("filtered","annealed"))
     with pytest.raises(ValueError):
         build_plan(replace(req, phase="formal"), BASE.parent, git_sha="test")
 
@@ -166,3 +167,41 @@ def test_one_dev_run_reuses_checkpoint_without_retraining(tmp_path, monkeypatch)
     monkeypatch.setattr(sys,'argv',['c2_ready','run','--trained-run',str(tmp_path/'train0')])
     ready.main()
     assert calls == ['train','eval','eval']
+
+
+def test_health_detects_degenerate_training_and_preserves_missing(tmp_path):
+    import json
+    from c2_ready import learning_health
+    path=tmp_path/'training_metrics.jsonl'
+    path.write_text('{}\n')
+    assert learning_health(tmp_path)['status']=='unavailable'
+    old={'loss/policy':0, 'imag/nsr_fallback_hold':1, 'bc/effective_scale':.03, 'bc/accuracy':0.}
+    path.write_text('{}\n'+json.dumps(old)+'\n')
+    audit=learning_health(tmp_path)
+    assert audit['measured_updates']==1
+    assert {'all_hold','zero_policy_signal','incomplete_diagnostics'}<=set(audit['warnings'])
+    old.update({'imag/nsr_abs_policy':.02,'imag/nsr_fallback_hold':0.,'imag/nsr_strict_empty':1.,
+                'bc/confirmed_interactions':1})
+    path.write_text(json.dumps(old))
+    health=learning_health(tmp_path)
+    assert 'zero_policy_signal' not in health['warnings']
+    assert 'no_nonhold_passed_absolute_threshold' in health['warnings']
+
+
+def test_receipt_coverage_counts_selected_skills_only(tmp_path):
+    import numpy as np
+    from run_yuexin_experiment import check_teacher_arrays, file_sha256
+    path=tmp_path/'ep.npz'
+    np.savez(path,plan=np.array([0,1,0],np.int32),obs__candidate_valid=np.ones((3,2),bool),
+        obs__is_last=[False,False,True],obs__kb_reliability=[0],obs__kb_reliability_valid=[True],
+        obs__nsr_candidate_skill=np.array([[[7,3,3],[5,3,3]]]*3),
+        extra__nsr_execution_mask=[True,True,False],extra__nsr_execution_label=np.array([1,0,0],np.float32))
+    audit=check_teacher_arrays(tmp_path,dict(episodes=[dict(file=path.name,sha256=file_sha256(path))]),True)
+    assert audit['OPEN']==dict(selected=1,joint_success=1,joint_failure=0)
+    assert audit['PICK']==dict(selected=1,joint_success=0,joint_failure=1)
+
+
+def test_training_teacher_variant_coverage_uses_round_robin():
+    from collect_c3_semantic_teacher import variant_coverage_budget
+    scenes=[{},dict(task_variants=[1,2,3]),{}]
+    assert variant_coverage_budget(scenes)==8

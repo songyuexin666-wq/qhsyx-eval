@@ -113,6 +113,7 @@ def check_teacher_arrays(dataset, manifest, kb):
     if not episodes:
         raise ValueError("教师轨迹为空")
     seen = set()
+    skill_counts = {}
     for episode in episodes:
         path = inside(dataset.resolve(), episode["file"])
         if path in seen:
@@ -133,6 +134,25 @@ def check_teacher_arrays(dataset, manifest, kb):
                     or (plan[:-1]>=valid.shape[1]).any()
                     or not valid[np.arange(len(plan)-1),plan[:-1]].all()):
                 raise ValueError(f"教师选择了无效槽位或回合边界不一致 {path.name}")
+            if kb:
+                labels, mask = data['extra__nsr_execution_label'], data['extra__nsr_execution_mask']
+                if (mask.dtype != np.bool_ or labels.dtype != np.float32 or
+                        mask.shape != plan.shape or labels.shape != plan.shape or
+                        mask[-1] or not np.isin(labels,[0.,1.]).all()):
+                    raise ValueError(f'教师回执无效 {path.name}')
+                skills = data['obs__nsr_candidate_skill'][np.arange(len(plan)),plan]
+                for i,name in enumerate(('PRESS','PICK','PLACE','OPEN','CLOSE'),4):
+                    selected = (skills==i).any(-1) & ~last
+                    item = skill_counts.setdefault(name,dict(selected=0,joint_success=0,joint_failure=0))
+                    item['selected'] += int(selected.sum())
+                    item['joint_success'] += int((selected & mask & (labels==1)).sum())
+                    item['joint_failure'] += int((selected & mask & (labels==0)).sum())
+    if skill_counts:
+        print('Teacher skill coverage', json.dumps(skill_counts), flush=True)
+        missing = [k for k,v in skill_counts.items() if not v['joint_success']]
+        if missing:
+            print('未观察到成功联合回执的教师技能', ', '.join(missing), flush=True)
+    return skill_counts
 
 
 def verify_run_preconditions(plan) -> None:

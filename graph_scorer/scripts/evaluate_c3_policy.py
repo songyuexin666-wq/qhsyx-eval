@@ -284,6 +284,8 @@ def evaluate(args):
             rewards = []
             steps = 0
             decisions=[]
+            selected_skills = Counter()
+            available_skills = Counter()
             stage_latency=[]
             for step in range(args.max_segments):
                 decision_start=time.perf_counter()
@@ -323,6 +325,14 @@ def evaluate(args):
                     from c3_nsr_stress import choice_record
                     decisions.append(choice_record(stress,menu,slot))
                 candidate_audit = observed_candidate_audit(observation)
+                if 'nsr_candidate_skill' in observation:
+                    from graph_scorer.c3.planning.feasibility_contract import SKILLS
+                    skills = np.asarray(observation['nsr_candidate_skill'])
+                    names = [SKILLS[int(i)] for i in skills[slot] if 0 <= i < len(SKILLS)]
+                    selected_skills.update(set(names))
+                    available_skills.update(SKILLS[int(i)] for i in
+                        np.unique(skills[np.asarray(observation[mask_key], bool)]) if 0 <= i < len(SKILLS))
+                    candidate_audit['selected_skills'] = names
                 ranking = None
                 if agent is not None and args.action_selection == 'greedy':
                     logits = np.asarray(policy_out['log/policy_logits'])[0]
@@ -391,6 +401,10 @@ def evaluate(args):
                        task_order_valid=last.get('task_order_valid'),
                        task_completion_order=last.get('task_completion_order'),
                        task_order_rejected=last.get('task_order_rejected'),
+                       pending_queries=last.get('pending_queries'),
+                       pending_coverage=last.get('pending_coverage'),
+                       decisions_with_skill_available=dict(available_skills),
+                       decisions_with_skill_selected=dict(selected_skills),
                        failure_reason=last['failure_reason'])
             row = episode_metrics_v2(rewards, current, **row,
                 reset_seed=actual[2],

@@ -89,7 +89,7 @@ def template_pool(obs):
     return {key:obs['nsr_template_'+key] for key in SET_KEYS}
 
 
-def imagined_template_pool(obs, probability):
+def imagined_template_pool(obs, probability, tau=.5, *, recover=False):
     pool=template_pool(obs)
     result=DifferentiableFeasibilityReasoner()(
         probability,obs['nsr_entity_feasibility_applicable'],
@@ -97,10 +97,5 @@ def imagined_template_pool(obs, probability):
         jnp.zeros_like(obs['nsr_entity_feasibility_known']),
         obs['nsr_template_entity'],obs['nsr_template_skill'],obs['nsr_template_mapped'],
         obs['nsr_skill_avail'],obs['nsr_skill_avail_known'])
-    # Structural support and predicted condition threshold are different masks.
-    valid=pool['candidate_valid'] & (result['rule_prob']>=.5)
-    hold=obs['nsr_template_hold'] & pool['candidate_valid']
-    empty=~jnp.any(valid & ~hold,-1)
-    valid=jnp.where(empty[...,None],hold,valid)
-    result.update(empty_mask=empty,fallback_hold=empty)
-    return dict(pool,candidate_valid=valid),result
+    from c3_nsr_policy import threshold_templates
+    return threshold_templates(pool, result, obs, tau, recover=recover)

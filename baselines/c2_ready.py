@@ -47,13 +47,61 @@ def final_agent(directory, steps):
     return path
 
 
+def learning_health(directory):
+    """Report observed evidence separately from task completion and score."""
+    path = directory/'training_metrics.jsonl'
+    if not path.is_file():
+        return dict(status='unavailable')
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    # Async learner can return an empty first update. Missing is never zero.
+    rows = [r for r in rows if 'loss/policy' in r]
+    if not rows:
+        return dict(status='unavailable')
+    keys = ('nsr_strict_empty', 'nsr_recovered', 'nsr_fallback_hold',
+            'nsr_structural_count', 'nsr_supported_count', 'nsr_max_rule',
+            'nsr_choice_rate', 'nsr_policy_entropy', 'nsr_abs_policy',
+            'invalid_action_rate')
+    means = {k:sum(r['imag/'+k] for r in rows)/len(rows)
+             for k in keys if all('imag/'+k in r for r in rows)}
+    active = [r for r in rows if r.get('bc/effective_scale',0)>0]
+    audit = {k:sum(r['bc/'+k] for r in active)
+             for k in ('receipt_rescued','receipt_rejected','confirmed_interactions',
+                       'open_count','open_kept','press_count','press_kept',
+                       'pick_count','pick_kept','place_count','place_kept','close_count','close_kept')
+             if active and all('bc/'+k in r for r in active)}
+    warnings = []
+    if means.get('nsr_fallback_hold') == 1:
+        warnings.append('all_hold')
+    if means.get('nsr_choice_rate') == 0:
+        warnings.append('no_policy_choice')
+    if means.get('nsr_abs_policy',max(abs(r['loss/policy']) for r in rows)) == 0:
+        warnings.append('zero_policy_signal')
+    if means.get('nsr_strict_empty') == 1:
+        warnings.append('no_nonhold_passed_absolute_threshold')
+    if means.get('invalid_action_rate',0) > 0:
+        warnings.append('invalid_imagined_action')
+    if audit.get('confirmed_interactions') == 0:
+        warnings.append('no_confirmed_teacher_interactions')
+    if active and all(r.get('bc/accuracy') == 0 for r in active):
+        warnings.append('no_exact_teacher_match')
+    if len(means) < len(keys):
+        warnings.append('incomplete_diagnostics')
+    return dict(status='review' if warnings else 'observed', warnings=warnings,
+                measured_updates=len(rows), imagination=means, active_teacher=audit)
+
+
 def summarize(report, cups):
     rows = report['episodes']
     def metrics(part):
         if not part:
             raise ValueError('缺少指定任务结果')
-        return dict(episodes=len(part), **{k:sum(r[k] for r in part)/len(part)
-                    for k in ('task_complete','collision_count','return_','coverage_fraction')})
+        fields = ('task_complete','collision_count','return_','coverage_fraction',
+                  'minimum_floor_coverage_fraction','discounted_return','steps','energy_wh')
+        result = {k:sum(r[k] for r in part)/len(part)
+                  for k in fields if all(k in r for r in part)}
+        if result.get('steps',0)>0:
+            result['collisions_per_decision'] = result['collision_count']/result['steps']
+        return dict(episodes=len(part), **result)
     if len(rows) != 10 or report['episode_count'] != 10:
         raise ValueError('Dev 闭环回合不完整')
     import numpy as np
@@ -67,6 +115,7 @@ def summarize(report, cups):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['check','run'])
+    parser.add_argument('--eval-horizon', type=int, choices=(0,1,3,5), default=3)
     parser.add_argument('--trained-run', type=Path, help='resume at evaluation only')
     args = parser.parse_args()
     env = os.environ
@@ -100,9 +149,11 @@ def main():
         if run(train):
             raise SystemExit('训练失败，停止评估')
     agent = final_agent(directory, req.steps)
+    health = learning_health(directory)
+    print('Dev learning health',json.dumps(health),flush=True)
     evaluation = build_plan(replace(req, stage='eval', eval_spec=spec, holdout=data,
         teacher=None, teacher_pool=None, full_config=None, dev_decoder_units=None, dev_bc_arm=None,
-        checkpoint=agent, checkpoint_sha256=file_sha256(agent), dev_horizon=3), root)
+        checkpoint=agent, checkpoint_sha256=file_sha256(agent), dev_horizon=args.eval_horizon), root)
     if evaluation.git_sha != train.git_sha:
         raise ValueError('训练与评估之间代码发生变化')
     if args.action == 'check':
@@ -115,6 +166,13 @@ def main():
     if report['frozen_sha256'] != frozen or report['checkpoint_agent_sha256'] != evaluation.request.checkpoint_sha256:
         raise ValueError('评估数据或检查点发生变化')
     summary = dict(scope='dev_smoke', train=str(directory), evaluation=str(evaluation.run_dir),
+                   learning_health=health, eval_horizon=args.eval_horizon,
+                   train_sha=train.git_sha,eval_sha=evaluation.git_sha,
+                   frozen_sha256=frozen,checkpoint_agent_sha256=evaluation.request.checkpoint_sha256,
+                   failures=[{k:r.get(k) for k in ('scene_id','variant_id','failure_reason',
+                               'pending_queries','pending_coverage','task_order_valid',
+                               'decisions_with_skill_available','decisions_with_skill_selected')}
+                             for r in report['episodes'] if not r['task_complete']],
                    seed=req.seed, cups_id=cups, capacity=read(directory/'capacity.json'),
                    teacher=read(directory/'result.json')['teacher_bc']['semantic_audit'],
                    **summarize(report,cups))

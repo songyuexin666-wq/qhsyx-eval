@@ -1866,6 +1866,13 @@ class HabitatObservedProvider:
                 minimum_floor_coverage_fraction=min(
                     self.floor_coverage_area_m2.get(floor,0.)/denominator
                     for floor,denominator in self.coverage_floor_denominators_m2.items()),
+                # Ledger only. Never feed completion labels into the policy.
+                pending_queries=[q.query_id for q in queries if q.query_id not in done_after],
+                pending_coverage=[dict(task_id=t.task_id, floor=t.floor,
+                    required_pct=float(t.coverage_target_pct),
+                    reached=bool(self._coverage_task_done(t,self.floor_coverage_area_m2)),
+                    order_recorded=t.task_id in self.task_order.completed_task_ids)
+                    for t in coverage_tasks if t.task_id not in coverage_done_after],
                 task_completion_order=dict(self.task_order.completed_at),
                 task_order_valid=self.task_order.order_valid(),
                 task_order_rejected=sorted(self.task_order.rejected),

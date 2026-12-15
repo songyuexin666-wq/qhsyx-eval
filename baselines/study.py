@@ -50,7 +50,10 @@ def full_options(path, arm=None):
     controls={'tau':'--plan-tau','risk_weight':'--plan-risk-weight','failure_gain':'--failure-gain',
               'lambda_res':'--nsr-lambda-res','graph_rank':'--graph-decoder-rank',
               'filter_margin':'--teacher-bc-filter-margin'}
-    if set(config) - set(controls) - {'soft_targets'} != set(flags) | {'horizon', 'anneal_updates'} or any(
+    switches = {'recover_uncertain', 'receipt_bc'}
+    if any(type(config.get(k, False)) is not bool for k in switches):
+        raise ValueError('NSR recovery and BC receipt options must be boolean')
+    if set(config) - set(controls) - switches - {'soft_targets'} != set(flags) | {'horizon', 'anneal_updates'} or any(
             type(config[key]) is not bool for key in flags):
         raise ValueError('完整模型配置字段或开关类型不匹配')
     h, n = config['horizon'], config['anneal_updates']
@@ -64,6 +67,12 @@ def full_options(path, arm=None):
         if arm != "annealed":
             n = 0
     args = [v for k, v in flags.items() if config[k]]
+    if config.get('recover_uncertain'):
+        args.append('--nsr-recover-uncertain')
+    if config.get('receipt_bc') and config['filter_bc']:
+        if not config['kb']:
+            raise ValueError('receipt-aware BC requires KB')
+        args.append('--teacher-bc-receipts')
     if type(config.get('soft_targets',False)) is not bool:
         raise ValueError('soft_targets must be boolean')
     if config.get('soft_targets'):

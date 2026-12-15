@@ -37,5 +37,9 @@ class DifferentiableFeasibilityReasoner:
         base=jnp.clip(jnp.asarray(kappa),0.,1.)
         odds=jnp.exp(jnp.clip(jnp.asarray(residual),-30.,30.))
         success=rule*(base*odds/(1-base+base*odds))
+        # Keep eligibility separate from confidence. An unsupported skill or
+        # missing target binding must never be rescued by a relative threshold.
+        supported = jnp.all((targetless | routed) & (support > 0), -1)
         return dict(rule_prob=rule,known=certain,channel_contribution=jnp.prod(factors,-2),
+                    template_supported=supported, weakest_condition=jnp.min(factors,(-1,-2)),
                     success_prob=success)

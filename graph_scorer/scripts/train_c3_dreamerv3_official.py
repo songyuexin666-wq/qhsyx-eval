@@ -1289,6 +1289,8 @@ def train(args):
             teacher_bc_final_scale=args.teacher_bc_final_scale,
             teacher_bc_soft_targets=args.teacher_bc_soft_targets,
             teacher_bc_filter_enabled=args.teacher_bc_filter_enabled,
+            nsr_recover_uncertain=getattr(args,'nsr_recover_uncertain',False),
+            teacher_bc_receipts=getattr(args,'teacher_bc_receipts',False),
             teacher_bc_filter_margin=args.teacher_bc_filter_margin)
         for key,default in (('graph_decoder_rank',0),('plan_tau',.5),('plan_risk_weight',1.),('failure_gain',0.)):
             value=getattr(args,key,default)
@@ -1895,6 +1897,8 @@ def argument_parser():
     p.add_argument('--profile-updates', action='store_true',
                    help='Synchronize parameters for matched Dev throughput measurements')
     p.add_argument('--graph-decoder-rank',type=int,default=0)
+    p.add_argument('--nsr-recover-uncertain', action='store_true')
+    p.add_argument('--teacher-bc-receipts', action='store_true')
     p.add_argument('--plan-tau',type=float,default=.5)
     p.add_argument('--plan-risk-weight',type=float,default=1.)
     p.add_argument('--failure-gain',type=float,default=0.)

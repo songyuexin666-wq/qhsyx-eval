@@ -77,8 +77,23 @@ def semantic_teacher_distribution(obs, target_plan):
     return exact + .2*(alternatives-mass*exact)/jnp.maximum(mass,1.)
 
 
+def selected_skills(obs, plan):
+    import jax.numpy as jnp
+    safe = jnp.clip(plan, 0, obs['candidate_valid'].shape[-1] - 1)
+    return jnp.take_along_axis(
+        obs['nsr_candidate_skill'], safe[..., None, None], -2).squeeze(-2)
+
+
+def confirmed_interactions(obs, plan):
+    """Training labels only. A successful joint receipt certifies all active controls."""
+    import jax.numpy as jnp
+    skills = selected_skills(obs, plan)
+    interaction = jnp.any((skills >= 4) & (skills <= 8), -1)
+    return interaction & obs['nsr_execution_mask'] & (obs['nsr_execution_label'] == 1)
+
+
 def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
-                       filter_enabled=False, margin=0., soft_targets=False):
+                       filter_enabled=False, margin=0., soft_targets=False, *, use_receipts=False):
     import jax
     import jax.numpy as jnp
     valid=jnp.asarray(obs['candidate_valid'],bool)
@@ -93,6 +108,13 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
     acceptable=(jnp.isfinite(pick(values,safe)) &
                 (jnp.isfinite(reference) & (pick(values,safe)>=reference-margin)))
     keep=requested & aligned & (acceptable if filter_enabled else True)
+    before_receipts = keep
+    if use_receipts:
+        # A failed joint action is not a successful demonstration. No receipt:
+        # keep the existing gate. Do not infer skill success from missing data.
+        failed = obs['nsr_execution_mask'] & (obs['nsr_execution_label'] == 0)
+        confirmed = confirmed_interactions(obs, safe) & jnp.isfinite(pick(values, safe))
+        keep = (keep | (requested & aligned & confirmed)) & ~failed
     distribution=(semantic_teacher_distribution(obs,safe) if soft_targets else
                   jax.nn.one_hot(safe,valid.shape[-1],dtype=jnp.float32))
     # The row gate alone still rewards low-value alternatives. Return their
@@ -102,10 +124,17 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
         exact = jax.nn.one_hot(safe, valid.shape[-1], dtype=jnp.float32)
         rejected = jnp.where(~passes & (exact == 0), distribution, 0.)
         distribution = distribution - rejected + exact * rejected.sum(-1, keepdims=True)
-    chosen_skill=jnp.take_along_axis(obs['nsr_candidate_skill'],safe[...,None,None],-2).squeeze(-2)
+    chosen_skill = selected_skills(obs, safe)
+    audit = {}
+    for i, name in enumerate(('press','pick','place','open','close'), 4):
+        selected = jnp.any(chosen_skill == i, -1)
+        audit['bc/'+name+'_count'] = (requested & aligned & selected).sum().astype(jnp.float32)
+        audit['bc/'+name+'_kept'] = (keep & selected).sum().astype(jnp.float32)
+    audit['bc/receipt_rescued'] = (keep & ~before_receipts).sum().astype(jnp.float32)
+    audit['bc/receipt_rejected'] = (before_receipts & ~keep).sum().astype(jnp.float32)
     nav=jnp.any((chosen_skill==0)|(chosen_skill==1)|(chosen_skill==9),-1) & ~jnp.any(
         (chosen_skill>=4)&(chosen_skill<=8),-1)
-    return keep,distribution,{
+    return keep,distribution,{**audit,
         'bc/nav_soft_count':(keep & nav & (pick(distribution,safe)<1.-1e-6)).sum().astype(jnp.float32),
         'bc/nav_count':(requested & aligned & nav).sum().astype(jnp.float32),
         'bc/nav_kept':(keep & nav).sum().astype(jnp.float32),
@@ -116,6 +145,25 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
         'bc/filter_denominator':(requested & aligned).sum().astype(jnp.float32),
         'bc/filter_kept_fraction':keep.sum()/jnp.maximum((requested & aligned).sum(),1),
         'bc/soft_targets_enabled':jnp.asarray(float(soft_targets))}
+
+
+def validate_receipt(rows, index, episode_id, plan_id, directory):
+    """Bind the BC success override to the executed plan at this boundary."""
+    from graph_scorer.c3.planning.feasibility_contract import require_sha256
+    path = (directory / f'execution_{index:06d}.json').resolve()
+    if path.parent != directory:
+        raise ValueError('teacher execution path escapes episode')
+    target = json.loads(path.read_text())
+    expected = dict(schema='delivered_execution_target_v1', episode_id=episode_id,
+                    plan_id=plan_id, requested_slot=int(rows['plan'][index]),
+                    before_step=index, delivered_step=index+1, invalid_proposal=False,
+                    mask=bool(rows['nsr_execution_mask'][index]),
+                    label=float(rows['nsr_execution_label'][index]))
+    if (any(target.get(k) != v for k,v in expected.items())
+            or (expected['mask'] and not target.get('receipt_sha256'))):
+        raise ValueError('teacher execution receipt does not match the replay action')
+    for digest in target['receipt_sha256']:
+        require_sha256(digest)
 
 
 def validate_semantic_bindings(rows, episode, dataset):
@@ -158,6 +206,8 @@ def validate_semantic_bindings(rows, episode, dataset):
         if (action_identity(plan)!=record['action_id']
                 or descriptor_sha256(descriptors[index,slot])!=record['descriptor_sha256']):
             raise ValueError('semantic teacher selected action identity mismatch')
+        if 'nsr_execution_label' in rows:
+            validate_receipt(rows, index, episode['episode_id'], plan.plan_id, frame_path.parent)
         mapping=candidate_mapping(frame,(plan,),max_plans=1)
         for key,value in mapping.items():
             if not np.array_equal(rows[key][index,slot],value[0]):

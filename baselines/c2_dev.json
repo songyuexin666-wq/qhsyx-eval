@@ -1,5 +1,7 @@
 {
   "kb": true,
+  "recover_uncertain": true,
+  "receipt_bc": true,
   "critic": true,
   "filter_bc": true,
   "filter_margin": 0.0,
