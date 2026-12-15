@@ -28,13 +28,20 @@ def runtime_binding(config, integration):
         kb_initialization='episode_reset_prior_only',kb_prototype=None)
 
 
+def same_agent_config(current, saved):
+    def canonical(config):
+        return json.dumps(dict(config), sort_keys=True, allow_nan=False)
+    return canonical(current) == canonical(saved)
+
+
 def validate_binding(run, pinned, experiment_path, manifest, agent_config=None):
     verify_checkpoint(pinned)
     integration_path=Path(run)/'integration.json'
     integration=json.loads(integration_path.read_text())
     saved=integration.get('nsr_evaluation_binding')
     if not saved: raise ValueError('NSR checkpoint lacks training-time evaluation binding')
-    if agent_config is not None and dict(agent_config)!=saved['agent']:
+    # elements.Config restores sequences as tuples. integration.json stores arrays.
+    if agent_config is not None and not same_agent_config(agent_config, saved['agent']):
         raise ValueError('NSR checkpoint agent configuration differs from training binding')
     if saved != runtime_binding(saved['agent'],integration):
         raise ValueError('NSR rule/condition/KB/model source or prior mismatch')

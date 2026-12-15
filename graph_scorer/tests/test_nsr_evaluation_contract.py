@@ -284,3 +284,17 @@ def test_resealed_child_spec_cannot_change_execution_contract(tmp_path,tamper):
     (child/'manifest.json').write_text(json.dumps(m))
     with pytest.raises(ValueError,match='spec'):verify_dataset(child)
     assert original=={p.name:p.read_bytes() for p in parent.iterdir()}
+
+
+def test_agent_binding_config_roundtrip(tmp_path):
+    import elements
+    from c3_nsr_evaluation import same_agent_config
+    config = elements.Config({'agent': {'layers': [32, 64], 'nested': {'enabled': True}}})
+    path = str(tmp_path / 'config.yaml')
+    config.save(path)
+    restored = elements.Config.load(path).agent
+    saved = json.loads(json.dumps(dict(config.agent)))
+    assert same_agent_config(restored, saved)
+    assert not same_agent_config(restored, dict(saved, layers=[64, 32]))
+    assert not same_agent_config(restored, dict(saved, nested={'enabled': 1}))
+    assert not same_agent_config(restored, dict(saved, extra=None))
