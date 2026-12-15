@@ -1,4 +1,5 @@
 """Numeric-only cooperation summaries and bounded legal candidate selection."""
+import jax
 import jax.numpy as jnp
 from c3_semantic_set import semantic_argmax, descriptor_tiebreak
 
@@ -67,14 +68,51 @@ def legal_shortlist(logits, obs):
         remaining=remaining & ~(jnp.arange(valid.shape[-1])==slot[...,None])
     return jnp.stack(slots,-1),jnp.stack(masks,-1),ambiguous
 
-def threshold_templates(pool, result, obs, tau):
-    """Rebuild from structural validity, so tau can move below as well as above .5."""
+def _select_topk_mask(score, eligible, pool, k):
+    """Select up to k eligible templates using permutation-equivariant tie-breaking."""
+    has_desc = isinstance(pool, dict) and 'candidate_semantics' in pool
+    keys = descriptor_tiebreak(pool) if has_desc else None
+    remaining = eligible
+    chosen = jnp.zeros_like(eligible)
+    slots = jnp.arange(eligible.shape[-1])
+    for _ in range(int(k)):
+        avail = jnp.any(remaining, -1, keepdims=True)
+        if has_desc:
+            slot, _ = semantic_argmax(score, dict(pool, candidate_valid=remaining), keys)
+        else:
+            slot = jnp.argmax(jnp.where(remaining, score, -jnp.inf), -1).astype(jnp.int32)
+        pick = (slots == slot[..., None]) & avail & remaining
+        chosen = chosen | pick
+        remaining = remaining & ~pick
+    return chosen
+
+
+def threshold_templates(pool, result, obs, tau, *, score_mode='conjunction', fallback_topk=0):
+    """Rebuild from structural validity, supporting geometric-mean gating and Top-K uncertainty fallback."""
     structural=obs['nsr_template_candidate_valid']
     hold=obs['nsr_template_hold'] & structural
-    valid=structural & (result['rule_prob']>=tau)
+    score=(result['rule_prob_geo']
+           if (score_mode=='geo' and 'rule_prob_geo' in result)
+           else result['rule_prob'])
+    gate_val=jax.lax.stop_gradient(score)
+    valid=structural & (gate_val>=tau)
     empty=~jnp.any(valid & ~hold,-1)
-    return (dict(pool,candidate_valid=jnp.where(empty[...,None],hold,valid)),
-            dict(result,empty_mask=empty,fallback_hold=empty))
+    if int(fallback_topk) > 0:
+        uncertain = structural & ~hold & (gate_val > 1e-4)
+        has_uncertain = jnp.any(uncertain, -1)
+        topk_mask = _select_topk_mask(gate_val, uncertain, pool, int(fallback_topk))
+        soft_fallback = empty & has_uncertain
+        fallback_hold = empty & ~has_uncertain
+        final_valid = jnp.where(
+            soft_fallback[..., None], hold | topk_mask,
+            jnp.where(fallback_hold[..., None], hold, valid))
+    else:
+        soft_fallback = jnp.zeros_like(empty)
+        fallback_hold = empty
+        final_valid = jnp.where(empty[..., None], hold, valid)
+    return (dict(pool, candidate_valid=final_valid),
+            dict(result, empty_mask=empty, soft_fallback=soft_fallback,
+                 fallback_hold=fallback_hold, gate_score=score))
 
 
 def risk_adjusted_return(returns, slots, scores, risk_weight):

@@ -111,7 +111,7 @@ def teacher_plan_distribution(candidates, observed_valid, target_plan):
 
 def teacher_behavior_cloning(
         logits, observed_valid, target_plan, teacher_mask, is_last,
-        candidates=None, target_distribution=None):
+        candidates=None, target_distribution=None, row_weights=None):
     """Masked teacher cross entropy, normalized over usable teacher rows.
 
     The inputs are all aligned to the same observation time step. Invalid or
@@ -156,10 +156,17 @@ def teacher_behavior_cloning(
     teacher_count = requested.astype(jnp.float32).sum()
     usable_count = usable.astype(jnp.float32).sum()
     denominator = jnp.maximum(usable_count, 1.)
+    if row_weights is None:
+        weights = usable.astype(jnp.float32)
+    else:
+        rw = jnp.asarray(row_weights, jnp.float32)
+        if rw.shape != target_plan.shape:
+            raise ValueError('teacher row_weights shape mismatch')
+        weights = usable.astype(jnp.float32) * jnp.maximum(rw, 0.)
+    weight_denom = jnp.maximum(weights.sum(), 1.)
     # GraphAgent.loss reduces every per-row loss with mean(). Rescale here so
     # the resulting scalar is a teacher-row mean, independent of batch mix.
-    loss = (nll * usable.astype(jnp.float32)
-            * (target_plan.size / denominator))
+    loss = nll * weights * (target_plan.size / weight_denom)
     prediction = jnp.argmax(masked_logits, axis=-1).astype(jnp.int32)
     accuracy = (
         ((prediction == target_plan) & usable).astype(jnp.float32).sum()
@@ -1216,10 +1223,13 @@ class SemanticSetAgent(GraphAgent):
         if self.cooperation_schema and (self.cooperation_schema != COOPERATION_SCHEMA or not self.nsr_enabled):
             raise ValueError('cooperation Critic requires versioned NSR summary')
         self.plan_tau=float(getattr(config,'plan_tau',.5))
+        self.plan_score_mode=str(getattr(config,'plan_score_mode','geo'))
+        self.imag_fallback_topk=int(getattr(config,'imag_fallback_topk',8))
         self.plan_risk_weight=float(getattr(config,'plan_risk_weight',1.))
         self.failure_gain=float(getattr(config,'failure_gain',0.))
-        if not 0 < self.plan_tau <= 1 or not all(math.isfinite(x) and x>=0 for x in
-                (self.plan_risk_weight,self.failure_gain)) or (self.failure_gain and not self.kb_enabled):
+        if (self.plan_score_mode not in ('geo','conjunction') or self.imag_fallback_topk < 0
+                or not 0 < self.plan_tau <= 1 or not all(math.isfinite(x) and x>=0 for x in
+                (self.plan_risk_weight,self.failure_gain)) or (self.failure_gain and not self.kb_enabled)):
             raise ValueError('invalid NSR planning settings or failure gain without KB')
         self.plan_horizon=int(getattr(config,'plan_horizon',0))
         self.rerank_enabled=bool(getattr(config,'rerank_enabled',False))
@@ -1236,9 +1246,13 @@ class SemanticSetAgent(GraphAgent):
         self.teacher_bc_soft_targets=bool(getattr(config,'teacher_bc_soft_targets',False))
         self.teacher_bc_filter_enabled=bool(getattr(config,'teacher_bc_filter_enabled',False))
         self.teacher_bc_filter_margin=float(getattr(config,'teacher_bc_filter_margin',0.))
+        self.teacher_bc_filter_warmup_updates=int(getattr(config,'teacher_bc_filter_warmup_updates',0))
+        self.teacher_bc_interaction_weight=float(getattr(config,'teacher_bc_interaction_weight',1.))
         if (self.teacher_bc_anneal_updates<0 or not math.isfinite(self.teacher_bc_final_scale)
                 or not 0<=self.teacher_bc_final_scale<=self.teacher_bc_scale
-                or not math.isfinite(self.teacher_bc_filter_margin) or self.teacher_bc_filter_margin<0):
+                or not math.isfinite(self.teacher_bc_filter_margin) or self.teacher_bc_filter_margin<0
+                or self.teacher_bc_filter_warmup_updates<0
+                or not math.isfinite(self.teacher_bc_interaction_weight) or self.teacher_bc_interaction_weight<1.):
             raise ValueError('invalid semantic BC anneal/filter configuration')
 
         # Upstream's generic image encoder rejects rank-4 resource tensors.
@@ -1479,19 +1493,24 @@ class SemanticSetAgent(GraphAgent):
             if self.feasibility_mode=='blackbox': valid=jnp.where(empty[...,None],hold,valid)
             return dict(pool,candidate_valid=valid,_nsr_rule_prob=probability,
                 _nsr_success_prob=probability,_nsr_condition=jnp.full_like(obs['nsr_entity_feasibility'],.5),
-                _nsr_empty_mask=empty,_nsr_fallback_hold=empty if self.feasibility_mode=='blackbox' else jnp.zeros_like(empty))
+                _nsr_empty_mask=empty,_nsr_soft_fallback=jnp.zeros_like(empty),
+                _nsr_fallback_hold=empty if self.feasibility_mode=='blackbox' else jnp.zeros_like(empty))
         logits = self._condition_logits(feat,obs)
-        pool,result = imagined_template_pool(obs,jax.nn.sigmoid(logits['condition']))
-        if self.plan_tau != .5:
-            pool,result=threshold_templates(pool,result,obs,self.plan_tau)
+        pool,result = imagined_template_pool(
+            obs,jax.nn.sigmoid(logits['condition']),
+            tau=self.plan_tau,score_mode=self.plan_score_mode,
+            fallback_topk=self.imag_fallback_topk)
+        gate_score=result.get('gate_score',result['rule_prob'])
+        success_prob=gate_score if self.plan_score_mode=='geo' else result['success_prob']
         if self.kb_enabled:
             kappa,features,weakest=candidate_kb(obs,obs['nsr_template_entity'],obs['nsr_template_skill'],obs['nsr_template_mapped'],with_weakest=True)
             residual=self.execution_residual(self.feat2tensor(feat),pool,features)
-            result['success_prob']=result['rule_prob']*decision_reliability(
+            success_prob=gate_score*decision_reliability(
                 kappa,residual,self.lambda_res,self.failure_gain,weakest)
-        return dict(pool,_nsr_condition=jax.nn.sigmoid(logits['condition']),_nsr_rule_prob=result['rule_prob'],
-                    _nsr_success_prob=result['success_prob'],
-                    _nsr_empty_mask=result['empty_mask'],_nsr_fallback_hold=result['fallback_hold'])
+        return dict(pool,_nsr_condition=jax.nn.sigmoid(logits['condition']),_nsr_rule_prob=gate_score,
+                    _nsr_success_prob=success_prob,
+                    _nsr_empty_mask=result['empty_mask'],_nsr_soft_fallback=result['soft_fallback'],
+                    _nsr_fallback_hold=result['fallback_hold'])
 
     def _set_policy(self, feat, obs):
         result = self.pol(self.feat2tensor(feat), obs)
@@ -1508,7 +1527,8 @@ class SemanticSetAgent(GraphAgent):
             result['execution_probability']=risk
             result['logits']+=jnp.log(jnp.maximum(risk,1e-8))
         if '_nsr_rule_prob' in obs:
-            result['logits'] += jnp.log(jnp.maximum(obs.get('_nsr_success_prob',obs['_nsr_rule_prob']),1e-8))
+            bias = jnp.log(jnp.maximum(obs.get('_nsr_success_prob',obs['_nsr_rule_prob']),1e-8))
+            result['logits'] = jnp.where(jnp.asarray(obs['candidate_valid'], bool), result['logits'] + bias, -1e30)
         return {'plan': embodied.jax.outs.Categorical(result['logits'])}, result
 
     def _select_context(self, context, plan):
@@ -1737,22 +1757,35 @@ class SemanticSetAgent(GraphAgent):
             if teacher_plan is None or teacher_mask is None:
                 raise ValueError('semantic_set BC requires explicit teacher provenance')
             bc_scores = self.pol(sg(belief), obs)['logits']
+            step=self.opt.step.read().astype(jnp.float32)
+            filter_active=(step >= float(self.teacher_bc_filter_warmup_updates))
             from c3_semantic_teacher import semantic_bc_policy
             keep,distribution,policy_metrics=semantic_bc_policy(
                 bc_scores,sg(real['value']),obs,teacher_plan,teacher_mask,
                 self.teacher_bc_filter_enabled,self.teacher_bc_filter_margin,
-                self.teacher_bc_soft_targets)
+                self.teacher_bc_soft_targets,filter_active=filter_active)
+            safe_plan=jnp.clip(jnp.asarray(teacher_plan,jnp.int32),0,obs['candidate_valid'].shape[-1]-1)
+            chosen_skill=jnp.take_along_axis(obs['nsr_candidate_skill'],safe_plan[...,None,None],-2).squeeze(-2)
+            is_interaction=jnp.any((chosen_skill>=4)&(chosen_skill<=8),-1)
+            row_weights=jnp.where(is_interaction,self.teacher_bc_interaction_weight,1.)
             losses['bc'], bc_metrics = teacher_behavior_cloning(
                 bc_scores, obs['candidate_valid'], teacher_plan, keep, obs['is_last'],
-                target_distribution=distribution)
-            step=self.opt.step.read().astype(jnp.float32)
+                target_distribution=distribution, row_weights=row_weights)
             fraction=(jnp.minimum(step/self.teacher_bc_anneal_updates,1.)
                       if self.teacher_bc_anneal_updates else jnp.asarray(0.))
             effective=self.teacher_bc_scale+fraction*(self.teacher_bc_final_scale-self.teacher_bc_scale)
             losses['bc']=losses['bc']*(effective/self.teacher_bc_scale)
+            usable_mask=keep & ~obs['is_last'] & (teacher_plan>=0) & (teacher_plan<obs['candidate_valid'].shape[-1])
+            w_eff=usable_mask.astype(jnp.float32)*row_weights
+            w_inter=(usable_mask & is_interaction).astype(jnp.float32)*row_weights
+            pred_plan=jnp.argmax(jnp.where(obs['candidate_valid'],bc_scores,-1e30),-1).astype(jnp.int32)
+            inter_acc=((pred_plan==teacher_plan)&usable_mask&is_interaction).astype(jnp.float32).sum()/jnp.maximum((usable_mask&is_interaction).astype(jnp.float32).sum(),1.)
             metrics.update(bc_metrics)
             metrics.update(policy_metrics)
-            metrics.update({'bc/effective_scale':effective,'bc/anneal_update':step})
+            metrics.update({
+                'bc/effective_scale':effective,'bc/anneal_update':step,
+                'bc/interaction_weight_share':w_inter.sum()/jnp.maximum(w_eff.sum(),1.),
+                'bc/interaction_accuracy':inter_acc})
 
         keep = min(self.config.imag_last or length, length)
         horizon = self.config.imag_length
@@ -1761,7 +1794,7 @@ class SemanticSetAgent(GraphAgent):
             template_obs = {key:obs[key][:,-keep:].reshape((batch*keep,*obs[key].shape[2:]))
                             for key in self.obs_space}
             def policyfn(state):
-                future=self._future_pool(state,template_obs)
+                future=jax.tree.map(sg, self._future_pool(jax.tree.map(sg, state), template_obs))
                 distribution,_=self._set_policy(state,future)
                 action=sample(distribution)
                 action['_semantic']=self._select_context(self._action_context(future),action['plan'])
@@ -1794,7 +1827,7 @@ class SemanticSetAgent(GraphAgent):
         if self.nsr_enabled:
             repeated_obs={key:jnp.broadcast_to(value[:,None],(batch*keep,horizon+1,*value.shape[1:]))
                           for key,value in template_obs.items()}
-            repeated=self._future_pool(imgfeat,repeated_obs)
+            repeated=jax.tree.map(sg, self._future_pool(imgfeat,repeated_obs))
         else:
             repeated = {key: jnp.broadcast_to(value[:, None],
                         (batch * keep, horizon + 1, *value.shape[1:])) for key, value in pool.items()}
@@ -1829,6 +1862,7 @@ class SemanticSetAgent(GraphAgent):
         if self.nsr_enabled:
             metrics['imag/nsr_template_pool'] = jnp.asarray(1.)
             metrics['imag/nsr_empty_mask'] = repeated['_nsr_empty_mask'].astype(jnp.float32).mean()
+            metrics['imag/nsr_soft_fallback'] = repeated['_nsr_soft_fallback'].astype(jnp.float32).mean()
             metrics['imag/nsr_fallback_hold'] = repeated['_nsr_fallback_hold'].astype(jnp.float32).mean()
         metrics['set/unknown_candidate_fraction'] = (obs['candidate_unknown'] * valid).sum() / jnp.maximum(valid.sum(), 1.)
         if self.config.repval_loss:

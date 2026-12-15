@@ -1289,8 +1289,11 @@ def train(args):
             teacher_bc_final_scale=args.teacher_bc_final_scale,
             teacher_bc_soft_targets=args.teacher_bc_soft_targets,
             teacher_bc_filter_enabled=args.teacher_bc_filter_enabled,
-            teacher_bc_filter_margin=args.teacher_bc_filter_margin)
-        for key,default in (('graph_decoder_rank',0),('plan_tau',.5),('plan_risk_weight',1.),('failure_gain',0.)):
+            teacher_bc_filter_margin=args.teacher_bc_filter_margin,
+            teacher_bc_filter_warmup_updates=args.teacher_bc_filter_warmup_updates)
+        for key,default in (('graph_decoder_rank',0),('plan_tau',.5),('plan_score_mode','geo'),
+                            ('imag_fallback_topk',8),('plan_risk_weight',1.),('failure_gain',0.),
+                            ('teacher_bc_interaction_weight',1.)):
             value=getattr(args,key,default)
             if value!=default:
                 nested_config['agent'][key]=value
@@ -1303,11 +1306,19 @@ def train(args):
                 nested_config['agent'].update(kb_schema='c3_empirical_execution_v1',lambda_res=lambda_res)
     nested_config['agent'] = dict(nested_config.get('agent', config.agent))
     nested_config['agent']['teacher_bc_scale'] = args.teacher_bc_scale
+    if getattr(args, 'opt_warmup', None) is not None:
+        if args.opt_warmup < 0:
+            raise ValueError('opt_warmup must be nonnegative')
+        opt_cfg = dict(nested_config['agent'].get('opt', config.agent.opt))
+        opt_cfg['warmup'] = int(args.opt_warmup)
+        nested_config['agent']['opt'] = opt_cfg
     if args.nondeterministic_gpu:
         # XLA otherwise lowers graph scatter-add to hundreds of thousands of
         # serialized GPU iterations per update. This changes reduction order;
         # keep it explicit in the saved config and experiment manifest.
         nested_config['jax']['deterministic'] = False
+    if getattr(args, 'compute_dtype', None):
+        nested_config['jax']['compute_dtype'] = str(args.compute_dtype)
     if args.condition_effect_probe or args.condition_effect_targets:
         agent_cfg = dict(nested_config.get('agent', config.agent))
         agent_cfg['condition_effect_probe'] = True
@@ -1351,7 +1362,7 @@ def train(args):
            # learner, and can terminate the process with SIGSEGV. Profiling is
            # diagnostic instrumentation and must stay off in formal training.
            'jax.profiler': False,
-           'jax.compute_dtype': 'float32' if args.platform == 'cpu' else 'bfloat16',
+           'jax.compute_dtype': (args.compute_dtype if getattr(args, 'compute_dtype', None) else ('float32' if args.platform == 'cpu' else 'bfloat16')),
            'run.envs': args.envs, 'run.train_ratio': train_ratio,
            'agent.imag_length': args.imag_length,
            'agent.imag_last': args.imag_last, 'seed': args.seed})
@@ -1896,16 +1907,21 @@ def argument_parser():
                    help='Synchronize parameters for matched Dev throughput measurements')
     p.add_argument('--graph-decoder-rank',type=int,default=0)
     p.add_argument('--plan-tau',type=float,default=.5)
+    p.add_argument('--plan-score-mode',choices=('geo','conjunction'),default='geo')
+    p.add_argument('--imag-fallback-topk',type=int,default=8)
     p.add_argument('--plan-risk-weight',type=float,default=1.)
     p.add_argument('--failure-gain',type=float,default=0.)
     p.add_argument('--lightweight-decoder-units',type=int,default=0,
                    help='0 preserves decoder; positive uses this width and one hidden layer')
+    p.add_argument('--opt-warmup',type=int,default=None,help='override DreamerV3 optimizer warmup updates')
     p.add_argument('--semantic-teacher-train-pool',type=Path)
     p.add_argument('--teacher-bc-anneal-updates',type=int,default=0)
     p.add_argument('--teacher-bc-final-scale',type=float,default=0.)
     p.add_argument('--teacher-bc-soft-targets',action='store_true')
     p.add_argument('--teacher-bc-filter-enabled',action='store_true')
     p.add_argument('--teacher-bc-filter-margin',type=float,default=0.)
+    p.add_argument('--teacher-bc-filter-warmup-updates',type=int,default=0)
+    p.add_argument('--teacher-bc-interaction-weight',type=float,default=1.)
     p.add_argument('--nsr-kb-enabled',action='store_true',help='Episode-local delivered KB and execution residual; requires NSR')
     p.add_argument('--nsr-lambda-res',type=float,default=1.,help='Empirical residual log-odds scale')
     p.add_argument('--feasibility-mode',choices=('nsr','blackbox','no_feas'),default='nsr')
@@ -1922,6 +1938,8 @@ def argument_parser():
     p.add_argument('--platform', choices=['cpu', 'cuda'], default='cuda')
     p.add_argument('--nondeterministic-gpu', action='store_true',
                    help='allow parallel GPU scatter reductions for faster training')
+    p.add_argument('--compute-dtype', choices=('bfloat16', 'float32'), default=None,
+                   help='override DreamerV3 compute dtype (use float32 on sm_75 GPUs without native bf16)')
     p.add_argument('--size', choices=['size1m', 'size12m', 'size25m', 'size50m', 'size100m', 'size200m', 'size400m'], default='size12m')
     p.add_argument('--steps', type=int, default=100000)
     p.add_argument('--batch-size', type=int, default=8)

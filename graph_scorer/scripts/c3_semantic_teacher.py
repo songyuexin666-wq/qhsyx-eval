@@ -78,7 +78,8 @@ def semantic_teacher_distribution(obs, target_plan):
 
 
 def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
-                       filter_enabled=False, margin=0., soft_targets=False):
+                       filter_enabled=False, margin=0., soft_targets=False,
+                       filter_active=None):
     import jax
     import jax.numpy as jnp
     valid=jnp.asarray(obs['candidate_valid'],bool)
@@ -92,7 +93,9 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
     reference=jnp.max(jnp.where(valid & (logits==top),values,-jnp.inf),-1)
     acceptable=(jnp.isfinite(pick(values,safe)) &
                 (jnp.isfinite(reference) & (pick(values,safe)>=reference-margin)))
-    keep=requested & aligned & (acceptable if filter_enabled else True)
+    use_filter=(jnp.asarray(filter_enabled,bool) if filter_active is None
+                else (jnp.asarray(filter_enabled,bool) & jnp.asarray(filter_active,bool)))
+    keep=requested & aligned & jnp.where(use_filter,acceptable,True)
     distribution=(semantic_teacher_distribution(obs,safe) if soft_targets else
                   jax.nn.one_hot(safe,valid.shape[-1],dtype=jnp.float32))
     # The row gate alone still rewards low-value alternatives. Return their
@@ -100,15 +103,19 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
     if filter_enabled and soft_targets:
         passes = valid & jnp.isfinite(values) & (values >= reference[..., None] - margin)
         exact = jax.nn.one_hot(safe, valid.shape[-1], dtype=jnp.float32)
-        rejected = jnp.where(~passes & (exact == 0), distribution, 0.)
+        rejected = jnp.where(use_filter & ~passes & (exact == 0), distribution, 0.)
         distribution = distribution - rejected + exact * rejected.sum(-1, keepdims=True)
     chosen_skill=jnp.take_along_axis(obs['nsr_candidate_skill'],safe[...,None,None],-2).squeeze(-2)
-    nav=jnp.any((chosen_skill==0)|(chosen_skill==1)|(chosen_skill==9),-1) & ~jnp.any(
-        (chosen_skill>=4)&(chosen_skill<=8),-1)
+    interaction=jnp.any((chosen_skill>=4)&(chosen_skill<=8),-1)
+    nav=jnp.any((chosen_skill==0)|(chosen_skill==1)|(chosen_skill==9),-1) & ~interaction
     return keep,distribution,{
         'bc/nav_soft_count':(keep & nav & (pick(distribution,safe)<1.-1e-6)).sum().astype(jnp.float32),
         'bc/nav_count':(requested & aligned & nav).sum().astype(jnp.float32),
         'bc/nav_kept':(keep & nav).sum().astype(jnp.float32),
+        'bc/interaction_soft_count':(keep & interaction & (pick(distribution,safe)<1.-1e-6)).sum().astype(jnp.float32),
+        'bc/interaction_count':(requested & aligned & interaction).sum().astype(jnp.float32),
+        'bc/interaction_kept':(keep & interaction).sum().astype(jnp.float32),
+        'bc/filter_active':use_filter.astype(jnp.float32),
         'bc/target_mass':jnp.where(keep,pick(distribution,safe),0.).sum()/jnp.maximum(keep.sum(),1),
         'bc/requested_count':requested.sum().astype(jnp.float32),
         'bc/aligned_count':(requested & aligned).sum().astype(jnp.float32),
