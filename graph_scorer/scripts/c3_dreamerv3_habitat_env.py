@@ -51,6 +51,7 @@ _MAX_PLANAR_FLOOR_DEVIATION_M = .35
 _MAX_ONLY_HOLD_MENUS = 8
 # Bound contact-driven detours inside one already admitted interaction macro.
 _MAX_INTERACTION_DETOURS = 4
+_OPEN_CONTACT_TTL = 8  # decision segments, within one episode
 
 
 _TASK_REWARD_WEIGHTS = {
@@ -359,6 +360,9 @@ class HabitatObservedProvider:
                  resolution_m=.2, map_cells=240,
                  frontier_min_cluster_size=2,
                  interaction_clearance_m=None,
+                 open_contact_memory=False,
+                 stop_stalled_forward=False,
+                 record_route_progress=False,
                  rgbd_pixel_stride=4,
                  coverage_scale_m2=100., time_scale_s=6.,
                  collision_scale_count=100., energy_scale_wh=.2,
@@ -442,6 +446,15 @@ class HabitatObservedProvider:
         # route vanished after two short moves and the joint menu collapsed to
         # HOLD.  Four keeps those routes without paying for dense per-pixel rays.
         self.rgbd_pixel_stride = int(rgbd_pixel_stride)
+        if type(open_contact_memory) is not bool:
+            raise ValueError('open_contact_memory must be boolean')
+        self.open_contact_memory = open_contact_memory
+        if type(stop_stalled_forward) is not bool:
+            raise ValueError('stop_stalled_forward must be boolean')
+        self.stop_stalled_forward = stop_stalled_forward
+        if type(record_route_progress) is not bool:
+            raise ValueError('record_route_progress must be boolean')
+        self.record_route_progress = record_route_progress
         if interaction_clearance_m is None:
             self.interaction_clearance_m = None
         else:
@@ -571,6 +584,7 @@ class HabitatObservedProvider:
         self.episode_seed = episode_seed
         self.episode_id = getattr(self, 'frozen_reset_id', None) or f'habitat-observed:{uuid.uuid4().hex}'
         self.tick = self.segment = 0
+        self._open_contacts = {}
         if getattr(self,'nsr_stress',None) is not None: self.nsr_stress.reset()
         self.only_hold_streak = 0
         self.agents = {r: self.sim.initialize_agent(i) for i,r in enumerate(self.robots)}
@@ -1267,6 +1281,64 @@ class HabitatObservedProvider:
         self.skills.update_robot_state(self._team_positions())
         self.capture()
 
+    @staticmethod
+    def _advance_waypoint(agent, point, action, streak):
+        """Count only consecutive forward contacts without measurable translation."""
+        hit = bool(agent.act(action))
+        if (hit and action == 'move_forward'
+                and np.linalg.norm(agent.get_state().position - point) < 1e-4):
+            return hit, streak + 1
+        return hit, 0
+
+    def _open_key(self, control):
+        return (control.robot_id, self.robot_floor_id[control.robot_id], control.target_id)
+
+    def _open_cell(self, xz):
+        origin = self.producer.origin_xy
+        resolution = self.producer.resolution_m
+        return (math.floor((xz[1]-origin[1])/resolution),
+                math.floor((xz[0]-origin[0])/resolution))
+
+    def _remember_open_contact(self, control, sample, requested):
+        height, width = self.producer.grid.shape
+        cell = self._open_cell(sample[[0, 2]])
+        if 0 <= cell[0] < height and 0 <= cell[1] < width:
+            contacts = self._open_contacts.setdefault(self._open_key(control), {})
+            exit_cell = self._open_cell(requested[[0, 2]])
+            contacts[cell, exit_cell] = self.segment
+
+    def _open_retry_path(self, control, path):
+        """Try another delivered approach before locomotion, without changing admission."""
+        robot = control.robot_id
+        key = self._open_key(control)
+        recent = {cell: when for cell, when in self._open_contacts.get(key, {}).items()
+                  if self.segment - when <= _OPEN_CONTACT_TTL}
+        if not recent:
+            self._open_contacts.pop(key, None)
+            return ()
+        self._open_contacts[key] = recent
+        start = np.asarray(self.agents[robot].get_state().position, dtype=float)
+        here = self._open_cell(start[[0,2]])
+        # A 5 cm contact sample can still fall in the starting cell.
+        # Exclude the failed exit, never the robot's own position.
+        avoid = {exit_cell if cell == here else cell for cell, exit_cell in recent}
+        avoid.discard(here)
+        if not avoid:
+            return ()
+        grid = self.producer.grid.copy()
+        for bad in avoid:
+            if (0 <= bad[0] < grid.shape[0] and 0 <= bad[1] < grid.shape[1]
+                    and grid[bad] == 0):
+                # A failed body-centre sample is not a wall. Exclude the
+                # centre without inflating the robot radius a second time.
+                grid[bad] = -1
+        observed = self.delivered_track_xy.get(control.target_id)
+        reach = float(ROBOT_PROFILES[robot]['continuous_capability'][4])
+        goal = observed if observed is not None else path[-1]
+        tolerance = max(0., min(1.15, reach-.15)) if observed is not None else .35
+        return self._search_interaction_approach(
+            grid, robot, start, goal, control.binding_id, tolerance)
+
     def _delivered_interaction_detour(self, robot, start, goal_xz,
                                       blocked_xz, blocked_cells, binding_id,
                                       goal_tolerance_m):
@@ -1288,6 +1360,13 @@ class HabitatObservedProvider:
         blocked_cells.add(cell)
         for bad_row,bad_column in blocked_cells:
             grid[bad_row,bad_column] = 1
+        return self._search_interaction_approach(
+            grid, robot, start, goal_xz, binding_id, goal_tolerance_m)
+
+    def _search_interaction_approach(self, grid, robot, start, goal_xz,
+                                     binding_id, goal_tolerance_m):
+        origin = self.producer.origin_xy
+        resolution = self.producer.resolution_m
         # Prefer a closer approach when the delivered map permits one. A
         # wide tolerance alone can return the current pose immediately even
         # though a slightly longer free route would leave more margin for
@@ -1413,6 +1492,10 @@ class HabitatObservedProvider:
                     if np.linalg.norm(candidate-point) > 1e-6:
                         committed_points.append(candidate.tolist())
                     point = candidate
+                if (interaction and control.arm is RequestArm.OPEN
+                        and getattr(self, 'open_contact_memory', False)
+                        and blocked is not None and blocked[0] == 'body_clearance'):
+                    self._remember_open_contact(control, blocked[1], requested)
                 if (not interaction or blocked is None
                         or detours >= _MAX_INTERACTION_DETOURS):
                     break
@@ -1427,6 +1510,11 @@ class HabitatObservedProvider:
             if (control.arm in {RequestArm.ASSIGN_FRONTIER,RequestArm.ASSIGN_STATIC}
                     and np.linalg.norm(point[[0,2]]-np.asarray(path[-1])) > .15):
                 failures[robot] = 'physical_route_endpoint_blocked'
+                if getattr(self, 'stop_stalled_forward', False):
+                    self.route_execution_details[robot] = dict(
+                        last_block_reason=blocked[0] if blocked else 'endpoint_shortfall',
+                        last_blocked_waypoint_xyz=blocked[1].tolist() if blocked else None,
+                        endpoint_gap_m=float(np.linalg.norm(point[[0,2]]-original_goal)))
             if interaction:
                 target = self.skills.internal_target(control.target_id)
                 target_xy = np.asarray(target['position_xyz'],dtype=float)[[0,2]]
@@ -1512,6 +1600,15 @@ class HabitatObservedProvider:
                 traces[robot].append(self.agents[robot].get_state().position.tolist())
             self.capture()
 
+    @staticmethod
+    def _route_progress_delta(start_xz, end_xyz, goal_xz):
+        """Signed reduction in distance to the admitted goal, in metres."""
+        if goal_xz is None:
+            return 0.
+        goal = np.asarray(goal_xz, dtype=float)
+        return float(np.linalg.norm(np.asarray(start_xz)-goal)
+                     - np.linalg.norm(np.asarray(end_xyz)[[0,2]]-goal))
+
     def execute(self, plan):
         if plan not in self.decision.plan_menu:
             raise ValueError('stale or foreign plan')
@@ -1538,10 +1635,17 @@ class HabitatObservedProvider:
         execution_ticks = self.segment_ticks
         elevator_selects = []
         elevator_passengers = set()
+        open_retries = {}
         for control in plan.controls:
             route = routes.get((control.robot_id,control.binding_id))
             if route is not None and control.arm != RequestArm.HOLD:
                 path = route.world_waypoints_xy
+                if (path and control.arm is RequestArm.OPEN
+                        and getattr(self, 'open_contact_memory', False)):
+                    alternate = self._open_retry_path(control, path)
+                    open_retries[control.robot_id] = (path[-1], bool(alternate))
+                    if alternate:
+                        path = alternate
                 paths[control.robot_id] = list(path)
                 indices[control.robot_id] = 0
                 if interaction:
@@ -1571,6 +1675,17 @@ class HabitatObservedProvider:
         energy = {r:0. for r in self.robots}
         floor_begin = dict(self.robot_floor_id)
         start_tick = self.tick
+        # A stationary robot still pays idle power and consumes the full scheduled
+        # time. Keep physical contacts, the macro checks and all peer actions.
+        stalls = {c.robot_id: 0 for c in plan.controls
+                  if getattr(self, 'stop_stalled_forward', False)
+                  and c.arm in (RequestArm.OPEN, RequestArm.ASSIGN_FRONTIER, RequestArm.ASSIGN_STATIC)
+                  and c.robot_id not in elevator_passengers}
+        skipped = {r: 0 for r in stalls}
+        record_progress = getattr(self, 'record_route_progress', False)
+        immobile = {r: 0 for r in self.robots}
+        goals = {r: open_retries[r][0] if r in open_retries else path[-1]
+                 for r, path in paths.items() if path and r not in elevator_passengers}
         for _ in range(execution_ticks):
             for robot, agent in self.agents.items():
                 point = np.asarray(agent.get_state().position)
@@ -1579,14 +1694,26 @@ class HabitatObservedProvider:
                     index += 1
                 indices[robot] = index
                 action = None
-                if index < len(path):
+                if stalls.get(robot, 0) >= 3:
+                    skipped[robot] += 1
+                elif index < len(path):
                     delta = np.asarray(path[index])-point[[0,2]]
                     forward = self.quat_rotate(agent.get_state().rotation, np.array([0.,0.,-1.]))
                     heading = math.atan2(-forward[0], -forward[2])
                     desired = math.atan2(-delta[0], -delta[1])
                     error = (desired-heading+math.pi)%(2*math.pi)-math.pi
                     action = ('turn_left' if error > 0 else 'turn_right') if abs(error) > .15 else 'move_forward'
-                    collisions[robot] += int(bool(agent.act(action)))
+                    if record_progress and action == 'move_forward':
+                        prior_position = point.copy()
+                    if robot in stalls:
+                        hit, stalls[robot] = self._advance_waypoint(
+                            agent, point.copy(), action, stalls[robot])
+                        collisions[robot] += int(hit)
+                    else:
+                        collisions[robot] += int(bool(agent.act(action)))
+                    if (record_progress and action == 'move_forward'
+                            and np.linalg.norm(agent.get_state().position - prior_position) < 1e-4):
+                        immobile[robot] += 1
                 # Explicit simulated power model, not measured hardware energy.
                 power = (35. if action else 5.)
                 energy[robot] += power*self.dt/3600.
@@ -1599,6 +1726,11 @@ class HabitatObservedProvider:
         navigation_failures = self._commit_high_level_route_endpoints(
             plan,paths,traces,atomic_endpoint_robots=elevator_passengers,
             progress_indices=indices)
+        for robot, count in skipped.items():
+            self.route_execution_details.setdefault(robot, {})['stalled_idle_ticks'] = count
+        for robot, (original, changed) in open_retries.items():
+            self.route_execution_details[robot].update(
+                admitted_endpoint_xz=list(original), open_retry_replanned=changed)
         self._observe_frontier_arrivals(plan,traces,energy)
         for _control,target in elevator_selects:
             self._stage_elevator_passengers(target,traces)
@@ -1672,6 +1804,8 @@ class HabitatObservedProvider:
                     self._apply_elevator_transition(receipt,traces)
                 # Explicit completion attestation at the successful commit branch.
                 native_skill_status[control.robot_id]='completed'
+                if control.arm is RequestArm.OPEN and getattr(self, 'open_contact_memory', False):
+                    self._open_contacts.pop(self._open_key(control), None)
             except ValueError as error:
                 self.skills = skill_checkpoint
                 native_skill_status[control.robot_id]='failed'
@@ -1716,6 +1850,10 @@ class HabitatObservedProvider:
                 collision_count=int(collisions[robot]),native_receipt=receipt)
             self.last_execution_receipts[robot]=dict(delivered,receipt_sha256=sha256_hex(delivered))
             receipt_sha = sha256_hex(receipt)
+            progress = 0.
+            if record_progress and floor_begin[robot] == self.robot_floor_id[robot]:
+                progress = self._route_progress_delta(
+                    start_positions[robot], self.agents[robot].get_state().position, goals.get(robot))
             row = dict(run_id=self.episode_id, scene_id=str(self.scene), episode_id=self.episode_id,
                 segment_instance_id=f'{self.episode_id}:{self.segment}', decision_tick_id=self.segment,
                 physics_tick_begin=start_tick, physics_tick_end=self.tick, robot_id=robot,
@@ -1726,7 +1864,7 @@ class HabitatObservedProvider:
                 topology_edge_ids=[], frontier_lineage_ids=[], delivered_coverage_delta_m2=0.,
                 energy_delta=energy[robot], comm_event_delta=0, min_body_clearance_m=0.,
                 mean_body_clearance_m=0., unknown_path_ratio=0., contact_count=collisions[robot],
-                nonzero_control_zero_motion_s=0., goal_progress_delta_m=0.,
+                nonzero_control_zero_motion_s=immobile[robot]*self.dt, goal_progress_delta_m=progress,
                 status=('failed' if robot in navigation_failures or
                         skill_receipts.get(robot,{}).get('status')=='failed'
                         else 'completed'),
@@ -1791,7 +1929,8 @@ class HabitatObservedProvider:
         for robot, path in paths.items():
             if not path:
                 continue
-            goal = np.asarray(path[-1], dtype=float)
+            # The execution-only retry must not silently change the reward goal.
+            goal = np.asarray(goals.get(robot, path[-1]), dtype=float)
             before_distance = float(np.linalg.norm(start_positions[robot] - goal))
             end_position = np.asarray(
                 self.agents[robot].get_state().position, dtype=float)[[0, 2]]
