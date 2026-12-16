@@ -1257,6 +1257,7 @@ class SemanticSetAgent(GraphAgent):
         self.plan_score_mode=str(getattr(config,'plan_score_mode','conjunction'))
         self.imag_fallback_topk=int(getattr(config,'imag_fallback_topk',0))
         self.plan_risk_weight=float(getattr(config,'plan_risk_weight',1.))
+        self.final_risk_mode=str(getattr(config,'final_risk_mode','log'))
         self.failure_gain=float(getattr(config,'failure_gain',0.))
         if (self.plan_score_mode not in ('geo','conjunction') or self.imag_fallback_topk < 0
                 or not 0 < self.plan_tau <= 1 or not all(math.isfinite(x) and x>=0 for x in
@@ -1277,6 +1278,10 @@ class SemanticSetAgent(GraphAgent):
         self.teacher_bc_soft_targets=bool(getattr(config,'teacher_bc_soft_targets',False))
         self.teacher_bc_receipts = bool(getattr(config, 'teacher_bc_receipts', False))
         self.teacher_bc_partial = bool(getattr(config, 'teacher_bc_partial', False))
+        self.teacher_bc_guarded = bool(getattr(config,'teacher_bc_guarded',False))
+        if self.teacher_bc_guarded and (self.teacher_bc_receipts or self.teacher_bc_partial
+                                        or not self.kb_enabled or not self.teacher_bc_scale):
+            raise ValueError('guarded BC needs KB labels, positive BC and no other receipt modes')
         if self.teacher_bc_partial and not self.teacher_bc_receipts:
             raise ValueError('partial BC requires verified receipts')
         if self.teacher_bc_receipts and not self.kb_enabled:
@@ -1510,7 +1515,8 @@ class SemanticSetAgent(GraphAgent):
             matched=jnp.ones_like(mask)
         shortlist, forecast = mask, values
         if self.plan_horizon:
-            values=risk_adjusted_return(values,slots,scores,self.plan_risk_weight)
+            values=risk_adjusted_return(values,slots,scores,self.plan_risk_weight,
+                                        getattr(self,'final_risk_mode','log'))
         mask=mask & matched & jnp.isfinite(values)
         # No new action can enter: scatter only into originally legal slots.
         selected=jnp.arange(obs['candidate_valid'].shape[-1])==slots[...,None]
@@ -1827,11 +1833,16 @@ class SemanticSetAgent(GraphAgent):
                 bc_scores,sg(real['value']),obs,teacher_plan,teacher_mask,
                 self.teacher_bc_filter_enabled,self.teacher_bc_filter_margin,
                 self.teacher_bc_soft_targets, use_receipts=self.teacher_bc_receipts,
+                guard_interactions=self.teacher_bc_guarded,
                 filter_active=step >= self.teacher_bc_filter_warmup_updates)
             safe_plan = jnp.clip(teacher_plan, 0, valid.shape[-1] - 1)
             skills = selected_skills(obs, safe_plan)
             is_interaction = jnp.any((skills >= 4) & (skills <= 8), -1)
-            if self.teacher_bc_receipts:
+            if self.teacher_bc_guarded:
+                confirmed = keep & confirmed_interactions(obs, safe_plan)
+                row_weights = jnp.where(confirmed,self.teacher_bc_interaction_weight,1.)
+                metrics['bc/confirmed_interactions'] = confirmed.sum().astype(jnp.float32)
+            elif self.teacher_bc_receipts:
                 confirmed = keep & confirmed_interactions(obs, safe_plan)
                 count = confirmed.sum()
                 boost = jnp.clip((keep.sum() - count) / jnp.maximum(count, 1), 1., 4.)

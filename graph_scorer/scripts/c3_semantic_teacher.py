@@ -93,7 +93,7 @@ def confirmed_interactions(obs, plan):
 
 
 def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
-                       filter_enabled=False, margin=0., soft_targets=False, *, use_receipts=False, filter_active=True):
+                       filter_enabled=False, margin=0., soft_targets=False, *, use_receipts=False, filter_active=True, guard_interactions=False):
     import jax
     import jax.numpy as jnp
     valid=jnp.asarray(obs['candidate_valid'],bool)
@@ -110,10 +110,16 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
     use_filter = jnp.asarray(filter_enabled, bool) & jnp.asarray(filter_active, bool)
     keep=requested & aligned & (~use_filter | acceptable)
     before_receipts = keep
-    if use_receipts:
+    chosen_skill = selected_skills(obs, safe)
+    interaction=jnp.any((chosen_skill>=4)&(chosen_skill<=8),-1)
+    if use_receipts or guard_interactions:
         # A failed joint action is not a successful demonstration. No receipt:
         # keep the existing gate. Do not infer skill success from missing data.
         failed = obs['nsr_execution_mask'] & (obs['nsr_execution_label'] == 0)
+        if guard_interactions:
+            # A failed joint interaction is not a verified example. Navigation
+            # stays under BC2's value filter, without requiring team success.
+            failed &= interaction
         confirmed = confirmed_interactions(obs, safe) & jnp.isfinite(pick(values, safe))
         keep = (keep | (requested & aligned & confirmed)) & ~failed
     distribution=(semantic_teacher_distribution(obs,safe) if soft_targets else
@@ -125,15 +131,36 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
         exact = jax.nn.one_hot(safe, valid.shape[-1], dtype=jnp.float32)
         rejected = jnp.where(use_filter & ~passes & (exact == 0), distribution, 0.)
         distribution = distribution - rejected + exact * rejected.sum(-1, keepdims=True)
-    chosen_skill = selected_skills(obs, safe)
     audit = {}
+    if guard_interactions:
+        # Restrict interaction smoothing to the demonstrated executors, skills
+        # and mapped entities. Teammates need not HOLD. Never move mass onto
+        # a different executor or an unbound target.
+        sk = obs['nsr_candidate_skill']
+        en = obs['nsr_candidate_entity']
+        mapped = obs['nsr_candidate_mapped']
+        selected = (chosen_skill[...,None,:]>=4) & (chosen_skill[...,None,:]<=8)
+        selected_en = jnp.take_along_axis(en,safe[...,None,None],-2)
+        bound = mapped & jnp.take_along_axis(mapped,safe[...,None,None],-2)
+        same = (sk==chosen_skill[...,None,:]) & bound & (en>=0) & (en==selected_en)
+        group = valid & jnp.all(jnp.where(selected,same,~((sk>=4)&(sk<=8))),-1)
+        exact = jax.nn.one_hot(safe,valid.shape[-1],dtype=jnp.float32)
+        other = jnp.where(group & (exact==0),distribution,0.)
+        guarded = other + exact*(1.-other.sum(-1,keepdims=True))
+        distribution = jnp.where(interaction[...,None],guarded,distribution)
+        measured = keep & interaction & pick(group,safe)
+        probs = jax.nn.softmax(jnp.where(valid,logits,-1e30),-1)
+        audit['bc/semantic_rows'] = measured.sum().astype(jnp.float32)
+        audit['bc/semantic_mass_sum'] = (probs * group * measured[...,None]).sum()
+        audit['bc/unknown_interactions_kept'] = (keep & interaction & ~obs['nsr_execution_mask']).sum().astype(jnp.float32)
+        audit['bc/failed_navigation_kept'] = (keep & ~interaction & obs['nsr_execution_mask']
+            & (obs['nsr_execution_label']==0) & jnp.any((chosen_skill==0)|(chosen_skill==1)|(chosen_skill==9),-1)).sum().astype(jnp.float32)
     for i, name in enumerate(('press','pick','place','open','close'), 4):
         selected = jnp.any(chosen_skill == i, -1)
         audit['bc/'+name+'_count'] = (requested & aligned & selected).sum().astype(jnp.float32)
         audit['bc/'+name+'_kept'] = (keep & selected).sum().astype(jnp.float32)
     audit['bc/receipt_rescued'] = (keep & ~before_receipts).sum().astype(jnp.float32)
     audit['bc/receipt_rejected'] = (before_receipts & ~keep).sum().astype(jnp.float32)
-    interaction=jnp.any((chosen_skill>=4)&(chosen_skill<=8),-1)
     nav=jnp.any((chosen_skill==0)|(chosen_skill==1)|(chosen_skill==9),-1) & ~jnp.any(
         (chosen_skill>=4)&(chosen_skill<=8),-1)
     return keep,distribution,{**audit,

@@ -66,7 +66,8 @@ def learning_health(directory):
              for k in keys if all('imag/'+k in r for r in rows)}
     active = [r for r in rows if r.get('bc/effective_scale',0)>0]
     audit = {k:sum(r['bc/'+k] for r in active)
-             for k in ('partial_rows','receipt_rescued','receipt_rejected','confirmed_interactions',
+             for k in ('semantic_rows','semantic_mass_sum','unknown_interactions_kept','failed_navigation_kept',
+                       'partial_rows','receipt_rescued','receipt_rejected','confirmed_interactions',
                        'open_count','open_kept','press_count','press_kept',
                        'pick_count','pick_kept','place_count','place_kept','close_count','close_kept')
              if active and all('bc/'+k in r for r in active)}
@@ -74,6 +75,8 @@ def learning_health(directory):
         observed = [r['bc/'+key] for r in active if r.get('bc/interaction_kept',0)>0 and 'bc/'+key in r]
         if observed:
             audit['mean_'+key] = sum(observed)/len(observed)
+    if audit.get('semantic_rows',0)>0:
+        audit['mean_semantic_mass'] = audit['semantic_mass_sum']/audit['semantic_rows']
     warnings = []
     if means.get('nsr_fallback_hold') == 1:
         warnings.append('all_hold')
@@ -95,6 +98,21 @@ def learning_health(directory):
                 measured_updates=len(rows), imagination=means, active_teacher=audit)
 
 
+def decision_budget(rows):
+    if not rows or not all('steps' in r and 'task_complete' in r for r in rows):
+        return {}
+    total = sum(r['steps'] for r in rows)
+    result = {}
+    for name,success in (('success',True),('failure',False)):
+        subset = [r for r in rows if bool(r['task_complete'])==success]
+        steps = sum(r['steps'] for r in subset)
+        result[name] = dict(episodes=len(subset),decisions=steps,
+            mean_steps=steps/len(subset) if subset else None,
+            decision_share=steps/total if total else None)
+    result['timeout_episodes'] = sum(r.get('failure_reason')=='episode_horizon' for r in rows)
+    return result
+
+
 def summarize(report, cups):
     rows = report['episodes']
     def metrics(part):
@@ -113,6 +131,7 @@ def summarize(report, cups):
     latencies = [stage['policy_ms'] for r in rows for stage in r.get('stage_latency', [])
                  if not stage['includes_lazy_compile']]
     return dict(policy_p95_ms=float(np.percentile(latencies, 95)) if latencies else None,
+                decision_budget=decision_budget(rows),
                 timed_decisions=len(latencies), overall=metrics(rows), cups=metrics([r for r in rows if r.get('variant_id') == cups]),
                 scenes=len({r['scene_id'] for r in rows}))
 
@@ -247,11 +266,14 @@ def main():
     parser.add_argument('--rounds',type=int,default=2,choices=range(11))
     parser.add_argument('--pair-output',type=Path,help='固定检查点配对评估 H=3 和 H=0')
     parser.add_argument('--eval-horizon', type=int, choices=(0,1,3,5), default=3)
+    parser.add_argument('--guard-interactions',action='store_true')
     parser.add_argument('--bc2-reference',type=Path,help='实验二指定 637f31b 配对实验目录')
     parser.add_argument('--trained-run', type=Path, help='resume at evaluation only')
     args = parser.parse_args()
     if args.pair_output and (args.action!='run' or args.eval_horizon!=3 or args.pair_output.exists()):
         parser.error('配对模式使用 run、默认前瞻及未占用的 --pair-output 文件')
+    if args.guard_interactions and not args.bc2_reference:
+        parser.error('交互保护仅用于实验二对照')
     if args.bc2_reference and (args.action not in ('check','run') or
                                (args.action=='run' and not args.pair_output)):
         parser.error('实验二仅支持 check 或 run --pair-output')
@@ -270,6 +292,8 @@ def main():
     frozen = check_dev(data, spec, cups)
     root = repo_root()
     config = 'c2_dev_bc2.json' if args.bc2_reference else 'c2_dev.json'
+    if args.guard_interactions:
+        config = 'c2_dev_bc2_guarded.json'
     req = ExperimentRequest(method='lift_nsr', learner_python=Path(sys.executable),
         worker_python=Path(env.get('WORKER_PYTHON', DEFAULT_WORKER_PYTHON)),
         worker_spec=Path(env['DEV_TRAIN_SPEC']), seed=int(env.get('SEED','20261208')),
@@ -332,6 +356,14 @@ def main():
         pair = paired_report({3:first, 0:evaluate_one(0)})
         if args.bc2_reference:
             pair['bc2_comparison'] = compare(reference,pair)
+            if args.guard_interactions:
+                original = args.bc2_reference.parents[1]/'bc2_640e50cf/first/paired.json'
+                if original.is_file():
+                    control = read(original)
+                    if all(control[arm]['train_sha']==control[arm]['eval_sha']=='640e50cfca3e89c16cceca4d6c6170cefa883054'
+                           for arm in ('h0','h3')):
+                        pair['guard_vs_bc2'] = compare(control,pair)
+                        print('交互保护相对原实验二 H3 差值',pair['guard_vs_bc2']['h3']['delta'])
             for arm in ('h0','h3'):
                 print('实验二相对 637f31b 差值',arm,pair['bc2_comparison'][arm]['delta'])
         write_once(args.pair_output,pair)

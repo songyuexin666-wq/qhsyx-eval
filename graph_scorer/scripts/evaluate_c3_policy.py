@@ -30,7 +30,7 @@ SKILL_STATE_WIDTH = 26
 
 def bind_frozen_ids(spec, dataset, rows):
     """Replay only the reset identity. NSR orders contexts by episode-scoped hashes."""
-    if not spec['kwargs'].get('nsr_enabled'):
+    if not spec.get('kwargs',{}).get('nsr_enabled'):
         return
     import re
     root = Path(dataset).resolve()
@@ -91,6 +91,28 @@ def interaction_stages(policy_out, skills, valid, selected):
         if field('rerank_fallback'):
             stages['fallback'] = ['decisions']
     return stages
+
+
+def rerank_trace(policy_out, skills):
+    """Keep only matched, valid forecasts and their first-step penalties."""
+    from graph_scorer.c3.planning.feasibility_contract import SKILLS
+    def field(key):
+        return np.asarray(policy_out['log/nsr_'+key])[0]
+    if 'log/nsr_rerank_valid' not in policy_out:
+        return []
+    rows = []
+    for i in np.flatnonzero(field('rerank_valid')):
+        slot = int(field('rerank_slots')[i])
+        forecast = float(field('rerank_forecast')[i])
+        value = float(field('rerank_value')[i])
+        row = dict(slot=slot, skills=[SKILLS[int(k)] if 0<=k<len(SKILLS) else None for k in skills[slot]],
+                   forecast=forecast, value=value, penalty=value-forecast)
+        for key in ('current_rule_prob','decision_probability','kappa'):
+            if 'log/nsr_'+key in policy_out:
+                x = float(field(key)[slot])
+                row[key] = x if np.isfinite(x) else None
+        rows.append(row)
+    return rows
 
 
 def observed_candidate_audit(observation):
@@ -219,6 +241,10 @@ def evaluate(args):
                 or json.loads(Path(args.nsr_experiment).read_text())['scope']!='dev_engineering_smoke'):
             raise ValueError('C2 sweep requires separate unsealed Dev data and a greedy NSR actor')
         overrides.update(plan_horizon=dev,rerank_enabled=dev>0,plan_tau=args.dev_plan_tau)
+        if getattr(args,'dev_final_risk',None):
+            if not dev:
+                raise ValueError('final risk requires positive horizon')
+            overrides['final_risk_mode']=args.dev_final_risk
         if args.dev_plan_risk_weight is not None:
             overrides['plan_risk_weight']=args.dev_plan_risk_weight
         if args.dev_failure_gain is not None:
@@ -364,6 +390,8 @@ def evaluate(args):
                     if agent is not None and args.action_selection == 'greedy':
                         stages = interaction_stages(policy_out,skills,np.asarray(observation[mask_key],bool),slot)
                         candidate_audit['interaction_stages'] = stages
+                        if dev:
+                            candidate_audit['rerank'] = rerank_trace(policy_out,skills)
                         for stage, items in stages.items():
                             stage_counts.setdefault(stage,Counter()).update(items)
                 ranking = None
@@ -516,6 +544,7 @@ def main():
     parser.add_argument('--dev-plan-horizon', type=int, choices=(0,1,3,5))
     parser.add_argument('--dev-plan-tau', type=float, default=.5)
     parser.add_argument('--dev-plan-risk-weight', type=float, default=None)
+    parser.add_argument('--dev-final-risk', choices=('log','bounded'))
     parser.add_argument('--dev-failure-gain', type=float)
     parser.add_argument('--dev-lambda-res', type=float)
     parser.add_argument('--run', type=Path, help='required for actor evaluation')
@@ -552,7 +581,7 @@ def main():
     if (min(args.episodes, args.max_segments, args.worker_timeout) < 1
             or min(args.start_index, args.worker_gpu_offset) < 0):
         parser.error('episodes, max-segments and worker-timeout must be positive')
-    if args.dev_plan_horizon is None and (args.dev_plan_tau!=.5 or args.dev_plan_risk_weight is not None
+    if args.dev_plan_horizon is None and (args.dev_final_risk or args.dev_plan_tau!=.5 or args.dev_plan_risk_weight is not None
             or args.dev_lambda_res is not None or args.dev_failure_gain is not None):
         parser.error('Dev tuning requires --dev-plan-horizon')
     evaluate(args)

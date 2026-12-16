@@ -39,9 +39,12 @@ def verify_reference(directory, train, frozen, eval_spec, cups):
     args = training_args(manifest['command'])
     if manifest['git_sha'] != REFERENCE or any(args.count(flag) != 1 for flag in REMOVED):
         raise ValueError('原实验版本或回执监督开关不符')
-    if [arg for arg in args if arg not in REMOVED] != training_args(train.command):
-        raise ValueError('实验二除两项 BC 开关外还改变了训练命令，请核对原始 run_manifest.json')
-    print('实验二核对通过，复用原教师和 Dev，仅关闭联合回执 BC 和局部辅助 BC', flush=True)
+    expected = [arg for arg in args if arg not in REMOVED]
+    if train.request.full_config.name == 'c2_dev_bc2_guarded.json':
+        expected.insert(expected.index('--nsr-recover-uncertain'),'--teacher-bc-guarded')
+    if expected != training_args(train.command):
+        raise ValueError('实验二除指定 BC 开关外还改变了训练命令，请核对原始 run_manifest.json')
+    print('实验二核对通过，复用原教师和 Dev，训练配置',train.request.full_config.name,flush=True)
     return reference
 
 
@@ -50,7 +53,7 @@ def compare(reference, current):
         return [(r['scene_id'], r['variant_id'], r['episode_seed'], r['initial_observation_sha256'])
                 for r in pair['pairs']]
     if len(current['pairs']) != 10 or identities(reference) != identities(current):
-        raise ValueError('与 637f31b 的逐回合场景、任务、种子或初态不匹配')
+        raise ValueError('与对照组的逐回合场景、任务、种子或初态不匹配')
     result = dict(reference=reference['h3']['train'], experiment=current['h3']['train'])
     for arm in ('h0', 'h3'):
         old, new = reference[arm], current[arm]

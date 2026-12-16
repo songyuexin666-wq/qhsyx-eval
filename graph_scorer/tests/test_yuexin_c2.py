@@ -173,8 +173,8 @@ def test_imagination_true_mask_violation_still_fails(slot,sampled):
         validate_training_metrics(metrics)
 
 
-@pytest.mark.parametrize('recovery,receipts', [(True,True),(False,True),(True,False)])
-def test_c2_joint_update_and_policy(tmp_path, recovery, receipts):
+@pytest.mark.parametrize('recovery,receipts,guarded', [(True,True,False),(False,True,False),(True,False,False),(True,False,True)])
+def test_c2_joint_update_and_policy(tmp_path, recovery, receipts, guarded):
     import elements
     from test_nsr_kb_learner import observations, KB_MODEL_SCHEMA
     from test_semantic_set_agent import spaces
@@ -194,6 +194,7 @@ def test_c2_joint_update_and_policy(tmp_path, recovery, receipts):
     if recovery:
         cfg.update(teacher_bc_partial=receipts,teacher_bc_filter_warmup_updates=1,
                    teacher_bc_interaction_weight=4.,plan_score_mode='geo',imag_fallback_topk=8)
+    cfg.update(teacher_bc_guarded=guarded,final_risk_mode='bounded' if guarded else 'log')
     agent=SemanticSetAgent(spaces(obs,2),{'plan':elements.Space(np.int32,(),0,5)},elements.Config(cfg))
     before=np.asarray(agent.params['dec/nodeprojection/kernel']).copy()
     data=dict(obs,**targets,plan=np.zeros((1,3),np.int32),teacher_mask=np.ones((1,3),bool),
@@ -210,7 +211,7 @@ def test_c2_joint_update_and_policy(tmp_path, recovery, receipts):
             assert np.isfinite([float(v) for v in metrics.values()]).all()
     assert scales[0]>scales[1]>scales[2]==0
     if recovery:
-        if receipts:
+        if receipts or guarded:
             assert metrics['bc/confirmed_interactions'] == 1
         else:
             assert 'bc/confirmed_interactions' not in metrics and 'bc/partial_rows' not in metrics
@@ -342,3 +343,48 @@ def test_teacher_success_requires_same_execution_receipt(tmp_path):
         validate_receipt(rows, 0, 'e', 'other', tmp_path)
     with pytest.raises(ValueError, match='receipt'):
         validate_receipt(dict(rows, nsr_execution_label=[0.]), 0, 'e', 'p', tmp_path)
+
+
+@pytest.mark.parametrize('warmup',[True,False])
+def test_guarded_teacher_filters_failed_interactions_and_preserves_nav(warmup):
+    obs = {k:jnp.repeat(jnp.asarray(v),4,axis=0) for k,v in nav().items()}
+    obs.update(nsr_execution_mask=jnp.array([1,1,0,1],bool),
+               nsr_execution_label=jnp.array([1,0,0,0],jnp.float32))
+    logits = jnp.zeros((4,7)).at[:,1].set(1.)
+    values = jnp.ones_like(logits).at[0,4].set(0.)
+    keep, _, stats = semantic_bc_policy(logits,values,obs,jnp.array([4,4,4,0]),jnp.ones(4,bool),
+        True,0.,True,guard_interactions=True,filter_active=not warmup)
+    np.testing.assert_array_equal(keep,[1,0,1,1])
+    assert stats['bc/receipt_rejected']==1
+    assert stats['bc/receipt_rescued']==int(not warmup)
+    assert stats['bc/unknown_interactions_kept']==stats['bc/failed_navigation_kept']==1
+
+
+def test_guarded_teacher_group_does_not_reward_wrong_executor_or_target():
+    obs=nav()
+    obs['nsr_candidate_skill'][0,:4]=[[5,0,3],[5,3,3],[5,4,3],[3,5,3]]
+    obs.update(nsr_execution_mask=np.array([True]),nsr_execution_label=np.array([1.]))
+    logits=jnp.zeros((1,7))
+    _, dist, stats=semantic_bc_policy(logits,logits,obs,jnp.array([4]),jnp.array([True]),
+                                      True,0.,True,guard_interactions=True)
+    assert dist[0,0]>0 and dist[0,4]>=.8
+    np.testing.assert_allclose(dist.sum(),1.)
+    np.testing.assert_allclose(stats['bc/semantic_mass_sum'],2/6)
+    np.testing.assert_array_equal(dist[0,jnp.array([1,2,3,5,6])],0.)
+
+
+def test_bounded_risk_preserves_zero_and_only_changes_final_penalty():
+    from evaluate_c3_policy import rerank_trace
+    slots=jnp.array([[1,0,2]])
+    scores={'execution_probability':jnp.array([[1.,.01,0.]])}
+    forecast=jnp.array([[.5,0.,.9]])
+    old=risk_adjusted_return(forecast,slots,scores,.25)
+    new=risk_adjusted_return(forecast,slots,scores,.25,'bounded')
+    assert old.argmax()==1 and new.argmax()==0
+    assert old[0,2]==new[0,2] and new[0,2]<-10
+    assert old[0,1]==new[0,1]==0
+    trace=rerank_trace({'log/nsr_rerank_slots':slots,'log/nsr_rerank_forecast':forecast,
+        'log/nsr_rerank_valid':np.array([[1,1,0]],bool),'log/nsr_rerank_value':new,
+        'log/nsr_decision_probability':scores['execution_probability']},np.array([[0],[5],[7]]))
+    assert [r['slot'] for r in trace]==[1,0] and trace[0]['skills']==['PICK']
+    assert trace[0]['penalty']==pytest.approx(-.2475) and trace[1]['penalty']==0

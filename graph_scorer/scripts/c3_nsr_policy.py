@@ -128,10 +128,18 @@ def threshold_templates(pool, result, obs, tau, *, recover=False,
                  max_gate=jnp.max(jnp.where(supported, score, 0.), -1)))
 
 
-def risk_adjusted_return(returns, slots, scores, risk_weight):
+def risk_adjusted_return(returns, slots, scores, risk_weight, mode='log'):
     """Include first-step execution risk once in J, independent of future discounts."""
+    if mode not in ('log','bounded'):
+        raise ValueError('unknown final risk mode')
     if 'execution_probability' not in scores or risk_weight==0:
         return returns
     prob=jnp.take_along_axis(scores['execution_probability'],slots,-1)
+    # Both penalties have the same slope at p=1. Keep zero-probability
+    # penalties and nonfinite values unchanged for the existing validity gate.
+    if mode == 'bounded':
+        penalty = jnp.where(prob > 0, risk_weight*(jnp.clip(prob,0.,1.)-1.),
+                            jnp.log(jnp.clip(prob,1e-8,1.)))
+        return returns + penalty
     strength = jnp.where(prob > 0,risk_weight,1.)
     return returns + strength*jnp.log(jnp.clip(prob,1e-8,1.))

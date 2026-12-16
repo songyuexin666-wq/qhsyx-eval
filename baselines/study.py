@@ -53,7 +53,7 @@ def full_options(path, arm=None):
     controls.update(imag_fallback_topk='--imag-fallback-topk',opt_warmup='--opt-warmup',
                     filter_warmup='--teacher-bc-filter-warmup-updates',
                     interaction_weight='--teacher-bc-interaction-weight')
-    switches = {'recover_uncertain', 'receipt_bc', 'partial_bc'}
+    switches = {'recover_uncertain', 'receipt_bc', 'partial_bc','guard_interactions'}
     if any(type(config.get(k, False)) is not bool for k in switches):
         raise ValueError('NSR recovery and BC receipt options must be boolean')
     if config.get('plan_score_mode','conjunction') not in ('geo','conjunction') or (
@@ -76,6 +76,10 @@ def full_options(path, arm=None):
     for k in ('plan_score_mode','compute_dtype'):
         if k in config:
             args.extend(['--'+k.replace('_','-'),config[k]])
+    if config.get('guard_interactions'):
+        if not config['kb'] or not config['filter_bc'] or config.get('receipt_bc') or config.get('partial_bc'):
+            raise ValueError('guarded interaction BC requires KB and value filtering only')
+        args.append('--teacher-bc-guarded')
     if config.get('partial_bc') and not config.get('receipt_bc'):
         raise ValueError('partial supervision requires receipt-aware BC')
     if config.get('recover_uncertain'):

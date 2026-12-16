@@ -1298,6 +1298,7 @@ def train(args):
             teacher_bc_receipts=getattr(args,'teacher_bc_receipts',False),
             teacher_bc_filter_margin=args.teacher_bc_filter_margin,
             teacher_bc_filter_warmup_updates=getattr(args,'teacher_bc_filter_warmup_updates',0),
+            teacher_bc_guarded=getattr(args,'teacher_bc_guarded',False),
             teacher_bc_partial=getattr(args,'teacher_bc_partial',False))
         for key,default in (('graph_decoder_rank',0),('plan_tau',.5),('plan_risk_weight',1.),('failure_gain',0.),
                             ('teacher_bc_interaction_weight',1.),('plan_score_mode','conjunction'),
@@ -1469,6 +1470,7 @@ def train(args):
             filter_policy='Q_teacher >= Q_actor_argmax - margin after warmup, subject to receipts',
             filter_warmup_updates=getattr(args,'teacher_bc_filter_warmup_updates',0),
             interaction_weight=getattr(args,'teacher_bc_interaction_weight',1.),
+            guarded_interactions=getattr(args,'teacher_bc_guarded',False),
             receipt_gate=getattr(args,'teacher_bc_receipts',False),
             partial_bc=getattr(args,'teacher_bc_partial',False),
             denominator='valid aligned nonterminal teacher rows after optional Q filter')
@@ -1921,6 +1923,7 @@ def argument_parser():
     p.add_argument('--graph-decoder-rank',type=int,default=0)
     p.add_argument('--nsr-recover-uncertain', action='store_true')
     p.add_argument('--teacher-bc-receipts', action='store_true')
+    p.add_argument('--teacher-bc-guarded', action='store_true')
     p.add_argument('--teacher-bc-partial', action='store_true')
     p.add_argument('--plan-tau',type=float,default=.5)
     p.add_argument('--plan-score-mode',choices=('geo','conjunction'),default='conjunction')
