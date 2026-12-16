@@ -371,6 +371,8 @@ def evaluate(args):
                     from profile_c3_latency_and_menu import synchronize_tree
                     synchronize_tree((carry,action,policy_out))
                 policy_ms=(time.perf_counter()-decision_start)*1000
+                if agent is not None and np.any(policy_out.get('log/invalid_execution_probability', False)):
+                    raise FloatingPointError('invalid execution probability on a legal candidate')
                 if agent is not None and any(bool(np.asarray(policy_out.get(key, False)).any())
                         for key in ('log/empty_candidates', 'log/unresolved_semantic_tie')):
                     raise ValueError('semantic policy has no unique valid physical selection')

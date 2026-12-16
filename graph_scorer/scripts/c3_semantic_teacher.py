@@ -159,6 +159,9 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
         selected = jnp.any(chosen_skill == i, -1)
         audit['bc/'+name+'_count'] = (requested & aligned & selected).sum().astype(jnp.float32)
         audit['bc/'+name+'_kept'] = (keep & selected).sum().astype(jnp.float32)
+        if guard_interactions:
+            # Count sampled training rows, not unique demonstrations or robot successes.
+            audit['bc/'+name+'_confirmed'] = (keep & selected & confirmed).sum().astype(jnp.float32)
     audit['bc/receipt_rescued'] = (keep & ~before_receipts).sum().astype(jnp.float32)
     audit['bc/receipt_rejected'] = (before_receipts & ~keep).sum().astype(jnp.float32)
     nav=jnp.any((chosen_skill==0)|(chosen_skill==1)|(chosen_skill==9),-1) & ~jnp.any(

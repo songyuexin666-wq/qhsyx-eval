@@ -3,6 +3,8 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import shutil
+import sys
+import os
 from types import SimpleNamespace
 import numpy as np
 import pytest
@@ -64,9 +66,9 @@ def test_teacher_owned_checkpoint_survives_source_retention(audit_case, damage):
         result = finalize(*args, **kw)['independence']
         assert result['status'] == 'verified'
         assert result['coverage']['source_runs'] == 2
-        assert str(teacher / 'checkpoint_snapshot/record.json') in result['evidence']
-        assert str(Path(record['path']) / 'agent.pkl') in result['evidence']
-        assert str(Path(record['config_path'])) in result['evidence']
+        assert str((teacher / 'checkpoint_snapshot/record.json').resolve()) in result['evidence']
+        assert str((Path(record['path']) / 'agent.pkl').resolve()) in result['evidence']
+        assert str(Path(record['config_path']).resolve()) in result['evidence']
         # The pinned generator's training pool still participates in C5.
         info = json.loads((generator / 'integration.json').read_text())
         info['worker_spec'] = json.loads(hs.read_text())
@@ -209,7 +211,9 @@ def test_cpu_fixture_reset_and_transition_reach_trainer_replay_callback(tmp_path
     worker_spec = dict(qualification='contract_test_only',
         factory='c3_dreamerv3_contract_fixture:make_env',
         kwargs=dict(output=str(tmp_path / 'runtime'), candidate_abi='semantic_v2'))
-    worker = runner.WorkerEnv('/home/aslam/c3/bin/c3-habitat-python', worker_spec, timeout=45, threads=1)
+    default = Path('/home/aslam/c3/bin/c3-habitat-python')
+    python = os.environ.get('WORKER_PYTHON',str(default) if default.is_file() else sys.executable)
+    worker = runner.WorkerEnv(python, worker_spec, timeout=45, threads=1)
     replay = embodied.Replay(length=2, capacity=4, chunksize=2,
         directory=str(tmp_path / 'replay'), save_wait=True)
     try:
@@ -315,7 +319,7 @@ def test_audit_scans_replay_once_for_many_frozen_episodes(audit_case, monkeypatc
     loads=[]
     original=np.load
     def load(path,*args,**kw):
-        if Path(path).parent==replay:loads.append(str(path))
+        if Path(path).resolve().parent==replay.resolve():loads.append(str(path))
         return original(path,*args,**kw)
     monkeypatch.setattr(audit.np,'load',load)
     result=finalize(dataset,ts,1,[replay],holdout_spec=hs,source_runs=[run],teacher_datasets=[])

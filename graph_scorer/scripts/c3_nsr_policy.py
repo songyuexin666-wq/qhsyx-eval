@@ -135,6 +135,8 @@ def risk_adjusted_return(returns, slots, scores, risk_weight, mode='log'):
     if 'execution_probability' not in scores or risk_weight==0:
         return returns
     prob=jnp.take_along_axis(scores['execution_probability'],slots,-1)
+    # Clipping before validation would turn +inf into perfectly safe execution.
+    prob = jnp.where(jnp.isfinite(prob) & (prob >= 0.) & (prob <= 1.), prob, jnp.nan)
     # Both penalties have the same slope at p=1. Keep zero-probability
     # penalties and nonfinite values unchanged for the existing validity gate.
     if mode == 'bounded':

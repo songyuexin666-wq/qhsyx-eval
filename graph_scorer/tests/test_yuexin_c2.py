@@ -366,6 +366,8 @@ def test_guarded_teacher_filters_failed_interactions_and_preserves_nav(warmup):
     assert stats['bc/receipt_rejected']==1
     assert stats['bc/receipt_rescued']==int(not warmup)
     assert stats['bc/unknown_interactions_kept']==stats['bc/failed_navigation_kept']==1
+    assert stats['bc/pick_kept']==2 and stats['bc/pick_confirmed']==1
+    assert stats['bc/open_confirmed']==0
 
 
 def test_guarded_teacher_group_does_not_reward_wrong_executor_or_target():
@@ -396,3 +398,11 @@ def test_bounded_risk_preserves_zero_and_only_changes_final_penalty():
         'log/nsr_decision_probability':scores['execution_probability']},np.array([[0],[5],[7]]))
     assert [r['slot'] for r in trace]==[1,0] and trace[0]['skills']==['PICK']
     assert trace[0]['penalty']==pytest.approx(-.2475) and trace[1]['penalty']==0
+
+
+@pytest.mark.parametrize('mode',['bounded','log'])
+def test_bad_execution_probability_cannot_win_rerank(mode):
+    scores={'execution_probability':jnp.array([[jnp.inf,-jnp.inf,jnp.nan,-.01,1.1,0.,1.]])}
+    values=risk_adjusted_return(jnp.ones((1,7)),jnp.arange(7)[None],scores,.25,mode)
+    np.testing.assert_array_equal(jnp.isfinite(values),[[False]*5+[True,True]])
+    assert values[0,5]<0 and values[0,6]==1

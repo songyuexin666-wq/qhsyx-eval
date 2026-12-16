@@ -8,7 +8,7 @@ import sys
 
 from bc2_dev import FROZEN
 from c2_ready import check_dev, decision_budget, final_agent, summarize
-from formal_protocol import file_sha256
+from formal_protocol import file_sha256, verified_file
 from policy_adapter import ExperimentRequest, build_plan, DEFAULT_WORKER_PYTHON
 from run_yuexin_experiment import repo_root, run
 from study import read, write_once
@@ -73,9 +73,10 @@ def validate_arm(report, pair, mode):
 
 
 def risk(source, output):
-    if output.exists():
-        print('已有复评结果',output)
-        return
+    cached = read(output) if output.exists() else None
+    source_digest = file_sha256(source)
+    if cached is not None and cached.get('source_sha256')!=source_digest:
+        raise ValueError('现有风险复评与输入配对报告不符')
     pair = read(source)
     h3 = pair['h3']
     spec = Path(os.environ['DEV_EVAL_SPEC']).resolve()
@@ -95,11 +96,14 @@ def risk(source, output):
         worker_spec=Path(os.environ['DEV_TRAIN_SPEC']),learner_python=Path(sys.executable),
         worker_python=Path(os.environ.get('WORKER_PYTHON',DEFAULT_WORKER_PYTHON)),
         eval_spec=spec,holdout=data,checkpoint=checkpoint,checkpoint_sha256=h3['checkpoint_agent_sha256'])
-    result = dict(source=str(source),checkpoint_agent_sha256=req.checkpoint_sha256,scope='dev_smoke')
+    result = dict(source=str(source),source_sha256=source_digest,
+                  checkpoint_agent_sha256=req.checkpoint_sha256,scope='dev_smoke')
     arms = {}
     for mode in ('log','bounded'):
         plan = build_plan(req,repo_root())
-        if mode=='log' and h3['eval_sha']==plan.git_sha:
+        if cached is not None:
+            directory = Path(cached[mode]['evaluation'])
+        elif mode=='log' and h3['eval_sha']==plan.git_sha:
             directory = Path(h3['evaluation'])
         else:
             if mode=='bounded':
@@ -108,7 +112,14 @@ def risk(source, output):
             print('仅评估 H3',mode,directory,flush=True)
             if run(plan):
                 raise SystemExit('风险复评失败')
+        receipt = read(directory/'evaluation_receipt.json')
+        verified_file(directory/'run_manifest.json',receipt['manifest_sha256'])
+        digest = verified_file(directory/'evaluation/report.json',receipt['report_sha256'])
+        if mode=='log' and h3['eval_sha']==plan.git_sha and digest!=h3.get('report_sha256',digest):
+            raise ValueError('H3 原始报告已改变')
         report = read(directory/'evaluation/report.json')
+        if report['code_commit']!=plan.git_sha:
+            raise ValueError('风险复评代码版本不符')
         protocol = validate_arm(report,pair,mode)
         if mode=='log':
             baseline = protocol
@@ -119,11 +130,14 @@ def risk(source, output):
         for row in arms[mode]:
             for stage,items in row['interaction_stages'].items():
                 counts.setdefault(stage,Counter()).update(items)
-        result[mode] = dict(evaluation=str(directory),interactions=counts,**summarize(report,cups))
+        result[mode] = dict(evaluation=str(directory),report_sha256=digest,interactions=counts,**summarize(report,cups))
     result['changes'] = [dict(index=i,scene=a['scene_id'],task=a['variant_id'],
         before=a['task_complete'],after=b['task_complete'],collision_delta=b['collision_count']-a['collision_count'],
         return_delta=b['return_']-a['return_']) for i,(a,b) in enumerate(zip(arms['log'],arms['bounded']),1)]
-    write_once(output,result)
+    if cached is None:
+        write_once(output,result)
+    elif cached!=result:
+        raise ValueError('已有风险复评与重新计算的结果不符')
     print(json.dumps(result,ensure_ascii=False,indent=2))
 
 

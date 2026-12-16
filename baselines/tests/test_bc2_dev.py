@@ -106,16 +106,27 @@ def test_fixed_risk_recheck_rejects_unpaired_starts(tmp_path,monkeypatch):
     write_once(source,pair)
     (tmp_path/'evaluation').mkdir()
     write_once(tmp_path/'evaluation/report.json',report)
+    def receipt(directory):
+        write_once(directory/'run_manifest.json',dict(method='lift_nsr'))
+        write_once(directory/'evaluation_receipt.json',dict(
+            manifest_sha256=file_sha256(directory/'run_manifest.json'),
+            report_sha256=file_sha256(directory/'evaluation/report.json')))
+    receipt(tmp_path)
     def run(plan):
         assert plan.command[-2:]==('--dev-final-risk','bounded')
         assert plan.request.stage=='eval' and plan.request.checkpoint==agent
         report['evaluation_config']['dev_settings']['final_risk_mode']='bounded'
         (plan.run_dir/'evaluation').mkdir(parents=True)
         write_once(plan.run_dir/'evaluation/report.json',report)
+        receipt(plan.run_dir)
         return 0
     monkeypatch.setattr(review,'run',run)
     review.risk(source,tmp_path/'result.json')
     assert len(read(tmp_path/'result.json')['changes'])==10
+    review.risk(source,tmp_path/'result.json')
+    source.write_text(source.read_text()+' ')
+    with pytest.raises(ValueError,match='输入配对'):
+        review.risk(source,tmp_path/'result.json')
     report['episodes'][0]['episode_seed']=42
     with pytest.raises(ValueError,match='初态'):
         review.validate_arm(report,read(source),'bounded')

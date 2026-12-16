@@ -12,7 +12,7 @@ bash baselines/run_d1_dev.sh check
 bash baselines/run_d1_dev.sh run
 ```
 
-在相同环境的另一个终端执行 `bash baselines/run_d1_dev.sh monitor`。仅跑一个模型时设置 `D1_METHOD=lift_nsr` 或 `D1_METHOD=dreamerv3_graph`。同版本、种子、步数和标签下的 run 复用完整训练和已完成评估。训练中止后保留原目录，改用新的 D1_TAG 从零开始。评估中止后沿用原标签补评。长训未完成时不要更换代码。
+在相同环境的另一个终端执行 `bash baselines/run_d1_dev.sh monitor`。运行期间可使用 `D1_WATCH_SECONDS=60 bash baselines/run_d1_dev.sh monitor` 在单个会话中每分钟查看一次，工作锁释放后自动退出。仅跑一个模型时设置 `D1_METHOD=lift_nsr` 或 `D1_METHOD=dreamerv3_graph`。同版本、种子、步数和标签下的 run 复用完整训练和已完成评估。训练中止后保留原目录，改用新的 D1_TAG 从零开始。评估中止后沿用原标签补评。长训未完成时不要更换代码。
 
 ## 训练预算
 
@@ -32,6 +32,14 @@ comparison.json 比较完整模型 H3 与无教师的历史 M1 DreamerV3-Graph�
 若有可校验的旧 LIFT v1 Dev 结果，设置 D1_V1_EVAL 为评估运行目录，D1_V1_SHA256 为独立确认的模型摘要。需有 lift_v1 训练和评估清单、评估回执、最终模型与报告。再次运行 run 会复用已完成阶段并另存 comparison_with_v1.json。没有可核验来源时保持缺项。
 
 H3 仍反复否决交互时可执行 `bash baselines/run_d1_dev.sh bounded`。复用同一检查点和原始 H3，仅改变最终正概率的风险扣分。risk.json 单独列出收益和碰撞变化。该复评不参与自动选优。
+
+## 如何核对本次结果
+
+- `training.path` 只表示训练已创建。进程成功退出且最终检查点、步数、更新日志、训练配置和设备通过核验后，入口才会写出 `training.complete.json`。复用时重新计算文件摘要。已有目录缺少完成回执时先核对运行状态和日志，不能把中途检查点直接改名作为最终模型。
+- `comparison.json` 的 `matched_update_budget` 会标明两个模型是否都达到预计更新数。若为 false，请同时报告实际更新数与回放就绪时间，不宜解释为等更新预算的提升。
+- `summary.json` 中的 `monitor.confirmed_by_skill` 统计 BC 权重大于零时保留下来的成功联合回执行。重采样会重复计入，一行可能包含多个技能。请结合教师预检中按原始轨迹统计的技能覆盖、`active_interaction_accuracy` 和真实执行结果判读。
+- `future.ranking.mixed` 是同时存在交互、非交互有效推演的决策次数。仅当最优交互扣分前严格胜出、扣分后严格落后时，才累加 `strict_reversal_to_noninteraction`。同一次决策只计一次。并列和回退单列。`reversal_with_zero_probability` 表示当时所有预测领先的交互都被赋予零执行概率。这种情况应优先复核规则和输入。改用 bounded 仍保留零概率惩罚。
+- H3 的动作日志、评估回执和报告参与校验。复用时出现摘要冲突，请保留原始目录核对，避免手工覆盖旧报告。旧版运行不自动升级为本版实验。
 
 ## 冻结之后
 

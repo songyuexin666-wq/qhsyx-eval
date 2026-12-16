@@ -64,6 +64,7 @@ def test_d1_eval_resume_and_compare(tmp_path,monkeypatch):
     agent=tmp_path/'train/ckpt/id/agent.pkl'
     agent.parent.mkdir(parents=True)
     agent.write_bytes(b'checkpoint')
+    (tmp_path/'spec').write_text('{}')
     expected=[(str(i%5),'cup' if i==0 else None,i) for i in range(10)]
     calls=[]
     def fake(ev):
@@ -72,22 +73,24 @@ def test_d1_eval_resume_and_compare(tmp_path,monkeypatch):
         (directory/'evaluation').mkdir(parents=True)
         h=req.dev_horizon
         calls.append(h)
-        config=dict(max_segments=64)
+        config=dict(max_segments=64,method='actor',action_selection='greedy',
+                    worker_spec_sha256=d.file_sha256(tmp_path/'spec'))
         if h is not None: config.update(dev_settings=dict(plan_horizon=h,rerank_enabled=bool(h),plan_tau=.5))
         rows=[dict(index=i,scene_id=s,variant_id=v,episode_seed=i,initial_observation_sha256=str(i),
                    task_complete=bool(h),return_=1.,collision_count=2,steps=1,coverage_fraction=.9,
                    stage_latency=[dict(policy_ms=15,includes_lazy_compile=False)]) for s,v,i in expected]
         report=dict(evaluation_config=config,episodes=rows,episode_count=10,policy_platform='cuda',
                     action_selection='greedy',discount_gamma=.997,frozen_sha256=d.FROZEN,
-                    checkpoint_agent_sha256=d.file_sha256(agent),code_commit=ev.git_sha)
+                    checkpoint_agent_sha256=d.file_sha256(agent),code_commit=ev.git_sha,checkpoint_id='id')
         path=directory/'evaluation/report.json'
         d.write_once(path,report)
-        d.write_once(directory/'run_manifest.json',ev.manifest())
-        d.write_once(directory/'evaluation_receipt.json',dict(report_sha256=d.file_sha256(path),
-            manifest_sha256=d.file_sha256(directory/'run_manifest.json')))
+        d.write_once(directory/'run_manifest.json',dict(ev.manifest(),manifest_sha256=ev.manifest_sha256()))
+        receipt=dict(report_sha256=d.file_sha256(path),manifest_sha256=d.file_sha256(directory/'run_manifest.json'))
         if h==3:
             trace=dict(plan_slot=1,candidate_audit=dict(interaction_stages=dict(fallback=['decisions'])))
             (directory/'evaluation/actions.jsonl').write_text(''.join(json.dumps(dict(trace,index=i,decision_step=1))+'\n' for i in range(10)))
+            receipt['actions_sha256']=d.file_sha256(directory/'evaluation/actions.jsonl')
+        d.write_once(directory/'evaluation_receipt.json',receipt)
         return 0
     monkeypatch.setattr(d,'run',fake)
     results={}
@@ -98,6 +101,11 @@ def test_d1_eval_resume_and_compare(tmp_path,monkeypatch):
         plan=d.train_plan(req,root,budget)
         for h in ([3,0,3] if name==d.FULL else [None]):
             results[h]=d.evaluate(plan,agent,tmp_path/'spec','cup',expected,h,tmp_path)
+        if name==d.FULL:
+            path=Path(results[3][0]['evaluation'])/'evaluation/actions.jsonl'
+            path.write_text(path.read_text()+' ')
+            with pytest.raises(ValueError,match='SHA-256'):
+                d.evaluate(plan,agent,tmp_path/'spec','cup',expected,3,tmp_path)
     assert calls==[3,0,None]
     pair=d.paired_report({h:results[h] for h in [3,0]})
     assert pair['h3_only']==10
@@ -181,3 +189,74 @@ def test_m4_speed_thresholds(tmp_path):
     result=decoder(dirs)
     assert result['update_throughput_gain_at_least_40pct'] and result['end_to_end_throughput_gain_at_least_40pct']
     assert result['wall_time_reduction']==pytest.approx(4/14)
+
+
+def test_d1_training_integrity_and_async_first_row(tmp_path):
+    budget=d.schedule(10000)
+    req=d.ExperimentRequest(method=d.GRAPH,steps=10000,output_root=tmp_path)
+    plan=d.train_plan(req,d.repo_root(),budget)
+    root=plan.run_dir
+    agent=root/'ckpt/id/agent.pkl'
+    agent.parent.mkdir(parents=True)
+    agent.write_bytes(b'weights')
+    (agent.parent/'done').touch()
+    (root/'ckpt/latest').write_text('id')
+    for name in ('config.yaml','integration.json'):
+        (root/name).write_text('{}')
+    d.write_once(root/'run_manifest.json',dict(plan.manifest(),manifest_sha256=plan.manifest_sha256()))
+    result=dict(trained=True,steps=10000,new_steps=10000,updates=280,new_updates=280,eligible_env_steps=8977,
+        train_ratio=8,batch_steps=256,num_envs=2,worker_steps=[5000]*2,learner_devices=[dict(platform='gpu')],
+        qualification='habitat_observed_exploration',gnn_parameter_update_l2=.03,max_imag_invalid_action_rate=0,
+        teacher_bc=dict(enabled=False,sampling_enabled=False,scale=0))
+    d.write_once(root/'result.json',result)
+    status=dict(reason='final',step=10000,updates=280,checkpoint='id')
+    d.write_once(root/'checkpoint_status.json',status)
+    metrics=root/'training_metrics.jsonl'
+    metrics.write_text(''.join(json.dumps(dict(step=1023+i*32,updates=i,
+        **({'loss/policy':.01,'imag/invalid_action_rate':0} if i>1 else {})))+'\n' for i in range(1,281)))
+    retry=d.replace(plan,run_dir=root.with_name('retry'),run_id='retry',
+        command=tuple(x.replace(str(root),str(root.with_name('retry'))) for x in plan.command))
+    assert d.trained(retry,root,budget)==agent
+    seal=tmp_path/'training.complete.json'
+    d.checked_output(seal,d.training_receipt(root,agent))
+    agent.write_bytes(b'different')
+    with pytest.raises(ValueError,match='不一致'):
+        d.checked_output(seal,d.training_receipt(root,agent))
+    (root/'checkpoint_status.json').write_text(json.dumps(dict(status,reason='periodic')))
+    with pytest.raises(ValueError,match='检查点'):
+        d.trained(plan,root,budget)
+    (root/'checkpoint_status.json').write_text(json.dumps(status))
+    metrics.write_text(metrics.read_text()+'{')
+    with pytest.raises(ValueError,match='截断'):
+        d.trained(plan,root,budget)
+    (root/'result.json').write_text(json.dumps(dict(result,updates=20,new_updates=20)))
+    with pytest.raises(ValueError,match='训练更新'):
+        d.trained(plan,root,budget)
+
+
+def test_ranking_reversal_ties_and_missing_probability():
+    nav=dict(slot=0,skills=['HOLD'],forecast=1.,value=1.,decision_probability=1.)
+    inter=dict(slot=1,skills=['OPEN','PICK'],forecast=1.1,value=.8,decision_probability=.3)
+    counts=d.Counter()
+    d.interaction_ranking([nav,inter],nav,counts)
+    d.interaction_ranking([nav,dict(inter,forecast=1.)],nav,counts)
+    d.interaction_ranking([nav,dict(inter,value=1.)],nav,counts)
+    assert counts['mixed']==3 and counts['strict_reversal_to_noninteraction']==1
+    assert counts['forecast_tied']==counts['final_tied']==1
+    with pytest.raises(ValueError,match='概率'):
+        d.interaction_ranking([nav,dict(inter,decision_probability=None)],nav,counts)
+    with pytest.raises(ValueError,match='重排结果'):
+        d.interaction_ranking([nav,inter],inter,counts)
+
+
+def test_confirmed_coverage_before_annealing_only(tmp_path):
+    row={'loss/policy':.1,'bc/effective_scale':.4,'ent/plan':1.1,'imag/nsr_fallback_hold':0,
+        'bc/teacher_count':10,'bc/accuracy':.5,'bc/interaction_kept':2,'bc/interaction_accuracy':1,
+        'bc/confirmed_interactions':2,'bc/press_confirmed':1,'bc/open_confirmed':1}
+    rows=[row,dict(row,**{'bc/interaction_kept':6,'bc/interaction_accuracy':0}),
+          dict(row,**{'bc/effective_scale':0,'bc/pick_confirmed':1})]
+    (tmp_path/'training_metrics.jsonl').write_text(''.join(json.dumps(dict(r,step=i,updates=i))+'\n'
+        for i,r in enumerate(rows,1)))
+    stats=d.health(tmp_path)
+    assert stats['confirmed_by_skill']['pick']==0 and stats['active_interaction_accuracy']==.25
+    assert {'missing_confirmed_skill','missing_invalid_rate'}<=set(stats['warnings'])

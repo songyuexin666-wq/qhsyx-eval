@@ -333,7 +333,7 @@ def prepare_evaluation(plan):
                         req.checkpoint.parent.name, scope_for(req.suite))
 
 
-def run(plan) -> int:
+def run(plan, *, on_created=None) -> int:
     verify_run_preconditions(plan)
     session_dir = subprocess.check_output(
         ("bash", str(plan.repo_root / "Coding/start_session.sh"),
@@ -362,6 +362,8 @@ def run(plan) -> int:
         "run_dir": str(plan.run_dir),
         "manifest_sha256": manifest["manifest_sha256"],
     }
+    if on_created is not None:
+        on_created(plan.run_dir)
     append_registry(plan.request.output_root, dict(base_row, status="running"))
     try:
         prepare_evaluation(plan)
@@ -386,6 +388,9 @@ def run(plan) -> int:
         report = plan.run_dir / "evaluation/report.json"
         try:
             extra = {}
+            actions = plan.run_dir / "evaluation/actions.jsonl"
+            if actions.is_file():
+                extra["actions_sha256"] = file_sha256(actions)
             if plan.formal_binding:
                 bound = read(plan.run_dir / "suite_binding.json")
                 if read(report)["frozen_sha256"] != bound["frozen_sha256"]:

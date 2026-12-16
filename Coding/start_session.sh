@@ -10,15 +10,15 @@ usage() {
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_root=$(git -C "$script_dir" rev-parse --show-toplevel)
-timestamp=$(TZ=Asia/Shanghai date +%Y%m%d_%H%M%S)
-session_dir="$script_dir/$timestamp"
-
-if [[ -e "$session_dir" ]]; then
-  echo "会话目录已存在: $session_dir" >&2
-  exit 1
-fi
-
-mkdir "$session_dir"
+# The D1 wrapper and its first child can start within the same second.
+# Reserve the directory atomically, retrying only timestamp collisions.
+while true; do
+  timestamp=$(TZ=Asia/Shanghai date +%Y%m%d_%H%M%S)
+  session_dir="$script_dir/$timestamp"
+  if mkdir "$session_dir" 2>/dev/null; then break; fi
+  [[ -d "$session_dir" ]] || { echo "无法创建会话目录 $session_dir" >&2; exit 1; }
+  sleep 1
+done
 base_commit=$(git -C "$repo_root" rev-parse HEAD)
 branch=$(git -C "$repo_root" branch --show-current)
 started_at=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')

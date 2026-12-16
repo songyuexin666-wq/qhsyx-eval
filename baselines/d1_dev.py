@@ -8,11 +8,12 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 from bc2_dev import FROZEN
 from bc2_review import identities
 from c2_ready import check_dev, final_agent, paired_report, summarize, learning_health
-from formal_protocol import file_sha256, verified_file
+from formal_protocol import EVALUATION_GAMMA, file_sha256, verified_file
 from policy_adapter import ExperimentRequest, build_plan, DEFAULT_WORKER_PYTHON
 from run_yuexin_experiment import repo_root, run, verify_run_preconditions
 from study import read, write_once
@@ -90,23 +91,60 @@ def inputs(ref, train, data, spec, cups):
     return [(r['scene_id'],r.get('variant_id'),r['episode_seed']) for r in rows]
 
 
-def health(path,window=20):
+def checked_output(path, value):
+    """Publish a complete file exactly once, or require identical cached evidence."""
+    text = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False, encoding='utf8') as f:
+        f.write(text+'\n')
+    try:
+        os.link(f.name, path)
+    except FileExistsError:
+        if read(path) != json.loads(text):
+            raise ValueError(f'已有不一致的记录 {path}')
+    finally:
+        Path(f.name).unlink()
+
+
+def verify_plan(plan, directory):
+    # Only the run timestamp and derived paths may differ on a retry.
+    if directory.parent != plan.run_dir.parent:
+        raise ValueError('运行目录不属于当前实验')
+    cmd = tuple(x.replace(str(plan.run_dir), str(directory)) for x in plan.command)
+    expected = replace(plan,run_id=directory.name,run_dir=directory,command=cmd)
+    manifest = read(directory/'run_manifest.json')
+    for key in ('created_at','session_dir'):
+        manifest.pop(key,None)
+    if (manifest.pop('manifest_sha256',None)!=expected.manifest_sha256()
+            or manifest!=expected.manifest()):
+        raise ValueError('运行清单与请求、命令或版本不匹配')
+
+
+def health(path,window=20,*,completed=None):
     log=path/'training_metrics.jsonl'
     if not log.exists():
+        if completed is not None: raise ValueError('训练指标文件缺失')
         return {'status':'waiting'}
     rows=[]
     with log.open() as stream:
-        for line in stream:
-            if not line.endswith('\n'): break
+        for index,line in enumerate(stream,1):
+            if not line.endswith('\n'):
+                if completed is not None: raise ValueError('最终训练指标截断')
+                break
             r=json.loads(line)
+            if completed is not None and (r['updates']!=index or r['step']!=completed['steps']
+                    - completed['eligible_env_steps'] + index*32 or
+                    (index>1 and 'loss/policy' not in r)):
+                raise ValueError('训练更新记录缺失、重复或步数不符')
             if not all(math.isfinite(v) for v in r.values() if isinstance(v,(float,int))):
                 raise ValueError('训练指标包含 NaN 或 Inf')
             if 'loss/policy' in r: rows.append(r)
+    if completed is not None and (not rows or rows[-1]['updates']!=completed['updates']):
+        raise ValueError('最终更新次数与训练指标不符')
     if not rows: return {'status':'waiting'}
     tail=rows[-window:]
     def mean(part,key):
         values=[r[key] for r in part if key in r]
-        return sum(values)/len(values) if values else None
+        return sum(values)/len(values) if values and len(values)==len(part) else None
     active=[r for r in rows if r.get('bc/effective_scale',0)>0]
     counts=sum(r.get('bc/teacher_count',0) for r in active)
     stats=dict(step=rows[-1]['step'],updates=rows[-1]['updates'],window=len(tail),
@@ -118,19 +156,63 @@ def health(path,window=20):
         active_interaction_fraction=sum(r.get('bc/interaction_kept',0) for r in active)/counts if counts else None,
         confirmed=sum(r.get('bc/confirmed_interactions',0) for r in active),
         bc_scale=rows[-1].get('bc/effective_scale'))
+    skills=('press','pick','place','open','close')
+    stats['confirmed_by_skill']={k:sum(r.get(f'bc/{k}_confirmed',0) for r in active) for k in skills}
+    stats['active_interaction_accuracy']=None
+    kept=sum(r.get('bc/interaction_kept',0) for r in active)
+    if kept and all('bc/interaction_accuracy' in r and 'bc/interaction_kept' in r for r in active):
+        stats['active_interaction_accuracy']=sum(r['bc/interaction_accuracy']*r['bc/interaction_kept']
+                                                 for r in active)/kept
     warnings=[]
+    if any('imag/invalid_action_rate' not in r for r in rows): warnings.append('missing_invalid_rate')
+    if any(not stats['confirmed_by_skill'][k] for k in skills[:4]): warnings.append('missing_confirmed_skill')
+    if stats['active_interaction_accuracy'] is None: warnings.append('missing_interaction_accuracy')
+    if completed is not None and stats['bc_scale']!=0: warnings.append('incomplete_bc_annealing')
     if stats['entropy'] is None or stats['entropy']<=1: warnings.append('entropy_missing_or_low')
     if stats['fallback'] is None or stats['fallback']>.01: warnings.append('fallback_missing_or_above_1pct')
     if stats['policy_zero']: warnings.append('zero_policy_update')
     if stats['active_bc_accuracy'] is None: warnings.append('missing_bc_accuracy')
     if not stats['confirmed']: warnings.append('no_confirmed_interactions')
-    if any(r.get('imag/invalid_action_rate',0)>0 for r in rows): warnings.append('invalid_action')
+    if any(r.get('imag/invalid_action_rate',0)!=0 for r in rows): warnings.append('invalid_action')
     return dict(stats,status='review' if warnings else 'observed',warnings=warnings)
+
+
+def interaction_ranking(candidates, chosen, counts):
+    """One decision, one vote. A tie with navigation is not a strict reversal."""
+    from graph_scorer.c3.planning.feasibility_contract import INTERACTION_SKILLS
+    if len({c['slot'] for c in candidates})!=len(candidates):
+        raise ValueError('重复的重排槽位')
+    groups={True:[],False:[]}
+    for c in candidates:
+        p=c.get('decision_probability')
+        if (p is None or not 0<=p<=1 or not all(math.isfinite(c[k]) for k in ('forecast','value'))):
+            raise ValueError('重排分数或执行概率无效')
+        groups[bool(set(c['skills']).intersection(INTERACTION_SKILLS))].append(c)
+    if chosen['value']!=max(c['value'] for c in candidates):
+        raise ValueError('所选动作与 H3 重排结果不符')
+    if not groups[True] or not groups[False]:
+        counts['only_interaction' if groups[True] else 'no_interaction']+=1
+        return
+    counts['mixed']+=1
+    def gap(key):
+        return max(c[key] for c in groups[True])-max(c[key] for c in groups[False])
+    before,after=gap('forecast'),gap('value')
+    counts['forecast_strict_interaction']+=int(before>0)
+    counts['forecast_tied']+=int(before==0)
+    counts['final_tied']+=int(after==0)
+    counts['final_strict_interaction']+=int(after>0)
+    counts['interaction_selected']+=int(chosen in groups[True])
+    if before>0 and after<0:
+        counts['strict_reversal_to_noninteraction']+=1
+        best=max(c['forecast'] for c in groups[True])
+        if all(c['decision_probability']==0 for c in groups[True] if c['forecast']==best):
+            counts['reversal_with_zero_probability']+=1
 
 
 def future_audit(path, expected_steps=None):
     counts={1:Counter(),2:Counter()}
     decisions=0
+    ranking=Counter(strict_reversal_to_noninteraction=0,reversal_with_zero_probability=0)
     seen=set()
     fallback=0
     with path.open() as stream:
@@ -147,15 +229,19 @@ def future_audit(path, expected_steps=None):
             chosen=[r for r in audit.get('rerank',[]) if r['slot']==row['plan_slot']]
             if len(chosen)!=1 or [f['step'] for f in chosen[0].get('future',[])]!=[1,2]:
                 raise ValueError('所选分支缺失 H3 后续动作证据')
+            if expected_steps is not None:
+                interaction_ranking(audit['rerank'],chosen[0],ranking)
             decisions+=1
             for f in chosen[0]['future']:
+                if not all(type(f[k]) is bool for k in ('hold','nonhold_available','before_prior_prefers_nonhold')):
+                    raise ValueError('想象动作标记无效')
                 c=counts[f['step']]
                 c['nonhold']+=int(not f['hold'])
                 c['nonhold_available']+=int(f['nonhold_available'])
                 c['prior_reversal_to_hold']+=int(f['hold'] and f['before_prior_prefers_nonhold'])
     if expected_steps is not None and seen!=expected_steps:
         raise ValueError('H3 决策记录与评估回合步数不符')
-    return dict(selected_rollouts=decisions,fallback=fallback,counts={str(i):dict(c) for i,c in counts.items()})
+    return dict(selected_rollouts=decisions,fallback=fallback,ranking=dict(ranking),counts={str(i):dict(c) for i,c in counts.items()})
 
 
 def comparison(full,other):
@@ -201,24 +287,42 @@ def emit(value):
 
 def trained(plan,directory,budget):
     from train_c3_dreamerv3_official import validate_training_progress
-    manifest=read(directory/'run_manifest.json')
-    expected=list(plan.command)
-    expected[expected.index('--logdir')+1]=str(directory)
-    if manifest['git_sha']!=plan.git_sha or manifest['command']!=expected or manifest['request']!=plan.manifest()['request']:
-        raise ValueError('训练输入或版本变化，拒绝复用')
+    verify_plan(plan,directory)
     result=read(directory/'result.json')
     validate_training_progress(result,20)
-    if not result['trained'] or result['steps']!=budget['steps'] or result['new_steps']!=result['steps']:
-        raise ValueError('D1 训练未完成')
-    if plan.request.method==FULL:
-        return final_agent(directory,budget['steps'])
+    n=result['updates']
+    steps=budget['steps']
+    eligible=result['eligible_env_steps']
+    full=plan.request.method==FULL
+    if (not result['trained'] or result['steps']!=steps or result['new_steps']!=steps
+            or result['new_updates']!=n or not 0<eligible<=steps-1023
+            or result['batch_steps']!=256 or result['train_ratio']!=8 or n!=eligible//32
+            or result['num_envs']!=2 or result['worker_steps']!=[steps//2]*2
+            or result['qualification']!='habitat_observed_exploration'
+            or not result['learner_devices'] or any(d['platform']!='gpu' for d in result['learner_devices'])
+            or not math.isfinite(result['gnn_parameter_update_l2'])
+            or result['max_imag_invalid_action_rate']!=0
+            or result['teacher_bc']['enabled']!=full or result['teacher_bc']['sampling_enabled']!=full
+            or result['teacher_bc']['scale']!=(budget['bc_scale'] if full else 0)):
+        raise ValueError('D1 步数、训练更新、设备或教师配置不符')
+    status=read(directory/'checkpoint_status.json')
     latest=(directory/'ckpt/latest').read_text().strip()
-    if not latest or Path(latest).name!=latest or latest in ('.','..'):
-        raise ValueError('检查点名称无效')
+    if (not latest or Path(latest).name!=latest or latest in ('.','..')
+            or (status['reason'],status['step'],status['updates'],status['checkpoint'])!=('final',steps,n,latest)):
+        raise ValueError('最新检查点与最终训练记录不一致')
     agent=directory/'ckpt'/latest/'agent.pkl'
-    if not agent.is_file() or not (agent.parent/'done').is_file():
+    if not agent.is_file() or not agent.stat().st_size or not (agent.parent/'done').is_file():
         raise ValueError('检查点未写完')
+    if full:
+        final_agent(directory,steps)
+    health(directory,completed=result)
     return agent
+
+
+def training_receipt(directory,agent):
+    files=['run_manifest.json','result.json','checkpoint_status.json','config.yaml','integration.json',
+           'training_metrics.jsonl','ckpt/latest',str(agent.relative_to(directory))]
+    return dict(directory=str(directory),files={name:file_sha256(directory/name) for name in files})
 
 
 def evaluate(plan,agent,spec,cups,expected,h,work):
@@ -229,11 +333,15 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
     if ev.git_sha!=plan.git_sha:
         raise ValueError('训练与评估代码不同')
     pointer=work/('graph.eval' if h is None else f'h{h}.eval')
-    if not pointer.exists():
-        print('Evaluation',ev.run_dir,flush=True)
+    if pointer.exists():
+        cached=read(pointer)
+        directory=Path(cached['directory'])
+        verified_file(directory/'evaluation_receipt.json',cached['receipt_sha256'])
+    else:
+        directory=ev.run_dir
+        print('Evaluation',directory,flush=True)
         if run(ev): raise SystemExit('评估中止，重新 run 仅补做未完成阶段')
-        write_once(pointer,str(ev.run_dir))
-    directory=Path(read(pointer))
+    verify_plan(ev,directory)
     receipt=read(directory/'evaluation_receipt.json')
     verified_file(directory/'evaluation/report.json',receipt['report_sha256'])
     verified_file(directory/'run_manifest.json',receipt['manifest_sha256'])
@@ -242,7 +350,13 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
     dev=cfg.pop('dev_settings',None)
     if (report['code_commit']!=plan.git_sha or report['frozen_sha256']!=FROZEN
             or identities(report['episodes'],3)!=expected or report['checkpoint_agent_sha256']!=req.checkpoint_sha256
+            or report.get('independence') or report['policy_platform']!='cuda'
+            or report['discount_gamma']!=EVALUATION_GAMMA or report['checkpoint_id']!=agent.parent.name
+            or len({r['index'] for r in report['episodes']})!=10
+            or any(not 1<=r['steps']<=64 or not r['initial_observation_sha256'] for r in report['episodes'])
             or report['action_selection']!='greedy' or cfg['max_segments']!=64
+            or cfg['method']!='actor' or cfg['action_selection']!='greedy'
+            or cfg['worker_spec_sha256']!=file_sha256(spec)
             or dev!=(None if h is None else dict(plan_horizon=h,rerank_enabled=h>0,plan_tau=.5))):
         raise ValueError('D1 模型、评估配置或回合不一致')
     train=agent.parents[2]
@@ -258,7 +372,11 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
                for r in report['episodes']],**stats)
     if h==3:
         steps={(r['index'],i+1) for r in report['episodes'] for i in range(r['steps'])}
-        summary['future']=future_audit(directory/'evaluation/actions.jsonl',steps)
+        trace=directory/'evaluation/actions.jsonl'
+        verified_file(trace,receipt.get('actions_sha256'))
+        summary['future']=future_audit(trace,steps)
+    json.dumps(summary,allow_nan=False)
+    checked_output(pointer,dict(directory=str(directory),receipt_sha256=file_sha256(directory/'evaluation_receipt.json')))
     return summary,report
 
 
@@ -280,14 +398,12 @@ def execute(method,work,env,budget,check):
         if kwargs.get('nsr_enabled') or kwargs.get('kb_enabled'):
             kwargs.update(nsr_enabled=False,kb_enabled=False)
             view=work/'graph_worker.json'
-            if not view.exists(): write_once(view,source)
-            if read(view)!=source: raise ValueError('图基线训练配置漂移')
+            checked_output(view,source)
             req=replace(req,worker_spec=view)
     if method==FULL:
         cfg=work/'config.json'
         content=config_for(root,budget)
-        if not cfg.exists(): write_once(cfg,content)
-        if read(cfg)!=content: raise ValueError('D1 配置被修改')
+        checked_output(cfg,content)
         req=replace(req,teacher=ref/'teacher',teacher_pool=ref/'pool.json',full_config=cfg,
                     dev_decoder_units=128,dev_bc_arm='annealed')
     plan=train_plan(req,root,budget)
@@ -296,29 +412,40 @@ def execute(method,work,env,budget,check):
         print('D1 Dev 预检通过',method,plan.shell_command(),flush=True)
         return
     pointer=work/'training.path'
+    completed=work/'training.complete.json'
     if not pointer.exists():
-        verify_run_preconditions(plan)
-        pointer.write_text(str(plan.run_dir)+'\n')
+        if completed.exists() or any(work.glob('*.eval')) or (work/'summary.json').exists():
+            raise ValueError('训练路径丢失，已有结果目录拒绝再次训练')
         print('Training',plan.run_dir,flush=True)
-        if run(plan): raise SystemExit('训练失败，请查看 console.log')
+        def started(directory):
+            with pointer.open('x') as stream:
+                stream.write(str(directory)+'\n')
+        if run(plan,on_created=started): raise SystemExit('训练失败，请查看 console.log')
+        agent=trained(plan,plan.run_dir,budget)
+        checked_output(completed,training_receipt(plan.run_dir,agent))
     directory=Path(pointer.read_text().strip())
-    if not (directory/'result.json').exists():
+    if not completed.exists():
         raise SystemExit(f'训练仍在运行或未完成 {directory}，保留原目录，另起训练可设置 D1_TAG')
     agent=trained(plan,directory,budget)
+    checked_output(completed,training_receipt(directory,agent))
     actual=read(directory/'result.json')['updates']
+    progress=dict(updates=actual,update_schedule=budget,update_drift=actual-budget['expected_updates'],
+                  training_receipt_sha256=file_sha256(completed))
     if method==FULL:
         emit(dict(actual_updates=actual,expected_updates=budget['expected_updates'],
                   training_health=health(directory)))
         h3=evaluate(plan,agent,spec,cups,expected,3,work)
         h0=evaluate(plan,agent,spec,cups,expected,0,work)
-        pair=paired_report({3:h3,0:h0})
         summary=h3[0]
-        summary.update(learning_health=learning_health(directory),monitor=health(directory))
-        if not (work/'paired.json').exists(): write_once(work/'paired.json',pair)
+        summary.update(learning_health=learning_health(directory),monitor=health(directory),**progress)
+        h0[0].update(progress)
+        checked_output(completed,training_receipt(directory,agent))
+        checked_output(work/'paired.json',paired_report({3:h3,0:h0}))
     else:
         summary,_=evaluate(plan,agent,spec,cups,expected,None,work)
-    summary.update(updates=actual,update_schedule=budget,update_drift=actual-budget['expected_updates'])
-    if not (work/'summary.json').exists(): write_once(work/'summary.json',summary)
+        summary.update(progress)
+        checked_output(completed,training_receipt(directory,agent))
+    checked_output(work/'summary.json',summary)
     emit(summary)
     return summary
 
@@ -337,7 +464,16 @@ def main():
     dest=Path(os.environ['D1_DIR'])
     if a.action=='bounded':
         from bc2_review import risk
-        return risk(dest/FULL/'paired.json',dest/FULL/'risk.json')
+        work=dest/FULL
+        h3=read(work/'paired.json')['h3']
+        if h3!=read(work/'summary.json') or h3['steps']!=budget['steps']:
+            raise ValueError('风险复评与已验证的 H3 或预算不一致')
+        receipt=work/'training.complete.json'
+        verified_file(receipt,h3['training_receipt_sha256'])
+        train=Path(h3['train'])
+        agent=final_agent(train,budget['steps'])
+        checked_output(receipt,training_receipt(train,agent))
+        return risk(work/'paired.json',work/'risk.json')
     methods=(FULL,GRAPH) if a.method=='both' else (a.method,)
     results={}
     for method in methods:
@@ -346,6 +482,8 @@ def main():
             pointer=work/'training.path'
             print(method)
             if not pointer.exists(): print('尚未启动'); continue
+            print('训练已通过校验' if (work/'training.complete.json').exists() else '尚无训练完成回执',
+                  '已有评估摘要' if (work/'summary.json').exists() else '尚无评估摘要')
             path=Path(pointer.read_text().strip())
             print(path)
             emit(health(path) if method==FULL else read(path/'checkpoint_status.json')
@@ -359,13 +497,14 @@ def main():
         result.update(above_2k_reference=full['overall']['task_complete']>.4,
             cups_success=full['cups']['task_complete'],p95_under_20ms=full['latency_under_20ms'],
             future=full['future'],training_health=full['monitor'],full_report=full['report_sha256'],
-            graph_report=results[GRAPH]['report_sha256'])
+            graph_report=results[GRAPH]['report_sha256'],
+            updates={m:r['updates'] for m,r in results.items()},
+            matched_update_budget=all(r['update_drift']==0 for r in results.values()))
         if os.environ.get('D1_V1_EVAL'):
             v1=historical_v1(Path(os.environ['D1_V1_EVAL']),os.environ['D1_V1_SHA256'],full['cups_id'])
             result.update(lift_v1=v1['checkpoint_agent_sha256'],full_minus_v1=comparison(full,v1))
         name='comparison_with_v1.json' if 'full_minus_v1' in result else 'comparison.json'
-        if not (dest/name).exists(): write_once(dest/name,result)
-        elif read(dest/name)!=result: raise ValueError('同一输出目录已有不同的对照结果')
+        checked_output(dest/name,result)
         emit(result)
 
 

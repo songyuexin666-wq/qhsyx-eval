@@ -1797,6 +1797,8 @@ def train(args):
             if semantic_set and not np.all(np.asarray(obs['candidate_valid']).any(-1)):
                 raise RuntimeError('semantic_set received an empty candidate set')
             carry, actions, outputs = agent.policy(carry, obs, mode='train')
+            if np.any(np.asarray(outputs.get('log/invalid_execution_probability', False)) & ~obs['is_last']):
+                raise FloatingPointError('invalid execution probability on a legal candidate')
             if int(step) < args.prefill_steps:
                 # Bootstrap with observed valid joint plans so padding cannot
                 # consume the initial replay. This is behavior exploration,

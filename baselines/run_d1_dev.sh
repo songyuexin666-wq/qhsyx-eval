@@ -23,7 +23,14 @@ rev=$(git rev-parse HEAD)
 export D1_DIR="$C2_ROOT/d1_${rev:0:8}_s${D1_SEED}_b${steps}/$tag"
 args=("$mode" --steps "$steps" --method "${D1_METHOD:-both}")
 if [[ "$mode" == plan || "$mode" == monitor ]]; then
-    "$PY" -u baselines/d1_dev.py "${args[@]}"
+    interval=${D1_WATCH_SECONDS:-0}
+    [[ "$interval" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "监控间隔须为非负整数"; exit 2; }
+    while true; do
+        "$PY" -u baselines/d1_dev.py "${args[@]}"
+        if [[ "$mode" != monitor || "$interval" == 0 || ! -e "$D1_DIR/work.lock" ]]; then break; fi
+        if flock -n "$D1_DIR/work.lock" true; then break; fi
+        sleep "$interval"
+    done
     printf '\n- D1 %s 完成。\n' "$mode" >> "$session/session.md"
     exit 0
 fi

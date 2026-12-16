@@ -1749,6 +1749,9 @@ class SemanticSetAgent(GraphAgent):
                 residual=self.execution_residual(self.feat2tensor(feat),obs,features)
                 odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
                 out['log/nsr_decision_probability']=scores['execution_probability']
+                probability = scores['execution_probability']
+                invalid = ~jnp.isfinite(probability) | (probability < 0) | (probability > 1)
+                out['log/invalid_execution_probability'] = jnp.any(invalid & obs['candidate_valid'], -1)
                 out['log/nsr_kappa']=kappa
                 out['log/nsr_execution_residual']=residual
                 out['log/nsr_success_prob']=rules['rule_prob']*(kappa*odds/(1-kappa+kappa*odds))
