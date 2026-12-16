@@ -1,0 +1,23 @@
+{
+  "kb": true,
+  "recover_uncertain": true,
+  "receipt_bc": false,
+  "critic": true,
+  "filter_bc": true,
+  "filter_margin": 0.0,
+  "soft_targets": true,
+  "anneal_updates": 20,
+  "graph_rank": 32,
+  "horizon": 3,
+  "tau": 0.5,
+  "risk_weight": 0.25,
+  "lambda_res": 0.5,
+  "failure_gain": 2.0,
+  "plan_score_mode": "geo",
+  "imag_fallback_topk": 8,
+  "filter_warmup": 5,
+  "opt_warmup": 5,
+  "compute_dtype": "float32",
+  "interaction_weight": 4.0,
+  "partial_bc": false
+}

@@ -173,8 +173,8 @@ def test_imagination_true_mask_violation_still_fails(slot,sampled):
         validate_training_metrics(metrics)
 
 
-@pytest.mark.parametrize('recovery', [True, False])
-def test_c2_joint_update_and_policy(tmp_path, recovery):
+@pytest.mark.parametrize('recovery,receipts', [(True,True),(False,True),(True,False)])
+def test_c2_joint_update_and_policy(tmp_path, recovery, receipts):
     import elements
     from test_nsr_kb_learner import observations, KB_MODEL_SCHEMA
     from test_semantic_set_agent import spaces
@@ -184,7 +184,7 @@ def test_c2_joint_update_and_policy(tmp_path, recovery):
     obs['nsr_skill_avail'][..., 7] = 1.
     obs['nsr_skill_avail_known'][..., 7] = True
     targets['nsr_execution_label'][:, 0] = 1.
-    cfg=dict(config(),nsr_recover_uncertain=recovery,teacher_bc_receipts=True,teacher_bc_scale=.03,teacher_bc_soft_targets=True,teacher_bc_filter_enabled=True,
+    cfg=dict(config(),nsr_recover_uncertain=recovery,teacher_bc_receipts=receipts,teacher_bc_scale=.03,teacher_bc_soft_targets=True,teacher_bc_filter_enabled=True,
              teacher_bc_anneal_updates=2,teacher_bc_final_scale=0.,kb_schema=KB_MODEL_SCHEMA,
              lambda_res=.5,failure_gain=2.,plan_tau=.5,plan_risk_weight=1.,plan_horizon=3,
              rerank_enabled=True,cooperation_schema=COOPERATION_SCHEMA,graph_decoder_rank=2,
@@ -192,13 +192,13 @@ def test_c2_joint_update_and_policy(tmp_path, recovery):
              report_length=3,replica=0,replicas=1,jax=dict(platform='cpu',compute_dtype='float32',
                  prealloc=False,precompile=True,profiler=False,transfer_guard=False))
     if recovery:
-        cfg.update(teacher_bc_partial=True,teacher_bc_filter_warmup_updates=1,
+        cfg.update(teacher_bc_partial=receipts,teacher_bc_filter_warmup_updates=1,
                    teacher_bc_interaction_weight=4.,plan_score_mode='geo',imag_fallback_topk=8)
     agent=SemanticSetAgent(spaces(obs,2),{'plan':elements.Space(np.int32,(),0,5)},elements.Config(cfg))
     before=np.asarray(agent.params['dec/nodeprojection/kernel']).copy()
     data=dict(obs,**targets,plan=np.zeros((1,3),np.int32),teacher_mask=np.ones((1,3),bool),
               consec=np.zeros((1,3),np.int32),stepid=np.zeros((1,3,20),np.uint8))
-    if recovery:
+    if recovery and receipts:
         data['bc_local_success']=np.zeros((1,3,3),bool)
     stream=iter(agent.stream(iter(lambda:dict(data),None)))
     carry=agent.init_train(1)
@@ -210,7 +210,11 @@ def test_c2_joint_update_and_policy(tmp_path, recovery):
             assert np.isfinite([float(v) for v in metrics.values()]).all()
     assert scales[0]>scales[1]>scales[2]==0
     if recovery:
-        assert metrics['bc/confirmed_interactions'] == 1
+        if receipts:
+            assert metrics['bc/confirmed_interactions'] == 1
+        else:
+            assert 'bc/confirmed_interactions' not in metrics and 'bc/partial_rows' not in metrics
+            assert metrics['bc/receipt_rejected']==metrics['bc/receipt_rescued']==0
         assert metrics['imag/nsr_choice_rate'] > 0
         assert metrics['imag/nsr_policy_entropy'] > 0
         assert metrics['imag/nsr_abs_policy'] > 0

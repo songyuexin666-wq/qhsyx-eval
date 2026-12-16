@@ -247,10 +247,14 @@ def main():
     parser.add_argument('--rounds',type=int,default=2,choices=range(11))
     parser.add_argument('--pair-output',type=Path,help='固定检查点配对评估 H=3 和 H=0')
     parser.add_argument('--eval-horizon', type=int, choices=(0,1,3,5), default=3)
+    parser.add_argument('--bc2-reference',type=Path,help='实验二指定 637f31b 配对实验目录')
     parser.add_argument('--trained-run', type=Path, help='resume at evaluation only')
     args = parser.parse_args()
     if args.pair_output and (args.action!='run' or args.eval_horizon!=3 or args.pair_output.exists()):
         parser.error('配对模式使用 run、默认前瞻及未占用的 --pair-output 文件')
+    if args.bc2_reference and (args.action not in ('check','run') or
+                               (args.action=='run' and not args.pair_output)):
+        parser.error('实验二仅支持 check 或 run --pair-output')
     env = os.environ
     if args.action.startswith('teacher-'):
         return teacher_data(args, env)
@@ -265,12 +269,16 @@ def main():
     data = Path(env['DEV_DATA']).resolve()
     frozen = check_dev(data, spec, cups)
     root = repo_root()
+    config = 'c2_dev_bc2.json' if args.bc2_reference else 'c2_dev.json'
     req = ExperimentRequest(method='lift_nsr', learner_python=Path(sys.executable),
         worker_python=Path(env.get('WORKER_PYTHON', DEFAULT_WORKER_PYTHON)),
         worker_spec=Path(env['DEV_TRAIN_SPEC']), seed=int(env.get('SEED','20261208')),
         teacher=Path(env['DEV_KB_TEACHER']), teacher_pool=Path(env['TRAIN_POOL']),
-        full_config=root/'baselines/c2_dev.json', dev_decoder_units=128, dev_bc_arm='annealed')
+        full_config=root/'baselines'/config, dev_decoder_units=128, dev_bc_arm='annealed')
     train = build_plan(req, root)
+    if args.bc2_reference:
+        from bc2_dev import verify_reference, compare
+        reference = verify_reference(args.bc2_reference,train,frozen,spec,cups)
     directory = train.run_dir
     if args.trained_run:
         directory = args.trained_run.resolve()
@@ -322,6 +330,10 @@ def main():
     first = evaluate_one(args.eval_horizon)
     if args.pair_output:
         pair = paired_report({3:first, 0:evaluate_one(0)})
+        if args.bc2_reference:
+            pair['bc2_comparison'] = compare(reference,pair)
+            for arm in ('h0','h3'):
+                print('实验二相对 637f31b 差值',arm,pair['bc2_comparison'][arm]['delta'])
         write_once(args.pair_output,pair)
         print('配对结果',args.pair_output,json.dumps({k:pair[k] for k in
             ('h3_only','h0_only','h3_minus_h0','interaction_stages')},ensure_ascii=False))
