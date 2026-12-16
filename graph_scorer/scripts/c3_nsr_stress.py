@@ -7,6 +7,19 @@ from graph_scorer.c3.planning.canonical import sha256_hex
 from graph_scorer.c3.planning.feasibility_contract import CHANNELS,SKILLS,require_sha256
 
 
+# Explicit skill-condition clauses. Never drop robot capability, legality or
+# the simulator's physical checks. HOLD and KEEP have no entity conditions.
+RULE_CLAUSES=tuple(f'{skill}.{channel}' for skill in SKILLS if skill not in ('HOLD','KEEP')
+                   for channel in CHANNELS)
+
+
+def missing_rules(seed, count):
+    """Nested, reproducible masks for the two Dev stress levels."""
+    if type(seed) is not int or seed<0 or count not in (8,12):
+        raise ValueError('require an explicit seed and 8 or 12 of 24 clauses')
+    return sorted(RULE_CLAUSES,key=lambda name:sha256_hex([seed,name]))[:count]
+
+
 def validate_protocol(value):
     required={'schema','protocol_id','scope','scene_sha256','target_id','skill','robot_id',
               'seed','failure_probability','window','alternatives','rule_mask','arms'}
@@ -21,8 +34,12 @@ def validate_protocol(value):
         raise ValueError('invalid fixed stress RNG/window')
     if not isinstance(value['alternatives'],list) or len(set(value['alternatives']))!=len(value['alternatives']):
         raise ValueError('explicit alternative action identities required, including empty list')
-    if not isinstance(value['rule_mask'],list) or set(value['rule_mask'])-set(CHANNELS):
-        raise ValueError('rule mask uses declared NSR condition channels only')
+    mask=value['rule_mask']
+    if not isinstance(mask,list) or not all(isinstance(x,str) for x in mask):
+        raise ValueError('invalid rule mask')
+    if set(mask)-set(CHANNELS):
+        if mask!=missing_rules(value['seed'],len(mask)):
+            raise ValueError('skill-condition mask differs from declared seed')
     if any(not value[k] for k in ('target_id','skill','robot_id','scene_sha256')):
         raise ValueError('fixed fault location/robot/skill/scene required')
     require_sha256(value['scene_sha256'])
@@ -156,12 +173,13 @@ def policy_inputs(observation,protocol,arm):
     for key in ('nsr_entity_feasibility','nsr_entity_feasibility_known',
                 'nsr_entity_feasibility_applicable','nsr_entity_feasibility_applicability_known'):
         result[key]=np.array(observation[key],copy=True)
-    for channel in p['rule_mask']:
-        c=CHANNELS.index(channel)
-        result['nsr_entity_feasibility'][...,c]=1
-        result['nsr_entity_feasibility_known'][...,c]=True
-        result['nsr_entity_feasibility_applicable'][...,c]=False
-        result['nsr_entity_feasibility_applicability_known'][...,c]=True
+    for clause in p['rule_mask']:
+        skill,_,channel=clause.rpartition('.')
+        index=(Ellipsis,SKILLS.index(skill),CHANNELS.index(channel)) if skill else (Ellipsis,CHANNELS.index(channel))
+        result['nsr_entity_feasibility'][index]=1
+        result['nsr_entity_feasibility_known'][index]=True
+        result['nsr_entity_feasibility_applicable'][index]=False
+        result['nsr_entity_feasibility_applicability_known'][index]=True
     if arm=='static_rules':
         result['kb_reliability']=np.array(observation['kb_reliability'],copy=True)
         result['kb_reliability'][...,0]=1

@@ -111,6 +111,10 @@ def rerank_trace(policy_out, skills):
             if 'log/nsr_'+key in policy_out:
                 x = float(field(key)[slot])
                 row[key] = x if np.isfinite(x) else None
+        if 'log/nsr_rerank_future_trace' in policy_out:
+            row['future'] = [dict(step=t,hold=bool(h),nonhold_available=bool(a),
+                                  before_prior_prefers_nonhold=bool(raw))
+                             for t,(h,a,raw) in enumerate(field('rerank_future_trace')[i],1)]
         rows.append(row)
     return rows
 
@@ -181,6 +185,13 @@ def make_agent(run, output, worker, action_selection, policy_platform, pinned=No
             raise ValueError('C2 evaluation requires an NSR checkpoint')
         nested['agent'] = dict(config.agent)
         nested['agent'].update(overrides)
+        if overrides.get('plan_horizon',0)>1:
+            nested['agent']['dev_trace_future']=True
+    if (getattr(config.agent,'actor_type','')=='semantic_set'
+            and not getattr(config.agent,'nsr_schema','') and not overrides):
+        # A graph-only checkpoint consumes just its original view. Episode
+        # start hashes and KB resets were checked on the entire observation.
+        obs_space = {k:v for k,v in obs_space.items() if not k.startswith(('nsr_','kb_'))}
     config = elements.Config(nested)
     actor_class = (agent_module.SemanticSetAgent if getattr(config.agent, 'actor_type', 'legacy_actor')
                    == 'semantic_set' else agent_module.GraphAgent)

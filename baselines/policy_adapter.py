@@ -198,6 +198,8 @@ class PolicyAdapter:
             run_id += "_bc_" + request.dev_bc_arm
         if request.m1_variant == "slot_ablation":
             run_id += "_slot_ablation"
+        if request.dev_horizon is not None:
+            run_id += f'_h{request.dev_horizon}'
         if request.stage != "train":
             run_id += "_" + request.stage
         run_dir = request.output_root.resolve() / request.phase / run_id
@@ -475,6 +477,11 @@ def world_command(req, root, run_dir, binding):
         common.extend(["--no-teacher-sampling-enabled", "--teacher-bc-scale", "0"])
     if req.method == "lift_nsr":
         options=full_options(req.full_config, req.dev_bc_arm)
+        if binding:
+            if '--compute-dtype' not in options:
+                options.extend(['--compute-dtype','float32'])
+            elif options[options.index('--compute-dtype')+1]!='float32':
+                raise ValueError('正式 TITAN RTX 训练要求 float32')
         if not req.teacher and ('--teacher-bc-soft-targets' in options or '--teacher-bc-filter-enabled' in options
                 or int(options[options.index('--teacher-bc-anneal-updates')+1])):
             raise ValueError('BC 调参需要明确的教师轨迹')
@@ -482,6 +489,8 @@ def world_command(req, root, run_dir, binding):
                 *common, "--actor-type", "semantic_set", "--action-input", "semantic_action_v2",
                 "--nsr-enabled", "--feasibility-mode", "nsr", "--logdir", str(run_dir),
                 *options)
+    if binding:
+        common.extend(['--compute-dtype','float32'])
     from c3_nsr_experiments import fair_commands
     config = dict(schema="c3_nsr_fair_experiment_v1", learner_python=str(req.learner_python),
                   scope="formal_independent" if binding else "dev_engineering_smoke", common_args=common)

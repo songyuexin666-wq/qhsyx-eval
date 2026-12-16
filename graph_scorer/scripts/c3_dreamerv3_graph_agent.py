@@ -1506,6 +1506,7 @@ class SemanticSetAgent(GraphAgent):
         elif failed_open is not None:
             raise ValueError('failed OPEN history requires route calibration')
         previous = None
+        trajectory = []
         for step in range(horizon):
             if step==0:
                 pool=origin_obs;plan=first_plan
@@ -1522,6 +1523,16 @@ class SemanticSetAgent(GraphAgent):
                 _,scores=self._set_policy(state,pool)
                 plan,unresolved=semantic_argmax(scores['logits'],pool)
                 matched=matched & ~unresolved
+                if getattr(self.config,'dev_trace_future',False):
+                    # The same eligible templates, before and after the execution prior.
+                    hold = origin_obs['nsr_template_hold']
+                    valid = pool['candidate_valid']
+                    active = valid & ~hold
+                    raw = scores['before_prior']
+                    raw_prefers_active = (jnp.max(jnp.where(active,raw,-jnp.inf),-1) >
+                                          jnp.max(jnp.where(valid & hold,raw,-jnp.inf),-1))
+                    chosen_hold = jnp.take_along_axis(hold,plan[...,None],-1)[...,0]
+                    trajectory.append(jnp.stack((chosen_hold,active.any(-1),raw_prefers_active),-1))
             valid=jnp.asarray(pool['candidate_valid'],bool)
             safe=jnp.clip(plan,0,valid.shape[-1]-1)
             matched=matched & (plan>=0) & (plan<valid.shape[-1]) & jnp.take_along_axis(
@@ -1558,6 +1569,8 @@ class SemanticSetAgent(GraphAgent):
         # exposed as forecasts or silently reinterpreted as HOLD interventions.
         probabilities={key:jnp.where(matched[...,None,None,None,None],value,jnp.nan)
                        for key,value in probabilities.items()}
+        if trajectory:
+            probabilities['future_trace'] = jnp.stack(trajectory,-2)
         return dict(probabilities,state=state,matched=matched,reward=reward,discount=discount,
                     skill_only=incomplete,
                     rollout_mode=jnp.asarray(2 if joint else int(origin_template_actions is not None),jnp.int32))
@@ -1589,7 +1602,10 @@ class SemanticSetAgent(GraphAgent):
         eligible=obs['candidate_valid'] & jnp.any(selected & mask[...,None],-2)
         empty=~jnp.any(eligible,-1) | ambiguous
         ranked=jnp.where(empty[...,None],scores['logits'],ranked)
-        return ranked,dict(slots=slots,shortlist=shortlist,forecast=forecast,valid=mask,value=values,
+        extra = {}
+        if self.plan_horizon and 'future_trace' in predicted:
+            extra['future_trace'] = predicted['future_trace'].reshape(batch,8,self.plan_horizon-1,3)
+        return ranked,dict(slots=slots,shortlist=shortlist,forecast=forecast,valid=mask,value=values,**extra,
             condition=conditions,fallback=empty,shortlist_ambiguous=ambiguous)
 
     def _future_pool(self, feat, obs, sampled_valid=None, condition=None):
@@ -1647,6 +1663,8 @@ class SemanticSetAgent(GraphAgent):
             strength = jnp.where(risk > 0, self.plan_risk_weight, 1.)
             result['logits'] += strength * jnp.log(jnp.maximum(risk,1e-8))
         if '_nsr_rule_prob' in obs:
+            if getattr(self.config,'dev_trace_future',False):
+                result['before_prior'] = result['logits']
             bias = jnp.log(jnp.maximum(obs.get('_nsr_success_prob',obs['_nsr_rule_prob']),1e-8))
             result['logits'] = jnp.where(jnp.asarray(obs['candidate_valid'], bool), result['logits'] + bias, -1e30)
         return {'plan': embodied.jax.outs.Categorical(result['logits'])}, result

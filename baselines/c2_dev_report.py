@@ -1,5 +1,6 @@
 """Read paired Dev outputs; never launch or tune against a formal suite."""
 import argparse
+import math
 import json
 from pathlib import Path
 
@@ -56,6 +57,7 @@ def pareto(reports):
     for h,row in result.items():
         row['delta_p95_ms']=row['p95_ms']-result[0]['p95_ms']
         row['delta_return']=row['mean_return']-result[0]['mean_return']
+        row['absolute_p95_under_20ms'] = (row['p95_ms']<20 if common[2]=='cuda' and row['steps']>=20 else None)
         row['below_20ms']=(row['delta_p95_ms']<20 if h and common[2]=='cuda' and
                            min(row['steps'],result[0]['steps'])>=20 else None)
     return dict(horizons=result,settings=common[0],checkpoint=common[1],platform=common[2],
@@ -90,8 +92,14 @@ def decoder(directories):
                          wall_seconds=outcome['collection_training_seconds']))
     if len(rows)!=2 or rows[1]['decoder']>=rows[0]['decoder']:
         raise ValueError('provide reference then smaller decoder')
-    return dict(runs=rows,update_speedup=rows[0]['warm_median_ms']/rows[1]['warm_median_ms'],
-                end_to_end_speedup=rows[0]['wall_seconds']/rows[1]['wall_seconds'])
+    if any(not math.isfinite(r['wall_seconds']) or r['wall_seconds']<=0 for r in rows):
+        raise ValueError('invalid wall time')
+    update=rows[0]['warm_median_ms']/rows[1]['warm_median_ms']
+    total=rows[0]['wall_seconds']/rows[1]['wall_seconds']
+    return dict(runs=rows,update_speedup=update,end_to_end_speedup=total,
+                update_throughput_gain_at_least_40pct=update>=1.4,
+                end_to_end_throughput_gain_at_least_40pct=total>=1.4,
+                wall_time_reduction=1.-1./total)
 
 
 def cups(reports,variants):

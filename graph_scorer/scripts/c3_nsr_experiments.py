@@ -152,7 +152,8 @@ def stress_commands(config, output):
 
 def stress_summary(directory):
     directory=Path(directory); prepared=json.loads((directory/'commands.json').read_text())
-    protocol=prepared['protocol'];arms={}
+    from c3_nsr_stress import validate_protocol, RULE_CLAUSES
+    protocol=validate_protocol(prepared['protocol']);arms={}
     common=None
     for arm in protocol['arms']:
         report=json.loads((directory/arm/'report.json').read_text())
@@ -194,6 +195,8 @@ def stress_summary(directory):
         gates[n]=None if static is None or dynamic is None else dynamic>=.9 and dynamic>static
     return dict(schema='c3_nsr_stress_comparison_v1',protocol=protocol,arms=arms,
                 avoidance_gate_by_failures=gates,
+                removed_rule_fraction=(len(protocol['rule_mask'])/len(RULE_CLAUSES)
+                    if any('.' in v for v in protocol['rule_mask']) else None),
                 scope='synthetic post-admission faults with unchanged actual hard gate')
 
 

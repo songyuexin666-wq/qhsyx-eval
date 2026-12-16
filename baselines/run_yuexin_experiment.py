@@ -163,6 +163,10 @@ def check_teacher_arrays(dataset, manifest, kb):
 
 
 def verify_run_preconditions(plan) -> None:
+    if plan.request.phase!='smoke':
+        from study import freeze_commit, require_long_study
+        freeze_commit(plan.repo_root,plan.git_sha)
+        require_long_study(read(plan.request.protocol))
     if not tracked_tree_is_clean(plan.repo_root):
         raise RuntimeError("存在未提交的 tracked 代码改动，拒绝训练；请先审查并提交。")
     head = subprocess.check_output(
@@ -237,7 +241,12 @@ def verify_run_preconditions(plan) -> None:
                 actor_type=args.actor_type,
                 semantic_teacher_schema=SEMANTIC_TEACHER_SCHEMA if args.semantic_teacher_train_pool else "")
             if req.teacher:
-                check_teacher_arrays(req.teacher, read(req.teacher / "manifest.json"), args.nsr_kb_enabled)
+                coverage=check_teacher_arrays(req.teacher, read(req.teacher / "manifest.json"), args.nsr_kb_enabled)
+                if args.teacher_bc_guarded and args.nsr_policy_transition:
+                    missing=[k for k in ('PRESS','PICK','PLACE','OPEN')
+                             if not coverage.get(k,{}).get('joint_success')]
+                    if missing:
+                        raise ValueError('D1 教师缺少成功联合回执 '+','.join(missing))
             verify_upstream(args.upstream)
             with TemporaryDirectory() as scratch:
                 resolved = freeze_worker_spec(args.worker_spec, scratch, resolved=spec)

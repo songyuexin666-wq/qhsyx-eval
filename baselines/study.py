@@ -53,7 +53,7 @@ def full_options(path, arm=None):
     controls.update(imag_fallback_topk='--imag-fallback-topk',opt_warmup='--opt-warmup',
                     filter_warmup='--teacher-bc-filter-warmup-updates',
                     interaction_weight='--teacher-bc-interaction-weight')
-    switches = {'recover_uncertain', 'receipt_bc', 'partial_bc','guard_interactions'}
+    switches = {'recover_uncertain', 'receipt_bc', 'partial_bc','guard_interactions','policy_transition'}
     if any(type(config.get(k, False)) is not bool for k in switches):
         raise ValueError('NSR recovery and BC receipt options must be boolean')
     if config.get('plan_score_mode','conjunction') not in ('geo','conjunction') or (
@@ -76,6 +76,8 @@ def full_options(path, arm=None):
     for k in ('plan_score_mode','compute_dtype'):
         if k in config:
             args.extend(['--'+k.replace('_','-'),config[k]])
+    if config.get('policy_transition'):
+        args.append('--nsr-policy-transition')
     if config.get('guard_interactions'):
         if not config['kb'] or not config['filter_bc'] or config.get('receipt_bc') or config.get('partial_bc'):
             raise ValueError('guarded interaction BC requires KB and value filtering only')
@@ -152,6 +154,13 @@ def study_config(path, sha):
     if record.get('accepted') is not True or record.get('suites') != p['suites']:
         raise ValueError('Step B 交接未签收或套件身份不匹配')
     return p
+
+
+def require_long_study(protocol):
+    """Keep historical plans readable but disallow executing the old two-budget matrix."""
+    budgets=protocol['budgets']
+    if len(budgets)!=3 or budgets[0]*5!=budgets[2] or budgets[1]*2!=budgets[2]:
+        raise ValueError('消融 A 需要 20%、50%、100% 三档训练步数')
 
 
 def matrix(p, methods):

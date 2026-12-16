@@ -227,7 +227,10 @@ def main():
     if args.stage == 'F' or args.command == 'tables':
         if not args.release or not args.release_sha256:
             parser.error('provide --release and --release-sha256')
+    freeze_commit(ROOT,'HEAD')
     p = study_config(args.protocol, args.protocol_sha256)
+    from study import require_long_study
+    require_long_study(p)
     (seal if args.command=='seal' else tables)(args, p)
 
 

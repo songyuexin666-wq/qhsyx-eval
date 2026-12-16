@@ -195,6 +195,9 @@ def test_c2_joint_update_and_policy(tmp_path, recovery, receipts, guarded):
         cfg.update(teacher_bc_partial=receipts,teacher_bc_filter_warmup_updates=1,
                    teacher_bc_interaction_weight=4.,plan_score_mode='geo',imag_fallback_topk=8)
     cfg.update(teacher_bc_guarded=guarded,final_risk_mode='bounded' if guarded else 'log')
+    if guarded:
+        cfg.update(nsr_policy_transition=True,nsr_transition=True,nsr_task_carry='hold_move',
+                   nsr_spatial_carry='all_hold',dev_trace_future=True)
     agent=SemanticSetAgent(spaces(obs,2),{'plan':elements.Space(np.int32,(),0,5)},elements.Config(cfg))
     before=np.asarray(agent.params['dec/nodeprojection/kernel']).copy()
     data=dict(obs,**targets,plan=np.zeros((1,3),np.int32),teacher_mask=np.ones((1,3),bool),
@@ -230,6 +233,11 @@ def test_c2_joint_update_and_policy(tmp_path, recovery, receipts, guarded):
     _,action,out=agent.policy(agent.init_policy(1),current,mode='eval')
     assert current['candidate_valid'][0,int(np.asarray(action['plan'])[0])]
     assert out['log/nsr_rerank_valid'].shape==(1,8)
+    if guarded:
+        from evaluate_c3_policy import rerank_trace
+        assert out['log/nsr_rerank_future_trace'].shape==(1,8,2,3)
+        trace=rerank_trace(out,current['nsr_candidate_skill'][0])
+        assert trace and [r['step'] for r in trace[0]['future']]==[1,2]
     assert np.isfinite(out['log/nsr_decision_probability']).all()
 
 

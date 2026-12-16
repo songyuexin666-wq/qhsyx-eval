@@ -1,0 +1,183 @@
+import json
+from pathlib import Path
+import sys
+import pytest
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import d1_dev as d
+
+
+@pytest.mark.parametrize('steps,updates,opt,anneal,gate',[(10000,280,22,140,70),(20000,593,47,297,148)])
+def test_d1_real_parser_and_schedule(tmp_path,steps,updates,opt,anneal,gate):
+    from train_c3_dreamerv3_official import TrainRatioScheduler,argument_parser
+    scheduler=TrainRatioScheduler(8,256)
+    assert sum(scheduler.step() for _ in range(1024,steps+1))==updates
+    budget=d.schedule(steps)
+    root=d.repo_root()
+    cfg=tmp_path/'config.json'
+    d.write_once(cfg,d.config_for(root,budget))
+    for name in (d.FULL,d.GRAPH):
+        req=d.ExperimentRequest(method=name,steps=steps,**(dict(teacher=tmp_path,teacher_pool=tmp_path,
+            full_config=cfg,dev_decoder_units=128,dev_bc_arm='annealed') if name==d.FULL else {}))
+        cmd=d.train_plan(req,root,budget).command
+        assert '--frozen-holdout' not in cmd
+        a=argument_parser().parse_args(cmd[3:])
+        assert a.compute_dtype=='float32' and a.opt_warmup==opt
+        if name==d.FULL:
+            assert a.nsr_policy_transition and a.teacher_bc_guarded and a.nsr_plan_horizon==3
+            assert (a.teacher_bc_anneal_updates,a.teacher_bc_filter_warmup_updates)==(anneal,gate)
+            assert (a.teacher_bc_interaction_weight,a.teacher_bc_scale)==(12,.4)
+        else:
+            assert not a.nsr_enabled and not a.teacher_sampling_enabled
+    with pytest.raises(ValueError): d.schedule(10001)
+
+
+def test_d1_health_and_future(tmp_path):
+    metrics=tmp_path/'training_metrics.jsonl'
+    row={'step':1055,'updates':1,'loss/policy':.002,'ent/plan':1.3,'imag/nsr_fallback_hold':0,
+         'bc/effective_scale':.4,'bc/teacher_count':10,'bc/confirmed_interactions':1,'bc/interaction_kept':2}
+    metrics.write_text(json.dumps(row)+'\n{"partial":')
+    assert d.health(tmp_path)['active_interaction_fraction']==.2
+    row['loss/policy']=0
+    metrics.write_text(json.dumps(row)+'\n')
+    assert 'zero_policy_update' in d.health(tmp_path)['warnings']
+    row['loss/policy']=float('nan')
+    metrics.write_text(json.dumps(row)+'\n')
+    with pytest.raises(ValueError): d.health(tmp_path)
+    path=tmp_path/'actions.jsonl'
+    future=[dict(step=i,hold=i==1,nonhold_available=True,before_prior_prefers_nonhold=True) for i in (1,2)]
+    record=dict(plan_slot=4,candidate_audit=dict(interaction_stages={},rerank=[dict(slot=2),dict(slot=4,future=future)]))
+    path.write_text(json.dumps(record)+'\n')
+    result=d.future_audit(path)
+    assert result['counts']['1']['prior_reversal_to_hold']==result['counts']['2']['nonhold']==1
+    record['plan_slot']=2
+    path.write_text(json.dumps(record)+'\n')
+    with pytest.raises(ValueError): d.future_audit(path)
+
+
+def test_d1_eval_resume_and_compare(tmp_path,monkeypatch):
+    root=d.repo_root()
+    steps=10000
+    budget=d.schedule(steps)
+    cfg=tmp_path/'config.json'
+    d.write_once(cfg,d.config_for(root,budget))
+    agent=tmp_path/'train/ckpt/id/agent.pkl'
+    agent.parent.mkdir(parents=True)
+    agent.write_bytes(b'checkpoint')
+    expected=[(str(i%5),'cup' if i==0 else None,i) for i in range(10)]
+    calls=[]
+    def fake(ev):
+        req=ev.request
+        directory=ev.run_dir
+        (directory/'evaluation').mkdir(parents=True)
+        h=req.dev_horizon
+        calls.append(h)
+        config=dict(max_segments=64)
+        if h is not None: config.update(dev_settings=dict(plan_horizon=h,rerank_enabled=bool(h),plan_tau=.5))
+        rows=[dict(index=i,scene_id=s,variant_id=v,episode_seed=i,initial_observation_sha256=str(i),
+                   task_complete=bool(h),return_=1.,collision_count=2,steps=1,coverage_fraction=.9,
+                   stage_latency=[dict(policy_ms=15,includes_lazy_compile=False)]) for s,v,i in expected]
+        report=dict(evaluation_config=config,episodes=rows,episode_count=10,policy_platform='cuda',
+                    action_selection='greedy',discount_gamma=.997,frozen_sha256=d.FROZEN,
+                    checkpoint_agent_sha256=d.file_sha256(agent),code_commit=ev.git_sha)
+        path=directory/'evaluation/report.json'
+        d.write_once(path,report)
+        d.write_once(directory/'run_manifest.json',ev.manifest())
+        d.write_once(directory/'evaluation_receipt.json',dict(report_sha256=d.file_sha256(path),
+            manifest_sha256=d.file_sha256(directory/'run_manifest.json')))
+        if h==3:
+            trace=dict(plan_slot=1,candidate_audit=dict(interaction_stages=dict(fallback=['decisions'])))
+            (directory/'evaluation/actions.jsonl').write_text(''.join(json.dumps(dict(trace,index=i,decision_step=1))+'\n' for i in range(10)))
+        return 0
+    monkeypatch.setattr(d,'run',fake)
+    results={}
+    for name in (d.FULL,d.GRAPH):
+        req=d.ExperimentRequest(method=name,steps=steps,output_root=tmp_path/name,
+            **(dict(teacher=tmp_path,teacher_pool=tmp_path,full_config=cfg,
+                dev_decoder_units=128,dev_bc_arm='annealed') if name==d.FULL else {}))
+        plan=d.train_plan(req,root,budget)
+        for h in ([3,0,3] if name==d.FULL else [None]):
+            results[h]=d.evaluate(plan,agent,tmp_path/'spec','cup',expected,h,tmp_path)
+    assert calls==[3,0,None]
+    pair=d.paired_report({h:results[h] for h in [3,0]})
+    assert pair['h3_only']==10
+    assert d.comparison(pair['h3'],results[None][0])['overall']['task_complete']==1
+    results[None][0]['pairs'][0]['episode_seed']=99
+    with pytest.raises(ValueError): d.comparison(pair['h3'],results[None][0])
+
+
+def test_stress_clauses_nested_and_inference_only():
+    import numpy as np
+    from c3_nsr_stress import missing_rules,policy_inputs,RULE_CLAUSES
+    assert len(RULE_CLAUSES)==24
+    assert missing_rules(7,12)[:8]==missing_rules(7,8)
+    p=dict(schema='c3_nsr_stress_v1',protocol_id='nsr-stress-unit',scope='dev_engineering_smoke',
+        scene_sha256='a'*64,target_id='door',skill='OPEN',robot_id='g1',seed=7,
+        failure_probability=1.,window=1,alternatives=[],rule_mask=missing_rules(7,8),
+        arms=['static_rules','dynamic_kb','kb_residual'])
+    x={'nsr_entity_feasibility'+k:np.ones((1,3,10,3),bool)
+       for k in ('','_known','_applicable','_applicability_known')}
+    a='nsr_entity_feasibility_applicable'
+    new=policy_inputs(x,p,'dynamic_kb')
+    assert x[a].all() and (~new[a]).sum()==3*8
+    assert new[a][:,:,2:4].all()
+    with pytest.raises(ValueError):
+        policy_inputs(x,dict(p,rule_mask=p['rule_mask'][::-1]),'dynamic_kb')
+
+
+def test_freeze_before_training_or_dataset_access(monkeypatch):
+    from types import SimpleNamespace
+    from study import require_long_study
+    import study
+    require_long_study({'budgets':[2000,5000,10000]})
+    with pytest.raises(ValueError): require_long_study({'budgets':[2000,4000]})
+    def locked(*args):
+        raise ValueError('freeze required')
+    monkeypatch.setattr(study,'freeze_commit',locked)
+    for phase in ('baseline','formal'):
+        plan=SimpleNamespace(request=SimpleNamespace(phase=phase),repo_root=d.repo_root(),git_sha='test')
+        with pytest.raises(ValueError,match='freeze required'):
+            d.verify_run_preconditions(plan)
+
+
+def test_legacy_requires_explicit_source_and_digest(tmp_path):
+    ev=tmp_path/'eval'
+    ev.mkdir()
+    agent=tmp_path/'train/ckpt/id/agent.pkl'
+    agent.parent.mkdir(parents=True)
+    agent.write_bytes(b'v1')
+    sha=d.file_sha256(agent)
+    d.write_once(agent.parents[2]/'run_manifest.json',dict(method='lift_v1',suite='dev',
+        request=dict(stage='train',steps=10000,seed=3)))
+    d.write_once(agent.parents[2]/'result.json',dict(trained=True,steps=10000,
+        qualification='habitat_observed_exploration'))
+    manifest=dict(method=d.GRAPH,phase='smoke',suite='dev',request=dict(checkpoint=str(agent),stage='eval',seed=3))
+    (ev/'run_manifest.json').write_text(json.dumps(manifest))
+    with pytest.raises(ValueError,match='lift_v1'): d.historical_v1(ev,sha,'cup')
+    (ev/'run_manifest.json').write_text(json.dumps(dict(manifest,method='lift_v1')))
+    (ev/'evaluation').mkdir()
+    d.write_once(ev/'evaluation/report.json',dict(episodes=[
+        dict(scene_id=str(i%5),variant_id='cup' if i==0 else None,task_complete=True,steps=4,collision_count=0)
+        for i in range(10)],episode_count=10,checkpoint_agent_sha256=sha,action_selection='greedy',
+        frozen_sha256=d.FROZEN,evaluation_config={},policy_platform='cuda',discount_gamma=.997))
+    d.write_once(ev/'evaluation_receipt.json',dict(manifest_sha256=d.file_sha256(ev/'run_manifest.json'),
+        report_sha256=d.file_sha256(ev/'evaluation/report.json')))
+    with pytest.raises(ValueError,match='SHA-256'): d.historical_v1(ev,'a'*64,'cup')
+    assert d.historical_v1(ev,sha,'cup')['method']=='lift_v1'
+
+
+def test_m4_speed_thresholds(tmp_path):
+    from c2_dev_report import decoder
+    dirs=[]
+    for i,ms in enumerate((14.,10.)):
+        path=tmp_path/str(i)
+        path.mkdir()
+        dirs.append(path)
+        d.write_once(path/'run_manifest.json',dict(phase='smoke',suite='dev',git_sha='abc',command=[]))
+        d.write_once(path/'result.json',dict(trained=True,updates=21,steps=2000,
+            learner_devices=[dict(platform='gpu')],collection_training_seconds=ms))
+        d.write_once(path/'capacity.json',dict(decoder=20-i))
+        (path/'training_metrics.jsonl').write_text((json.dumps({'profile/update_ms':ms})+'\n')*21)
+    result=decoder(dirs)
+    assert result['update_throughput_gain_at_least_40pct'] and result['end_to_end_throughput_gain_at_least_40pct']
+    assert result['wall_time_reduction']==pytest.approx(4/14)

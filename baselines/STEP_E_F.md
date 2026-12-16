@@ -17,7 +17,7 @@ python baselines/run_yuexin_experiment.py plan --method no_feas --worker-spec "$
 
 ```json
 {
-  "schema":"yuexin_study_v2","training_seeds":[11,22,33],"budgets":[2000,4000],
+  "schema":"yuexin_study_v2","training_seeds":[11,22,33],"budgets":[2000,5000,10000],
   "candidate_abi":"semantic_v2","evaluation_gamma":0.997,"decoder_units":128,"bc_scale":0.03,
   "train_worker_spec_sha256":"...","teacher_manifest_sha256":"...","teacher_pool_sha256":"...",
   "teacher_base":"teacher_base","teacher_kb_manifest_sha256":"...","handoff_sha256":"...",
@@ -43,7 +43,7 @@ python baselines/run_yuexin_experiment.py check "${common[@]}" "${train[@]}" --p
 python baselines/run_yuexin_experiment.py check "${common[@]}" "${train[@]}" --phase baseline --method no_feas "${teacher[@]}"
 ```
 
-按矩阵逐行运行，PPO 不带 teacher，两个 BC 与 no_feas 都带。Step E 训练无需冻结标签。Step D 冻结后，用每行真实结果目录重复传 --run，示例的 E_RUN_ARGS 和 F_RUN_ARGS 是 Bash 数组，每对元素为 --run 和一个路径。若冻结改变了训练时的模型源码，先复核并在一致主干上重跑受影响的基线。
+按矩阵逐行运行，PPO 不带 teacher，两个 BC 与 no_feas 都带。D1 完成且主签发布 v2.1-nsr-frozen 后，在标签对应的精确提交执行 Step E/F。冻结前仅运行 Dev，正式套件保持封存。消融 A 使用 20%、50%、100% 三档预算。冻结后，用每行真实结果目录重复传 --run，示例的 E_RUN_ARGS 和 F_RUN_ARGS 是 Bash 数组，每对元素为 --run 和一个路径。若冻结改变了训练时的模型源码，先复核并在一致主干上重跑受影响的基线。
 
 ```bash
 python baselines/study_reports.py seal "${common[@]}" --stage E --full-config "$FULL" "${E_RUN_ARGS[@]}" --output "$E_LOCK"

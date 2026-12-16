@@ -81,14 +81,17 @@ def risk(source, output):
     spec = Path(os.environ['DEV_EVAL_SPEC']).resolve()
     data = Path(os.environ['DEV_DATA']).resolve()
     cups = os.environ['CUPS_ID'].strip()
-    if (pair['scope']!='dev_smoke' or h3['eval_horizon']!=3 or h3['seed']!=20261208
+    if (pair['scope']!='dev_smoke' or h3['eval_horizon']!=3 or h3['seed']!=int(os.environ.get('D1_SEED','20261208'))
             or h3['cups_id']!=cups or h3['frozen_sha256']!=FROZEN or check_dev(data,spec,cups)!=FROZEN):
         raise ValueError('需要原始 Dev 配对结果和相同冻结数据')
     train = Path(h3['train'])
-    checkpoint = final_agent(train,2000)
+    steps = h3.get('steps',2000)
+    if steps!=2000 and not 10000<=steps<=20000:
+        raise ValueError('未知复评预算')
+    checkpoint = final_agent(train,steps)
     if file_sha256(checkpoint)!=h3['checkpoint_agent_sha256']:
         raise ValueError('训练目录中的检查点已经变化')
-    req = ExperimentRequest(method='lift_nsr', stage='eval',dev_horizon=3,seed=h3['seed'],
+    req = ExperimentRequest(method='lift_nsr', stage='eval',dev_horizon=3,seed=h3['seed'],steps=steps,
         worker_spec=Path(os.environ['DEV_TRAIN_SPEC']),learner_python=Path(sys.executable),
         worker_python=Path(os.environ.get('WORKER_PYTHON',DEFAULT_WORKER_PYTHON)),
         eval_spec=spec,holdout=data,checkpoint=checkpoint,checkpoint_sha256=h3['checkpoint_agent_sha256'])
