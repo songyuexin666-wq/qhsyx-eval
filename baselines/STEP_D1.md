@@ -7,21 +7,30 @@
 在服务器更新到本提交后，使用新标签。短训只运行 LIFT-NSR，预检成功后训练一次，用同一份新权重在相同的 10 个 Dev 初态上分别评估 H3 和 H0。
 
 ```bash
-export D1_TAG=repair1 D1_SEED=20261208
+export D1_TAG=calibration2 D1_SEED=20261208
 bash baselines/run_d1_dev.sh check-short && bash baselines/run_d1_dev.sh short
 ```
+
+本次短训用新权重。环境奖励、任务完成判定、技能前置条件和冻结初态保持不变。预期 30 次更新，教师系数由 0.4 在 24 次更新内退火到零。保留导航价值过滤和交互权重 12。对有成功回执且目标已映射的交互，用 75% 的权重学习相同机器人、技能、实体的候选集合总概率，另 25% 保留原联合动作交叉熵。未经确认的整条轨迹不能直接充当成功示范。
 
 另开终端查看进度。
 
 ```bash
-D1_TAG=repair1 D1_STEPS=2000 D1_SEED=20261208 D1_METHOD=lift_nsr bash baselines/run_d1_dev.sh monitor
+D1_TAG=calibration2 D1_STEPS=2000 D1_SEED=20261208 D1_METHOD=lift_nsr bash baselines/run_d1_dev.sh monitor
 ```
 
 - 预检需能读取原教师目录下的 `habitat/**/nsr_native_receipts.jsonl` 并验证摘要。沿用原教师编码，未重新采集。失败与未知联合动作退出正向联合模仿，失败联合动作中有回执的成功分量可单独学习。世界模型仍能学习失败记录。
 - 训练与评估使用相同执行器。连续卡住后保留时间成本，按机器人和楼层短期记忆阻塞点，尝试在已观测地图中绕行。首次观测后，允许恢复被截断且通过准入检查的任务单动作。Actor 和重排采用有界风险惩罚，权重分别为 0.10 和 0.25，均待实测。
-- 默认结果在 `$C2_ROOT/d1_<提交前8位>_s20261208_b2000/repair1/lift_nsr/`。查看 `summary.json` 中 `monitor.verified_bc.failed_navigation_kept` 是否为 0，同时检查拒绝样本和局部监督数量。`paired.json` 的 `h3.diagnostics` 和 `h0.diagnostics` 记录各回合的阻塞、空转、绕行结果和任务候选。结合 `evaluation/actions.jsonl` 查看风险调整前后分数。
+- 默认结果在 `$C2_ROOT/d1_<提交前8位>_s20261208_b2000/calibration2/lift_nsr/`。查看 `summary.json` 中 `monitor.verified_bc.failed_navigation_kept` 是否为 0，同时检查拒绝样本和局部监督数量。`paired.json` 的 `h3.diagnostics` 和 `h0.diagnostics` 记录各回合的阻塞、空转、绕行结果和任务候选。结合 `evaluation/actions.jsonl` 查看风险调整前后分数。
 - 比较两组的任务完成、碰撞、每决策碰撞、阻塞、耗时和抓放结果。减少无效前进本身就能降低碰撞计数，需要结合绕行成功和任务完成判断实际改善。多项改动同时启用，无法从这次短训单独确定某个组件的收益。
 - 修复配置仅由本次 D1 短训启用。长训默认配置保持原样。新版本修改了模型和执行器源码，勿用历史权重代替这次新训，也不要绕过源码校验。以下旧权重兼容流程请在历史版本 `6b56aa5` 使用。
+
+### 如何判断这轮修改是否有效
+
+1. 查看 `summary.json` 的 `future.counts`。两步分别看有可执行动作时的 `nonhold`、`nonhold_available` 和 `prior_reversal_to_hold`。未来动作按可用主动候选中最高的执行估计作相对比较，HOLD 保持中性。合法性掩码仍有效，允许主动等待。
+2. 检查 `future.ranking` 的 `strict_reversal_to_noninteraction`、`forecast_strict_interaction`、`interaction_selected` 和 `dev_review`。对正执行估计的合法候选，以当前候选分数标准差为单位。令 p 为综合执行估计，e 为最弱成员经验可靠度较先验 0.8 的相对降幅，最小为 0。当前决策的扣分为 `σ × [e + w × (1-p) × (0.25+0.75e)]`。零概率仍强扣分。仅对已绑定、前置条件满足、无已知阻塞且 e=0 的任务候选加 `0.35σp`。这是待验证的排序参数。H3 日志分别记录 `forecast`、`task_credit`、`risk_cost`、`value`，可逐步核对收益及改判原因。
+3. `monitor.interaction_group` 统计活跃教师更新中语义组严格胜出的次数。它与精确联合动作命中率分开，不能替代闭环执行成功率。结合 `diagnostics` 检查召梯、乘员全部到位、选层、巡检、返程，以及开门后巡检和先抓后放。遇阻的导航每段最多尝试两次局部绕行，电梯登乘失败应有失败回执。
+4. 在同一台 GPU 比较完整策略 P95 和任务完成率。D1 仍使用 Top-8、H3，复用规则与执行预测，按需运行候选恢复。不得把 CPU 子模块耗时当作 GPU 闭环延迟。
 
 ## 历史流程 · 共享路径末点修复后的 Dev 复评
 

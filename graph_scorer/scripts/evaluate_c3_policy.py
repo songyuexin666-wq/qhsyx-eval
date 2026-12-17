@@ -170,6 +170,10 @@ def rerank_trace(policy_out, skills):
         value = float(field('rerank_value')[i])
         row = dict(slot=slot, skills=[SKILLS[int(k)] if 0<=k<len(SKILLS) else None for k in skills[slot]],
                    forecast=forecast, value=value, penalty=value-forecast)
+        if 'log/nsr_rerank_task_credit' in policy_out:
+            row['task_credit'] = float(field('rerank_task_credit')[i])
+            row['risk_cost'] = float(field('rerank_risk_cost')[i])
+            row['net_adjustment'] = row.pop('penalty')
         for key in ('current_rule_prob','decision_probability','kappa'):
             if 'log/nsr_'+key in policy_out:
                 x = float(field(key)[slot])

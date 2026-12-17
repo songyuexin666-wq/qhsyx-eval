@@ -7,7 +7,7 @@ from graph_scorer.c3.planning.contracts import INTERACTION_REQUEST_ARMS, Request
 
 WORKER_OPTIONS = dict(stop_stalled_forward=True, record_route_progress=True,
                       open_contact_memory=True, d1_repair=True)
-AGENT_OPTIONS = dict(d1_repair=True, actor_risk_mode='bounded',
+AGENT_OPTIONS = dict(d1_repair=True, d1_calibrated=True, actor_risk_mode='bounded',
                      actor_risk_weight=.10, final_risk_mode='bounded')
 
 

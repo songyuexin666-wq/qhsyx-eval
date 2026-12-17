@@ -1511,7 +1511,8 @@ def train(args):
             denominator='valid aligned nonterminal teacher rows after optional Q filter')
     if repair:
         manifest['teacher_bc'].update(receipt_gate=True,
-            filter_policy='verified joint successes only, Q filter for navigation, local success marginal on failed joints')
+            filter_policy='verified joint successes only, Q filter for navigation, local success marginal on failed joints',
+            interaction_loss='0.75 group NLL + 0.25 joint CE on matched demonstrations')
         manifest['action_proposal'].update(dev_worker_overrides=WORKER_OPTIONS,
             recovery='post-reset admitted task atoms, single-cell frontiers after HOLD-only menus')
     manifest['frozen_holdout'] = frozen_holdout

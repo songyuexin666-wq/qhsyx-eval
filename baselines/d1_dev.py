@@ -24,7 +24,7 @@ FULL = 'lift_nsr'
 
 
 def short_schedule():
-    return dict(steps=2000,expected_updates=30,opt_warmup=2,anneal_updates=15,
+    return dict(steps=2000,expected_updates=30,opt_warmup=2,anneal_updates=24,
                 filter_warmup=8,bc_scale=.4,interaction_weight=12.)
 
 
@@ -175,6 +175,11 @@ def health(path,window=20,*,completed=None):
         stats['active_interaction_accuracy']=sum(r['bc/interaction_accuracy']*r['bc/interaction_kept']
                                                  for r in active)/kept
     warnings=[]
+    if active and 'bc/group_count' in active[0]:
+        total = sum(r['bc/group_count'] for r in active)
+        hits = sum(r['bc/group_hits'] for r in active)
+        stats['interaction_group'] = dict(hits=hits, rows=total, accuracy=hits/total if total else None)
+        if not hits: warnings.append('no_semantic_teacher_match')
     if active and 'bc/failed_navigation_rejected' in active[0]:
         keys=('failed_navigation_rejected','failed_navigation_kept','unknown_rejected','partial_rows')
         stats['verified_bc']={k:sum(r['bc/'+k] for r in active) for k in keys}
@@ -412,6 +417,20 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
         trace=directory/'evaluation/actions.jsonl'
         verified_file(trace,receipt.get('actions_sha256'))
         summary['future']=future_audit(trace,steps)
+        if repair:
+            future = summary['future']
+            ranking = future['ranking']
+            warnings = []
+            if any(x.get('nonhold_available',0) and not x.get('nonhold',0)
+                   for x in future['counts'].values()):
+                warnings.append('all_available_continuations_chose_hold')
+            if ranking.get('mixed',0) and not ranking.get('interaction_selected',0):
+                warnings.append('no_interaction_selected')
+            if not summary['latency_under_20ms']:
+                warnings.append('latency_target_not_verified')
+            if summary['overall']['task_complete'] < 1:
+                warnings.append('unfinished_dev_episodes')
+            summary['dev_review'] = warnings
     json.dumps(summary,allow_nan=False)
     checked_output(pointer,dict(directory=str(directory),receipt_sha256=file_sha256(directory/'evaluation_receipt.json')))
     return summary,report

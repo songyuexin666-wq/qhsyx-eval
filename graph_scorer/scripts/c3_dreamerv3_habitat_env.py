@@ -1275,17 +1275,26 @@ class HabitatObservedProvider:
         level = float(facility['floor_levels_m'][floor])
         portal = facility['portal_xz']
         robots = tuple(facility['required_occupants'])
+        staged = {}
         for index,robot in enumerate(robots):
             proposal = np.asarray([
                 portal[0]+(index-(len(robots)-1)/2.)*.45,
                 level,portal[1]],dtype=float)
             snapped = np.asarray(self.sim.pathfinder.snap_point(proposal),dtype=float)
-            point = (snapped if np.isfinite(snapped).all()
-                     and abs(float(snapped[1])-level) <= .35 else proposal)
+            on_floor = np.isfinite(snapped).all() and abs(float(snapped[1])-level) <= .35
+            repair = getattr(self, 'd1_repair', False)
+            if repair and not on_floor:
+                return False
+            point = snapped if on_floor else proposal
             if self._closed_door_blocks(
                     self.agents[robot].get_state().position,point,
                     ROBOT_PROFILES[robot]['radius_m']):
+                if repair:
+                    return False
                 raise ValueError(f'elevator boarding route is physically blocked for {robot}')
+            staged[robot] = point
+        # Check the entire boarding group before moving any passenger.
+        for robot,point in staged.items():
             state = self.agents[robot].get_state()
             state.position = point
             self.agents[robot].set_state(state)
@@ -1295,6 +1304,7 @@ class HabitatObservedProvider:
             self.skills.sync_carried(robot,robot,point)
         self.skills.update_robot_state(self._team_positions())
         self.capture()
+        return True
 
     @staticmethod
     def _advance_waypoint(agent, point, action, streak):
@@ -1354,7 +1364,7 @@ class HabitatObservedProvider:
         return self._search_interaction_approach(
             grid, robot, start, goal, control.binding_id, tolerance)
 
-    def _navigation_retry(self, control, path):
+    def _navigation_retry(self, control, path, *, start=None, blocked=None):
         # Spatial memory survives a changing frontier ID. Never change the
         # original destination, use a simulator route, or mark the map itself.
         robot = control.robot_id
@@ -1365,10 +1375,14 @@ class HabitatObservedProvider:
         if not recent:
             return ()
         cells = {self._open_cell(xy) for xy in recent}
-        start = np.asarray(self.agents[robot].get_state().position,dtype=float)
+        if start is None:
+            start = np.asarray(self.agents[robot].get_state().position,dtype=float)
         cells.discard(self._open_cell(start[[0,2]]))
-        cells.discard(self._open_cell(path[-1]))
-        if not any(self._open_cell(p) in cells for p in path):
+        # A blocked endpoint may only be replaced within its original tolerance.
+        if blocked is not None:
+            if self._open_cell(blocked) not in cells:
+                return ()
+        elif not any(self._open_cell(p) in cells for p in path):
             return ()
         grid = self.producer.grid.copy()
         for r,c in cells:
@@ -1450,8 +1464,10 @@ class HabitatObservedProvider:
             # undo real motion before hitting the same blocked waypoint again.
             index = int((progress_indices or {}).get(robot,0))
             original_goal = np.asarray(path[-1],dtype=float)
-            navigation = (getattr(self,'d1_repair',False)
-                          and control.arm in (RequestArm.ASSIGN_STATIC,RequestArm.ASSIGN_FRONTIER))
+            repair = getattr(self,'d1_repair',False)
+            boarding = repair and robot in atomic_endpoint_robots
+            navigation = boarding or (repair and control.arm in (
+                RequestArm.ASSIGN_STATIC,RequestArm.ASSIGN_FRONTIER))
             if navigation:
                 original_goal = np.asarray(self._nav_goals.get(robot,path[-1]),dtype=float)
             interaction = (control.arm in INTERACTION_REQUEST_ARMS
@@ -1486,7 +1502,7 @@ class HabitatObservedProvider:
                         or (robot in atomic_endpoint_robots
                             and np.linalg.norm(candidate[[0,2]]-point[[0,2]]) < 1e-6
                             and np.linalg.norm(requested[[0,2]]-point[[0,2]]) > 1e-6))
-                    if invalid_step and robot in atomic_endpoint_robots:
+                    if invalid_step and robot in atomic_endpoint_robots and not boarding:
                         # Team boarding already has an admitted delivered
                         # same-floor route; preserve that explicit macro.
                         candidate = requested
@@ -1511,7 +1527,7 @@ class HabitatObservedProvider:
                     required_clearance = (radius - .01
                         if self.interaction_clearance_m is None
                         else self.interaction_clearance_m)
-                    if interaction and radius>0 and travel>1e-6:
+                    if (interaction or boarding) and radius>0 and travel>1e-6:
                         samples = int(math.ceil(travel/.05))
                         previous = point
                         for fraction in range(1,samples+1):
@@ -1537,9 +1553,23 @@ class HabitatObservedProvider:
                     if np.linalg.norm(candidate-point) > 1e-6:
                         committed_points.append(candidate.tolist())
                     point = candidate
-                if (interaction and control.arm is RequestArm.OPEN
+                if navigation and blocked is not None:
+                    xy = tuple(map(float,blocked[1][[0,2]]))
+                    key = (robot,self.robot_floor_id[robot])
+                    self._nav_contacts.setdefault(key,{})[xy] = self.segment
+                    if (blocked[0] != 'closed_door' and detours < 2
+                            and xy not in blocked_cells and hasattr(self,'producer')):
+                        blocked_cells.add(xy)
+                        alternate = self._navigation_retry(control, (original_goal,),
+                                                           start=point, blocked=xy)
+                        if alternate:
+                            active_path, index = alternate, 0
+                            detours += 1
+                            continue
+                if (interaction and (control.arm is RequestArm.OPEN or repair)
                         and getattr(self, 'open_contact_memory', False)
-                        and blocked is not None and blocked[0] == 'body_clearance'):
+                        and blocked is not None and (blocked[0] == 'body_clearance'
+                            or (repair and blocked[0] == 'navmesh_step_shortfall'))):
                     self._remember_open_contact(control, blocked[1], requested)
                 if (not interaction or blocked is None
                         or detours >= _MAX_INTERACTION_DETOURS):
@@ -1552,14 +1582,9 @@ class HabitatObservedProvider:
                 active_path = alternate
                 index = 0
                 detours += 1
-            if navigation and blocked is not None:
-                # Remember a witnessed failed approach, never invent an
-                # obstacle from a timeout or a small endpoint discrepancy.
-                xy = tuple(map(float,blocked[1][[0,2]]))
-                key = (robot,self.robot_floor_id[robot])
-                self._nav_contacts.setdefault(key,{})[xy] = self.segment
-            if (control.arm in {RequestArm.ASSIGN_FRONTIER,RequestArm.ASSIGN_STATIC}
-                    and np.linalg.norm(point[[0,2]]-original_goal) > .15):
+            if ((control.arm in {RequestArm.ASSIGN_FRONTIER,RequestArm.ASSIGN_STATIC} or boarding)
+                    and (np.linalg.norm(point[[0,2]]-original_goal) > .15
+                         or (boarding and blocked is not None))):
                 failures[robot] = 'physical_route_endpoint_blocked'
                 if getattr(self, 'stop_stalled_forward', False):
                     self.route_execution_details[robot] = dict(
@@ -1583,8 +1608,11 @@ class HabitatObservedProvider:
                     last_block_reason=(blocked[0] if blocked else ''),
                     last_blocked_waypoint_xyz=(blocked[1].tolist()
                                                if blocked else None))
+            if navigation and detours:
+                self.route_execution_details.setdefault(robot, {}).update(
+                    navigation_replanned=True, immediate_detours=detours)
             self.route_execution_details.setdefault(robot,{})["endpoint_completed"] = bool(
-                control.arm in {RequestArm.ASSIGN_FRONTIER,RequestArm.ASSIGN_STATIC}
+                (control.arm in {RequestArm.ASSIGN_FRONTIER,RequestArm.ASSIGN_STATIC} or boarding)
                 and robot not in failures and np.linalg.norm(point[[0,2]]-original_goal)<=.15)
             state = self.agents[robot].get_state()
             moved = np.linalg.norm(
@@ -1700,7 +1728,8 @@ class HabitatObservedProvider:
             route = routes.get((control.robot_id,control.binding_id))
             if route is not None and control.arm != RequestArm.HOLD:
                 path = route.world_waypoints_xy
-                if (path and control.arm is RequestArm.OPEN
+                if (path and (control.arm is RequestArm.OPEN
+                              or (self.d1_repair and control.arm in INTERACTION_REQUEST_ARMS))
                         and getattr(self, 'open_contact_memory', False)):
                     alternate = self._open_retry_path(control, path)
                     open_retries[control.robot_id] = (path[-1], bool(alternate))
@@ -1728,7 +1757,14 @@ class HabitatObservedProvider:
                 passenger_route = routes.get((robot,control.binding_id))
                 if passenger_route is None or not passenger_route.world_waypoints_xy:
                     raise ValueError('admitted elevator macro lost a passenger route')
-                paths[robot] = list(passenger_route.world_waypoints_xy)
+                path = passenger_route.world_waypoints_xy
+                if self.d1_repair:
+                    passenger = next(c for c in plan.controls if c.robot_id==robot)
+                    alternate = self._navigation_retry(passenger,path)
+                    if alternate:
+                        self._nav_goals[robot] = path[-1]
+                        path = alternate
+                paths[robot] = list(path)
                 elevator_passengers.add(robot)
                 indices[robot] = 0
                 execution_ticks = max(
@@ -1745,8 +1781,10 @@ class HabitatObservedProvider:
         # time. Keep physical contacts, the macro checks and all peer actions.
         stalls = {c.robot_id: 0 for c in plan.controls
                   if getattr(self, 'stop_stalled_forward', False)
-                  and c.arm in (RequestArm.OPEN, RequestArm.ASSIGN_FRONTIER, RequestArm.ASSIGN_STATIC)
-                  and c.robot_id not in elevator_passengers}
+                  and ((c.arm in (RequestArm.OPEN, RequestArm.ASSIGN_FRONTIER, RequestArm.ASSIGN_STATIC)
+                        and c.robot_id not in elevator_passengers)
+                       or (self.d1_repair and (c.arm in INTERACTION_REQUEST_ARMS
+                                               or c.robot_id in elevator_passengers)))}
         skipped = {r: 0 for r in stalls}
         record_progress = getattr(self, 'record_route_progress', False)
         immobile = {r: 0 for r in self.robots}
@@ -1813,7 +1851,13 @@ class HabitatObservedProvider:
                 admitted_endpoint_xz=list(original), open_retry_replanned=changed)
         self._observe_frontier_arrivals(plan,traces,energy)
         for _control,target in elevator_selects:
-            self._stage_elevator_passengers(target,traces)
+            if self.d1_repair:
+                required = self.skills.facilities[target['facility_id']]['required_occupants']
+                if any(r in navigation_failures for r in required):
+                    navigation_failures.setdefault(_control.robot_id,'passenger_route_blocked')
+                    continue
+            if self._stage_elevator_passengers(target,traces) is False:
+                navigation_failures.setdefault(_control.robot_id,'passenger_route_blocked')
         self.capture()
         self.segment += 1
         cutoff = (self.tick+1)*self.dt
@@ -1888,7 +1932,7 @@ class HabitatObservedProvider:
                     self._nav_contacts.clear()
                 # Explicit completion attestation at the successful commit branch.
                 native_skill_status[control.robot_id]='completed'
-                if control.arm is RequestArm.OPEN and getattr(self, 'open_contact_memory', False):
+                if (control.arm is RequestArm.OPEN or self.d1_repair) and getattr(self, 'open_contact_memory', False):
                     self._open_contacts.pop(self._open_key(control), None)
             except ValueError as error:
                 self.skills = skill_checkpoint

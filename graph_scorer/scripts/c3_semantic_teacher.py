@@ -92,6 +92,22 @@ def confirmed_interactions(obs, plan):
     return interaction & obs['nsr_execution_mask'] & (obs['nsr_execution_label'] == 1)
 
 
+def interaction_group(obs, safe, chosen_skill):
+    '''Match the demonstrated executors, skills and mapped entities.
+    Other teammates may navigate or wait but cannot add a different interaction.'''
+    import jax.numpy as jnp
+    valid = obs['candidate_valid']
+    sk = obs['nsr_candidate_skill']
+    en = obs['nsr_candidate_entity']
+    mapped = obs['nsr_candidate_mapped']
+    selected = (chosen_skill[...,None,:]>=4) & (chosen_skill[...,None,:]<=8)
+    selected_en = jnp.take_along_axis(en,safe[...,None,None],-2)
+    bound = mapped & jnp.take_along_axis(mapped,safe[...,None,None],-2)
+    same = (sk==chosen_skill[...,None,:]) & bound & (en>=0) & (en==selected_en)
+    group = valid & jnp.all(jnp.where(selected,same,~((sk>=4)&(sk<=8))),-1)
+    return group
+
+
 def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
                        filter_enabled=False, margin=0., soft_targets=False, *, use_receipts=False, filter_active=True, guard_interactions=False, verified_only=False):
     import jax
@@ -143,14 +159,7 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
         # Restrict interaction smoothing to the demonstrated executors, skills
         # and mapped entities. Teammates need not HOLD. Never move mass onto
         # a different executor or an unbound target.
-        sk = obs['nsr_candidate_skill']
-        en = obs['nsr_candidate_entity']
-        mapped = obs['nsr_candidate_mapped']
-        selected = (chosen_skill[...,None,:]>=4) & (chosen_skill[...,None,:]<=8)
-        selected_en = jnp.take_along_axis(en,safe[...,None,None],-2)
-        bound = mapped & jnp.take_along_axis(mapped,safe[...,None,None],-2)
-        same = (sk==chosen_skill[...,None,:]) & bound & (en>=0) & (en==selected_en)
-        group = valid & jnp.all(jnp.where(selected,same,~((sk>=4)&(sk<=8))),-1)
+        group = interaction_group(obs, safe, chosen_skill)
         exact = jax.nn.one_hot(safe,valid.shape[-1],dtype=jnp.float32)
         other = jnp.where(group & (exact==0),distribution,0.)
         guarded = other + exact*(1.-other.sum(-1,keepdims=True))

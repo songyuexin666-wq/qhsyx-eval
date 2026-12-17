@@ -31,7 +31,9 @@ from c3_condition_effect import (
     imagined_template_pool)
 from c3_feasibility_reasoner import DifferentiableFeasibilityReasoner
 from c3_empirical import decision_reliability
-from c3_nsr_policy import risk_adjusted_return, condition_summary, legal_shortlist, COOPERATION_SCHEMA
+from c3_nsr_policy import (risk_adjusted_return, condition_summary, legal_shortlist,
+                           COOPERATION_SCHEMA)
+from c3_d1_scoring import calibrated_scores, ready_controls, fast_shortlist
 from c3_nsr_baselines import BlackBoxFeasibilityHead, covered_future_target
 from c3_empirical import (KB_MODEL_SCHEMA,KB_KEYS,EXEC_KEYS,ExecutionResidualHead,
     candidate_kb,execution_success_loss,empirical_training_mask)
@@ -111,7 +113,8 @@ def teacher_plan_distribution(candidates, observed_valid, target_plan):
 
 def teacher_behavior_cloning(
         logits, observed_valid, target_plan, teacher_mask, is_last,
-        candidates=None, target_distribution=None, *, row_weight=None, row_weights=None):
+        candidates=None, target_distribution=None, *, row_weight=None, row_weights=None,
+        semantic_group=None):
     """Masked teacher cross entropy, normalized over usable teacher rows.
 
     The inputs are all aligned to the same observation time step. Invalid or
@@ -153,6 +156,18 @@ def teacher_behavior_cloning(
         target_distribution = teacher_plan_distribution(
             candidates, observed_valid, target_plan)
     nll = -(target_distribution * log_probability).sum(-1)
+    group_metrics = {}
+    if semantic_group is not None:
+        # Train the probability of the whole matching set, leaving a quarter
+        # of the original CE for demonstrated teammate coordination.
+        group = semantic_group & observed_valid
+        supervised = usable & jnp.take_along_axis(group, safe_target[..., None], -1)[...,0]
+        logmass = jax.scipy.special.logsumexp(jnp.where(group, log_probability, -1e30), -1)
+        nll = jnp.where(supervised, .25*nll - .75*logmass, nll)
+        best = jnp.max(jnp.where(group, masked_logits, -1e30), -1)
+        other = jnp.max(jnp.where(observed_valid & ~group, masked_logits, -1e30), -1)
+        group_metrics = {'bc/group_hits': (supervised & (best > other)).sum().astype(jnp.float32),
+                         'bc/group_count': supervised.sum().astype(jnp.float32)}
     teacher_count = requested.astype(jnp.float32).sum()
     usable_count = usable.astype(jnp.float32).sum()
     denominator = jnp.maximum(usable_count, 1.)
@@ -192,6 +207,7 @@ def teacher_behavior_cloning(
         'bc/valid_teacher_fraction': (
             usable_count / jnp.maximum(teacher_count, 1.)),
     }
+    metrics.update(group_metrics)
     return loss, metrics
 
 class GraphEncoder(nj.Module):
@@ -1159,6 +1175,13 @@ def align_imagined_support(pool, action, structural):
     return dict(pool, candidate_valid=sampled), metrics
 
 
+def kb_failure_evidence(weakest):
+    # The KB prior is Beta(2,.5). A product of neutral teammates is not evidence.
+    from graph_scorer.c3.world_model.dynamic_semantic_kb import DynamicSemanticKB
+    prior = DynamicSemanticKB.alpha0 / (DynamicSemanticKB.alpha0 + DynamicSemanticKB.beta0)
+    return jnp.clip((prior - weakest) / prior, 0., 1.)
+
+
 def actor_risk_penalty(risk, weight, mode):
     # Positive probabilities express uncertainty. Preserve the conservative
     # zero-probability penalty regardless of the soft penalty coefficient.
@@ -1268,6 +1291,9 @@ class SemanticSetAgent(GraphAgent):
         self.imag_fallback_topk=int(getattr(config,'imag_fallback_topk',0))
         self.plan_risk_weight=float(getattr(config,'plan_risk_weight',1.))
         self.final_risk_mode=str(getattr(config,'final_risk_mode','log'))
+        self.d1_calibrated = bool(getattr(config, 'd1_calibrated', False))
+        if self.d1_calibrated and not (getattr(config, 'd1_repair', False) and self.kb_enabled):
+            raise ValueError('calibrated D1 requires repair and KB')
         self.actor_risk_weight=float(getattr(config,'actor_risk_weight',self.plan_risk_weight))
         self.actor_risk_mode=str(getattr(config,'actor_risk_mode','log'))
         if (self.actor_risk_mode not in ('log','bounded') or self.final_risk_mode not in ('log','bounded')
@@ -1297,6 +1323,8 @@ class SemanticSetAgent(GraphAgent):
         if self.teacher_bc_guarded and (self.teacher_bc_receipts
                                         or not self.kb_enabled or not self.teacher_bc_scale):
             raise ValueError('guarded BC needs KB labels, positive BC and no legacy receipt gate')
+        if self.d1_calibrated and not (self.teacher_bc_guarded and self.teacher_bc_partial):
+            raise ValueError('calibrated D1 requires verified joint and local supervision')
         if self.teacher_bc_partial and not (self.teacher_bc_receipts or self.teacher_bc_guarded):
             raise ValueError('partial BC requires verified receipts')
         if self.teacher_bc_receipts and not self.kb_enabled:
@@ -1591,7 +1619,12 @@ class SemanticSetAgent(GraphAgent):
                     rollout_mode=jnp.asarray(2 if joint else int(origin_template_actions is not None),jnp.int32))
 
     def _rerank_policy(self, feat, obs, scores):
-        slots,mask,ambiguous=legal_shortlist(scores['logits'],obs)
+        calibrated = getattr(self, 'd1_calibrated', False)
+        if calibrated:
+            slots,mask,ambiguous = fast_shortlist(scores['logits'],obs,
+                scores['ready'] & (scores['execution_probability'] > 0))
+        else:
+            slots,mask,ambiguous = legal_shortlist(scores['logits'],obs)
         if self.plan_horizon:
             batch=slots.shape[0]
             repeated={key:jnp.repeat(value,8,axis=0) for key,value in obs.items()}
@@ -1607,7 +1640,15 @@ class SemanticSetAgent(GraphAgent):
             conditions=jnp.full((slots.shape[0],8,*obs['nsr_entity_feasibility'].shape[1:]),jnp.nan)
             matched=jnp.ones_like(mask)
         shortlist, forecast = mask, values
-        if self.plan_horizon:
+        extra = {}
+        if self.plan_horizon and calibrated:
+            gather = lambda key: jnp.take_along_axis(scores[key],slots,-1)
+            # Preserve the forecast mask before scores acquire a finite padding sentinel.
+            mask = mask & matched & jnp.isfinite(values)
+            values,extra = calibrated_scores(values, mask, gather('execution_probability'),
+                                       gather('failure_evidence'), self.plan_risk_weight,
+                                       ready=gather('ready'), return_parts=True)
+        elif self.plan_horizon:
             values=risk_adjusted_return(values,slots,scores,self.plan_risk_weight,
                                         getattr(self,'final_risk_mode','log'))
         mask=mask & matched & jnp.isfinite(values)
@@ -1617,7 +1658,6 @@ class SemanticSetAgent(GraphAgent):
         eligible=obs['candidate_valid'] & jnp.any(selected & mask[...,None],-2)
         empty=~jnp.any(eligible,-1) | ambiguous
         ranked=jnp.where(empty[...,None],scores['logits'],ranked)
-        extra = {}
         if self.plan_horizon and 'future_trace' in predicted:
             extra['future_trace'] = predicted['future_trace'].reshape(batch,8,self.plan_horizon-1,3)
         return ranked,dict(slots=slots,shortlist=shortlist,forecast=forecast,valid=mask,value=values,**extra,
@@ -1639,9 +1679,14 @@ class SemanticSetAgent(GraphAgent):
                 _nsr_fallback_hold=empty if self.feasibility_mode=='blackbox' else jnp.zeros_like(empty))
         if condition is None:
             condition = jax.nn.sigmoid(self._condition_logits(feat,obs)['condition'])
-        pool,result = imagined_template_pool(
-            obs, condition, self.plan_tau, recover=self.recover_uncertain,
-            score_mode=self.plan_score_mode, fallback_topk=self.imag_fallback_topk)
+        if getattr(self,'d1_calibrated',False) and self.imag_fallback_topk:
+            from c3_d1_scoring import lazy_template_pool
+            pool,result = lazy_template_pool(obs, condition, self.plan_tau,
+                self.plan_score_mode, self.imag_fallback_topk)
+        else:
+            pool,result = imagined_template_pool(
+                obs, condition, self.plan_tau, recover=self.recover_uncertain,
+                score_mode=self.plan_score_mode, fallback_topk=self.imag_fallback_topk)
         # A gate score is not a joint success label. Use it only as an
         # imagination prior; keep the execution and condition losses separate.
         proposal = result['gate_score']
@@ -1653,6 +1698,9 @@ class SemanticSetAgent(GraphAgent):
             residual=self.execution_residual(self.feat2tensor(feat),residual_pool,features)
             proposal=proposal*decision_reliability(
                 kappa,residual,self.lambda_res,self.failure_gain,weakest)
+        if getattr(self,'d1_calibrated',False):
+            pool = dict(pool, _d1_hold=obs['nsr_template_hold'],
+                        _d1_failure=kb_failure_evidence(weakest))
         return dict(pool,_nsr_condition=condition,_nsr_rule_prob=result['rule_prob'],
                     _nsr_success_prob=proposal, _nsr_max_gate=result['max_gate'],
                     _nsr_strict_empty=result['strict_empty'], _nsr_recovered=result['recovered'],
@@ -1676,12 +1724,25 @@ class SemanticSetAgent(GraphAgent):
             result['raw_logits'] = result['logits']
             # Keep the full penalty on known zeros. Tune only positive estimates.
             weight = getattr(self, 'actor_risk_weight', self.plan_risk_weight)
-            result['logits'] += actor_risk_penalty(risk, weight, getattr(self,'actor_risk_mode','log'))
+            # Reuse these terms for evaluation diagnostics on the real menu.
+            result.update(kappa=kappa, residual=residual, rule=rules['rule_prob'],
+                          rule_known=rules['known'])
+            if getattr(self,'d1_calibrated',False):
+                result.update(ready=ready_controls(obs),failure_evidence=kb_failure_evidence(weakest))
+                result['logits'] = calibrated_scores(result['raw_logits'], obs['candidate_valid'],
+                    risk, result['failure_evidence'], weight, ready=result['ready'])
+            else:
+                result['logits'] += actor_risk_penalty(risk, weight, getattr(self,'actor_risk_mode','log'))
         if '_nsr_rule_prob' in obs:
             if getattr(self.config,'dev_trace_future',False):
                 result['before_prior'] = result['logits']
-            bias = jnp.log(jnp.maximum(obs.get('_nsr_success_prob',obs['_nsr_rule_prob']),1e-8))
-            result['logits'] = jnp.where(jnp.asarray(obs['candidate_valid'], bool), result['logits'] + bias, -1e30)
+            if getattr(self,'d1_calibrated',False):
+                result['logits'] = calibrated_scores(result['logits'], obs['candidate_valid'],
+                    obs['_nsr_success_prob'], obs['_d1_failure'], self.actor_risk_weight,
+                    hold=obs['_d1_hold'])
+            else:
+                bias = jnp.log(jnp.maximum(obs.get('_nsr_success_prob',obs['_nsr_rule_prob']),1e-8))
+                result['logits'] = jnp.where(jnp.asarray(obs['candidate_valid'], bool), result['logits'] + bias, -1e30)
         return {'plan': embodied.jax.outs.Categorical(result['logits'])}, result
 
     def _select_context(self, context, plan):
@@ -1752,16 +1813,18 @@ class SemanticSetAgent(GraphAgent):
         if self.cooperation_schema:
             out['log/nsr_critic_summary']=condition_summary(obs)
         if self.nsr_enabled and self.feasibility_mode=='nsr':
-            p=jnp.where(obs['nsr_entity_feasibility_known'],obs['nsr_entity_feasibility'],.5)
-            rules=DifferentiableFeasibilityReasoner()(p,
-                obs['nsr_entity_feasibility_applicable'],obs['nsr_entity_feasibility_applicability_known'],
-                obs['nsr_entity_feasibility_known'],obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],
-                obs['nsr_candidate_mapped'],obs['nsr_skill_avail'],obs['nsr_skill_avail_known'])
+            if self.kb_enabled:
+                rules = dict(rule_prob=scores['rule'],known=scores['rule_known'])
+            else:
+                p=jnp.where(obs['nsr_entity_feasibility_known'],obs['nsr_entity_feasibility'],.5)
+                rules=DifferentiableFeasibilityReasoner()(p,
+                    obs['nsr_entity_feasibility_applicable'],obs['nsr_entity_feasibility_applicability_known'],
+                    obs['nsr_entity_feasibility_known'],obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],
+                    obs['nsr_candidate_mapped'],obs['nsr_skill_avail'],obs['nsr_skill_avail_known'])
             out['log/nsr_current_rule_prob']=rules['rule_prob']
             out['log/nsr_current_rule_known']=rules['known']
             if self.kb_enabled:
-                kappa,features=candidate_kb(obs,obs['nsr_candidate_entity'],obs['nsr_candidate_skill'],obs['nsr_candidate_mapped'])
-                residual=self.execution_residual(self.feat2tensor(feat),obs,features)
+                kappa,residual=scores['kappa'],scores['residual']
                 odds=jnp.exp(jnp.clip(self.lambda_res*residual,-30.,30.))
                 out['log/nsr_decision_probability']=scores['execution_probability']
                 probability = scores['execution_probability']
@@ -1955,9 +2018,13 @@ class SemanticSetAgent(GraphAgent):
                 metrics['bc/confirmed_interactions'] = count.astype(jnp.float32)
             else:
                 row_weights = jnp.where(is_interaction,self.teacher_bc_interaction_weight,1.)
+            group = None
+            if self.d1_calibrated:
+                from c3_semantic_teacher import interaction_group
+                group = interaction_group(obs, safe_plan, skills) & confirmed[...,None]
             losses['bc'], bc_metrics = teacher_behavior_cloning(
                 bc_scores, obs['candidate_valid'], teacher_plan, keep, obs['is_last'],
-                target_distribution=distribution,row_weights=row_weights)
+                target_distribution=distribution,row_weights=row_weights,semantic_group=group)
             if self.teacher_bc_partial:
                 from c3_semantic_teacher import partial_bc_loss
                 local, rows = partial_bc_loss(bc_scores, obs, teacher_plan, teacher_mask)

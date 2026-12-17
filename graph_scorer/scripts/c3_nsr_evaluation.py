@@ -63,6 +63,8 @@ def runtime_binding(config, integration):
     if config.get('nsr_recover_uncertain') or config.get('teacher_bc_receipts'):
         files.extend(['scripts/c3_nsr_policy.py', 'scripts/c3_semantic_teacher.py',
                       'scripts/c3_semantic_set.py'])
+    if config.get('d1_calibrated'):
+        files.append('scripts/c3_d1_scoring.py')
     if config.get('d1_repair'):
         files.extend(['scripts/c3_d1_repair.py','scripts/c3_dreamerv3_habitat_env.py'])
     files.extend(GOAL_SOURCES)
