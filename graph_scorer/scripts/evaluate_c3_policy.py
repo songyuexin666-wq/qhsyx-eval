@@ -328,11 +328,26 @@ def evaluate(args):
                 raise ValueError('invalid residual scale')
             overrides['lambda_res']=args.dev_lambda_res
         evaluation_config['dev_settings']=dict(overrides)
+    repair = getattr(args,'dev_d1_repair',False)
+    if dev is not None:
+        saved=json.loads((run/'integration.json').read_text())['nsr_evaluation_binding']['agent']
+        if bool(saved.get('d1_repair')) != repair:
+            raise ValueError('D1 checkpoint and executor profile disagree')
+    if repair:
+        from c3_d1_repair import WORKER_OPTIONS, AGENT_OPTIONS
+        from c3_nsr_evaluation import D1_DATA
+        if dev not in (0,3) or frozen['frozen_sha256']!=D1_DATA or args.nsr_stress_arm:
+            raise ValueError('D1 repair requires the pinned Dev H0/H3 protocol')
+        if any(saved.get(k)!=v for k,v in AGENT_OPTIONS.items()):
+            raise ValueError('D1 repair cannot reuse an incompatible agent')
+        evaluation_config['dev_worker_overrides']=dict(WORKER_OPTIONS)
     config_sha256 = hashlib.sha256(json.dumps(evaluation_config, sort_keys=True).encode()).hexdigest()
     expected = frozen['episodes'][args.start_index:args.start_index + args.episodes]
     if len(expected) != args.episodes:
         raise ValueError('requested more episodes than the fixed holdout contains')
     spec = json.loads(args.worker_spec.read_text())
+    if repair:
+        spec['kwargs'].update(WORKER_OPTIONS)
     stress=spec.get('kwargs',{}).get('nsr_stress_protocol')
     if bool(stress)!=bool(getattr(args,'nsr_stress_arm',None)):
         raise ValueError('stress worker and explicit stress arm must be supplied together')
@@ -365,6 +380,7 @@ def evaluate(args):
         nsr_audit=None; kb_resets=[]
         reward_path = output / 'habitat' / 'worker_000' / 'segment_rewards.jsonl'
         reward_rows_seen = 0
+        receipt_offsets = {}
         episodes = []
         for index, reference in enumerate(expected, start=args.start_index):
             observation = worker.step({'reset': True, 'plan': np.int32(0)})
@@ -484,6 +500,11 @@ def evaluate(args):
                     if agent is not None and args.action_selection == 'greedy':
                         stages = interaction_stages(policy_out,skills,np.asarray(observation[mask_key],bool),slot)
                         candidate_audit['interaction_stages'] = stages
+                        if repair:
+                            keys=('raw_actor','adjusted_actor','decision_probability','current_rule_prob','kappa')
+                            candidate_audit['risk_by_slot'] = {
+                                int(i): {k:float(np.asarray(policy_out['log/nsr_'+k])[0,i]) for k in keys}
+                                for i in np.flatnonzero(observation[mask_key])}
                         if dev:
                             candidate_audit['rerank'] = rerank_trace(policy_out,skills)
                         for stage, items in stages.items():
@@ -562,6 +583,9 @@ def evaluate(args):
                        decisions_with_skill_available=dict(available_skills),
                        decisions_with_skill_selected=dict(selected_skills),
                        failure_reason=last['failure_reason'])
+            if repair:
+                from c3_d1_repair import summarize_execution
+                row['d1_diagnostics'] = summarize_execution(reward_path.parent,current,receipt_offsets)
             row = episode_metrics_v2(rewards, current, **row,
                 reset_seed=actual[2],
                 reset=dict(episode_seed=actual[2], worker_seed=worker.worker_info.get('seed'),
@@ -642,6 +666,7 @@ def main():
     parser.add_argument('--dev-plan-tau', type=float, default=.5)
     parser.add_argument('--dev-plan-risk-weight', type=float, default=None)
     parser.add_argument('--dev-final-risk', choices=('log','bounded'))
+    parser.add_argument('--dev-d1-repair', action='store_true')
     parser.add_argument('--dev-failure-gain', type=float)
     parser.add_argument('--dev-lambda-res', type=float)
     parser.add_argument('--run', type=Path, help='required for actor evaluation')

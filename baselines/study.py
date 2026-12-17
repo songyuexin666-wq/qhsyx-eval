@@ -79,10 +79,12 @@ def full_options(path, arm=None):
     if config.get('policy_transition'):
         args.append('--nsr-policy-transition')
     if config.get('guard_interactions'):
-        if not config['kb'] or not config['filter_bc'] or config.get('receipt_bc') or config.get('partial_bc'):
+        if not config['kb'] or not config['filter_bc'] or config.get('receipt_bc'):
             raise ValueError('guarded interaction BC requires KB and value filtering only')
         args.append('--teacher-bc-guarded')
-    if config.get('partial_bc') and not config.get('receipt_bc'):
+    if config.get('partial_bc') and config.get('guard_interactions'):
+        args.append('--teacher-bc-partial')
+    elif config.get('partial_bc') and not config.get('receipt_bc'):
         raise ValueError('partial supervision requires receipt-aware BC')
     if config.get('recover_uncertain'):
         args.append('--nsr-recover-uncertain')

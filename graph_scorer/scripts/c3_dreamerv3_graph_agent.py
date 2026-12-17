@@ -1159,6 +1159,16 @@ def align_imagined_support(pool, action, structural):
     return dict(pool, candidate_valid=sampled), metrics
 
 
+def actor_risk_penalty(risk, weight, mode):
+    # Positive probabilities express uncertainty. Preserve the conservative
+    # zero-probability penalty regardless of the soft penalty coefficient.
+    if mode not in ('log','bounded'):
+        raise ValueError('invalid actor risk mode')
+    log_prob = jnp.log(jnp.maximum(risk, 1e-8))
+    soft = risk - 1. if mode == 'bounded' else log_prob
+    return jnp.where(risk > 0, weight * soft, log_prob)
+
+
 class SemanticSetAgent(GraphAgent):
     """Set actor with versioned C2 legacy or C3 semantic action dynamics.
 
@@ -1258,6 +1268,11 @@ class SemanticSetAgent(GraphAgent):
         self.imag_fallback_topk=int(getattr(config,'imag_fallback_topk',0))
         self.plan_risk_weight=float(getattr(config,'plan_risk_weight',1.))
         self.final_risk_mode=str(getattr(config,'final_risk_mode','log'))
+        self.actor_risk_weight=float(getattr(config,'actor_risk_weight',self.plan_risk_weight))
+        self.actor_risk_mode=str(getattr(config,'actor_risk_mode','log'))
+        if (self.actor_risk_mode not in ('log','bounded') or self.final_risk_mode not in ('log','bounded')
+                or not math.isfinite(self.actor_risk_weight) or self.actor_risk_weight < 0):
+            raise ValueError('invalid actor or final risk configuration')
         self.failure_gain=float(getattr(config,'failure_gain',0.))
         if (self.plan_score_mode not in ('geo','conjunction') or self.imag_fallback_topk < 0
                 or not 0 < self.plan_tau <= 1 or not all(math.isfinite(x) and x>=0 for x in
@@ -1279,10 +1294,10 @@ class SemanticSetAgent(GraphAgent):
         self.teacher_bc_receipts = bool(getattr(config, 'teacher_bc_receipts', False))
         self.teacher_bc_partial = bool(getattr(config, 'teacher_bc_partial', False))
         self.teacher_bc_guarded = bool(getattr(config,'teacher_bc_guarded',False))
-        if self.teacher_bc_guarded and (self.teacher_bc_receipts or self.teacher_bc_partial
+        if self.teacher_bc_guarded and (self.teacher_bc_receipts
                                         or not self.kb_enabled or not self.teacher_bc_scale):
-            raise ValueError('guarded BC needs KB labels, positive BC and no other receipt modes')
-        if self.teacher_bc_partial and not self.teacher_bc_receipts:
+            raise ValueError('guarded BC needs KB labels, positive BC and no legacy receipt gate')
+        if self.teacher_bc_partial and not (self.teacher_bc_receipts or self.teacher_bc_guarded):
             raise ValueError('partial BC requires verified receipts')
         if self.teacher_bc_receipts and not self.kb_enabled:
             raise ValueError('receipt-aware BC requires KB training labels')
@@ -1660,8 +1675,8 @@ class SemanticSetAgent(GraphAgent):
             result['execution_probability']=risk
             result['raw_logits'] = result['logits']
             # Keep the full penalty on known zeros. Tune only positive estimates.
-            strength = jnp.where(risk > 0, self.plan_risk_weight, 1.)
-            result['logits'] += strength * jnp.log(jnp.maximum(risk,1e-8))
+            weight = getattr(self, 'actor_risk_weight', self.plan_risk_weight)
+            result['logits'] += actor_risk_penalty(risk, weight, getattr(self,'actor_risk_mode','log'))
         if '_nsr_rule_prob' in obs:
             if getattr(self.config,'dev_trace_future',False):
                 result['before_prior'] = result['logits']
@@ -1923,6 +1938,7 @@ class SemanticSetAgent(GraphAgent):
                 self.teacher_bc_filter_enabled,self.teacher_bc_filter_margin,
                 self.teacher_bc_soft_targets, use_receipts=self.teacher_bc_receipts,
                 guard_interactions=self.teacher_bc_guarded,
+                verified_only=self.teacher_bc_guarded and self.teacher_bc_partial,
                 filter_active=step >= self.teacher_bc_filter_warmup_updates)
             safe_plan = jnp.clip(teacher_plan, 0, valid.shape[-1] - 1)
             skills = selected_skills(obs, safe_plan)

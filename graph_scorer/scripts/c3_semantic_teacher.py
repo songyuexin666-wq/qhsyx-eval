@@ -93,7 +93,7 @@ def confirmed_interactions(obs, plan):
 
 
 def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
-                       filter_enabled=False, margin=0., soft_targets=False, *, use_receipts=False, filter_active=True, guard_interactions=False):
+                       filter_enabled=False, margin=0., soft_targets=False, *, use_receipts=False, filter_active=True, guard_interactions=False, verified_only=False):
     import jax
     import jax.numpy as jnp
     valid=jnp.asarray(obs['candidate_valid'],bool)
@@ -122,6 +122,13 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
             failed &= interaction
         confirmed = confirmed_interactions(obs, safe) & jnp.isfinite(pick(values, safe))
         keep = (keep | (requested & aligned & confirmed)) & ~failed
+    if verified_only:
+        if not guard_interactions:
+            raise ValueError('verified joint BC requires interaction guard')
+        # Partial successes use a separate marginal objective. Neither failures
+        # nor missing evidence may become a positive whole-plan example.
+        verified = obs['nsr_execution_mask'] & (obs['nsr_execution_label'] == 1)
+        keep &= verified
     distribution=(semantic_teacher_distribution(obs,safe) if soft_targets else
                   jax.nn.one_hot(safe,valid.shape[-1],dtype=jnp.float32))
     # The row gate alone still rewards low-value alternatives. Return their
@@ -150,6 +157,12 @@ def semantic_bc_policy(logits, values, obs, target_plan, teacher_mask,
         distribution = jnp.where(interaction[...,None],guarded,distribution)
         measured = keep & interaction & pick(group,safe)
         probs = jax.nn.softmax(jnp.where(valid,logits,-1e30),-1)
+        if verified_only:
+            nav_row = requested & aligned & ~interaction & jnp.any(
+                (chosen_skill==0)|(chosen_skill==1)|(chosen_skill==9),-1)
+            audit['bc/failed_navigation_rejected'] = (nav_row & obs['nsr_execution_mask']
+                & (obs['nsr_execution_label']==0)).sum().astype(jnp.float32)
+            audit['bc/unknown_rejected'] = (requested & aligned & ~obs['nsr_execution_mask']).sum().astype(jnp.float32)
         audit['bc/semantic_rows'] = measured.sum().astype(jnp.float32)
         audit['bc/semantic_mass_sum'] = (probs * group * measured[...,None]).sum()
         audit['bc/unknown_interactions_kept'] = (keep & interaction & ~obs['nsr_execution_mask']).sum().astype(jnp.float32)

@@ -1233,6 +1233,14 @@ def train(args):
         spec['kwargs'] = dict(spec.get('kwargs',{}),nsr_enabled=True,nsr_entity_capacity=128)
         if kb_enabled: spec['kwargs']['kb_enabled']=True
     transition = getattr(args, 'nsr_policy_transition', False)
+    repair = getattr(args,'dev_d1_repair',False)
+    if repair:
+        from c3_d1_repair import WORKER_OPTIONS
+        if not (args.steps == 2000 and transition and kb_enabled and args.teacher_bc_guarded
+                and args.teacher_bc_partial and args.teacher_bc_filter_enabled and datasets
+                and not args.teacher_bc_receipts and not spec['kwargs'].get('nsr_stress_protocol')):
+            raise ValueError('D1 repair requires the 2k guarded partial-BC Dev profile')
+        spec['kwargs'].update(WORKER_OPTIONS)
     route_counts = None
     if getattr(args, 'nsr_route_counts', None):
         if not transition:
@@ -1325,6 +1333,9 @@ def train(args):
             value=getattr(args,key,default)
             if value!=default:
                 nested_config['agent'][key]=value
+        if repair:
+            from c3_d1_repair import AGENT_OPTIONS
+            optional.update(AGENT_OPTIONS)
         # Absent defaults preserve existing disabled checkpoint/config identity.
         nested_config['agent'].update({k:v for k,v in optional.items() if v})
         if nsr_enabled:
@@ -1498,6 +1509,11 @@ def train(args):
             receipt_gate=getattr(args,'teacher_bc_receipts',False),
             partial_bc=getattr(args,'teacher_bc_partial',False),
             denominator='valid aligned nonterminal teacher rows after optional Q filter')
+    if repair:
+        manifest['teacher_bc'].update(receipt_gate=True,
+            filter_policy='verified joint successes only, Q filter for navigation, local success marginal on failed joints')
+        manifest['action_proposal'].update(dev_worker_overrides=WORKER_OPTIONS,
+            recovery='post-reset admitted task atoms, single-cell frontiers after HOLD-only menus')
     manifest['frozen_holdout'] = frozen_holdout
     if args.nondeterministic_gpu:
         manifest['jax_deterministic'] = False
@@ -1951,6 +1967,7 @@ def argument_parser():
     p.add_argument('--teacher-bc-receipts', action='store_true')
     p.add_argument('--teacher-bc-guarded', action='store_true')
     p.add_argument('--teacher-bc-partial', action='store_true')
+    p.add_argument('--dev-d1-repair', action='store_true')
     p.add_argument('--plan-tau',type=float,default=.5)
     p.add_argument('--plan-score-mode',choices=('geo','conjunction'),default='conjunction')
     p.add_argument('--imag-fallback-topk',type=int,default=0)

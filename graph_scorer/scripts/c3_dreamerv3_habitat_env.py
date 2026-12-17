@@ -362,7 +362,7 @@ class HabitatObservedProvider:
                  interaction_clearance_m=None,
                  open_contact_memory=False,
                  stop_stalled_forward=False,
-                 record_route_progress=False,
+                 record_route_progress=False, d1_repair=False,
                  rgbd_pixel_stride=4,
                  coverage_scale_m2=100., time_scale_s=6.,
                  collision_scale_count=100., energy_scale_wh=.2,
@@ -455,6 +455,9 @@ class HabitatObservedProvider:
         if type(record_route_progress) is not bool:
             raise ValueError('record_route_progress must be boolean')
         self.record_route_progress = record_route_progress
+        if type(d1_repair) is not bool:
+            raise ValueError('d1_repair must be boolean')
+        self.d1_repair = d1_repair
         if interaction_clearance_m is None:
             self.interaction_clearance_m = None
         else:
@@ -585,6 +588,9 @@ class HabitatObservedProvider:
         self.episode_id = getattr(self, 'frozen_reset_id', None) or f'habitat-observed:{uuid.uuid4().hex}'
         self.tick = self.segment = 0
         self._open_contacts = {}
+        self._nav_contacts = {}
+        self._nav_goals = {}
+        self._restored_tasks = []
         if getattr(self,'nsr_stress',None) is not None: self.nsr_stress.reset()
         self.only_hold_streak = 0
         self.agents = {r: self.sim.initialize_agent(i) for i,r in enumerate(self.robots)}
@@ -857,7 +863,10 @@ class HabitatObservedProvider:
         kw = {k:v for k,v in policy.items() if k not in ('schema_version','provenance','route_facts_by_binding')}
         self.decision = self.runtime.decide(
             **kw,
-            frontier_min_cluster_size=self.frontier_min_cluster_size,
+            # If the regular menu ran out, retry small delivered frontier
+            # clusters without relaxing robot, obstacle or task requirements.
+            frontier_min_cluster_size=(1 if self.d1_repair and self.only_hold_streak
+                                       else self.frontier_min_cluster_size),
             completed_task_ids=self.task_order.completed_task_ids,
             static_hints=tuple(self.skill_target_specs),
             route_facts_builder=GateAwareRouteFactsBuilder(
@@ -940,16 +949,22 @@ class HabitatObservedProvider:
                 if not passenger_hold:
                     return False
             return True
-        menu, evidence = [], []
-        for plan in self.decision.plan_menu:
+        evidence = []
+        def admit(plan):
             active_checks.clear()
             admitted = plan_admissible(plan)
             row = admission_record(plan, active_checks)
             if row['admitted'] != admitted:
                 raise AssertionError('admission evidence disagrees with hard gate')
             evidence.append(row)
-            if admitted:
-                menu.append(plan)
+            return admitted
+        proposed = self.decision.plan_menu
+        menu = [plan for plan in proposed if admit(plan)]
+        # Keep the original frozen initial observation byte-for-byte.
+        if self.d1_repair and self.segment > 0:
+            from c3_d1_repair import restore_task_atoms
+            menu, self._restored_tasks = restore_task_atoms(
+                self.decision.planning_snapshot, proposed, menu, self.max_plan_actions, admit)
         menu = tuple(menu)
         if not menu:
             raise ValueError('skill-state legality removed every joint plan')
@@ -1339,6 +1354,32 @@ class HabitatObservedProvider:
         return self._search_interaction_approach(
             grid, robot, start, goal, control.binding_id, tolerance)
 
+    def _navigation_retry(self, control, path):
+        # Spatial memory survives a changing frontier ID. Never change the
+        # original destination, use a simulator route, or mark the map itself.
+        robot = control.robot_id
+        key = (robot, self.robot_floor_id[robot])
+        recent = {xy: t for xy,t in self._nav_contacts.get(key,{}).items()
+                  if 0 <= self.segment-t <= _OPEN_CONTACT_TTL}
+        self._nav_contacts[key] = recent
+        if not recent:
+            return ()
+        cells = {self._open_cell(xy) for xy in recent}
+        start = np.asarray(self.agents[robot].get_state().position,dtype=float)
+        cells.discard(self._open_cell(start[[0,2]]))
+        cells.discard(self._open_cell(path[-1]))
+        if not any(self._open_cell(p) in cells for p in path):
+            return ()
+        grid = self.producer.grid.copy()
+        for r,c in cells:
+            if 0<=r<grid.shape[0] and 0<=c<grid.shape[1] and grid[r,c]==0:
+                grid[r,c] = -1
+        alternate = self._search_interaction_approach(
+            grid, robot, start, path[-1], control.binding_id, .15)
+        if not alternate or np.linalg.norm(np.asarray(alternate[-1])-path[-1]) > .15:
+            return ()
+        return alternate
+
     def _delivered_interaction_detour(self, robot, start, goal_xz,
                                       blocked_xz, blocked_cells, binding_id,
                                       goal_tolerance_m):
@@ -1409,6 +1450,10 @@ class HabitatObservedProvider:
             # undo real motion before hitting the same blocked waypoint again.
             index = int((progress_indices or {}).get(robot,0))
             original_goal = np.asarray(path[-1],dtype=float)
+            navigation = (getattr(self,'d1_repair',False)
+                          and control.arm in (RequestArm.ASSIGN_STATIC,RequestArm.ASSIGN_FRONTIER))
+            if navigation:
+                original_goal = np.asarray(self._nav_goals.get(robot,path[-1]),dtype=float)
             interaction = (control.arm in INTERACTION_REQUEST_ARMS
                            and robot not in atomic_endpoint_robots)
             observed_goal = getattr(self,'delivered_track_xy',{}).get(
@@ -1455,7 +1500,7 @@ class HabitatObservedProvider:
                         break
                     radius = _navmesh_extra_clearance(
                         self.sim.pathfinder,ROBOT_PROFILES[robot]['radius_m'])
-                    if (interaction and np.linalg.norm(candidate[[0,2]]
+                    if ((interaction or navigation) and np.linalg.norm(candidate[[0,2]]
                             - requested[[0,2]]) > .15):
                         blocked = ('navmesh_step_shortfall',requested)
                         break
@@ -1507,8 +1552,14 @@ class HabitatObservedProvider:
                 active_path = alternate
                 index = 0
                 detours += 1
+            if navigation and blocked is not None:
+                # Remember a witnessed failed approach, never invent an
+                # obstacle from a timeout or a small endpoint discrepancy.
+                xy = tuple(map(float,blocked[1][[0,2]]))
+                key = (robot,self.robot_floor_id[robot])
+                self._nav_contacts.setdefault(key,{})[xy] = self.segment
             if (control.arm in {RequestArm.ASSIGN_FRONTIER,RequestArm.ASSIGN_STATIC}
-                    and np.linalg.norm(point[[0,2]]-np.asarray(path[-1])) > .15):
+                    and np.linalg.norm(point[[0,2]]-original_goal) > .15):
                 failures[robot] = 'physical_route_endpoint_blocked'
                 if getattr(self, 'stop_stalled_forward', False):
                     self.route_execution_details[robot] = dict(
@@ -1636,6 +1687,15 @@ class HabitatObservedProvider:
         elevator_selects = []
         elevator_passengers = set()
         open_retries = {}
+        self._nav_goals = {}
+        if self.d1_repair:
+            from c3_d1_repair import task_audit, frontier_lineages
+            pending = {q.source_task_id for q in queries if q.query_id not in done_before}
+            audit = task_audit(self.decision.planning_snapshot,self.decision.plan_menu,
+                               self.decision.admission_evidence,self._restored_tasks,pending,plan)
+            self.output.mkdir(parents=True,exist_ok=True)
+            with (self.output/'d1_tasks.jsonl').open('a') as stream:
+                stream.write(json.dumps(dict(episode_id=self.episode_id,step=self.segment+1,**audit))+'\n')
         for control in plan.controls:
             route = routes.get((control.robot_id,control.binding_id))
             if route is not None and control.arm != RequestArm.HOLD:
@@ -1645,6 +1705,12 @@ class HabitatObservedProvider:
                     alternate = self._open_retry_path(control, path)
                     open_retries[control.robot_id] = (path[-1], bool(alternate))
                     if alternate:
+                        path = alternate
+                if self.d1_repair and path and control.arm in (
+                        RequestArm.ASSIGN_FRONTIER,RequestArm.ASSIGN_STATIC):
+                    alternate = self._navigation_retry(control,path)
+                    if alternate:
+                        self._nav_goals[control.robot_id] = path[-1]
                         path = alternate
                 paths[control.robot_id] = list(path)
                 indices[control.robot_id] = 0
@@ -1686,6 +1752,7 @@ class HabitatObservedProvider:
         immobile = {r: 0 for r in self.robots}
         goals = {r: open_retries[r][0] if r in open_retries else path[-1]
                  for r, path in paths.items() if path and r not in elevator_passengers}
+        goals.update(self._nav_goals)
         for _ in range(execution_ticks):
             for robot, agent in self.agents.items():
                 point = np.asarray(agent.get_state().position)
@@ -1726,8 +1793,21 @@ class HabitatObservedProvider:
         navigation_failures = self._commit_high_level_route_endpoints(
             plan,paths,traces,atomic_endpoint_robots=elevator_passengers,
             progress_indices=indices)
+        for robot, goal in self._nav_goals.items():
+            self.route_execution_details.setdefault(robot,{}).update(
+                navigation_replanned=True,admitted_endpoint_xz=list(map(float,goal)))
         for robot, count in skipped.items():
-            self.route_execution_details.setdefault(robot, {})['stalled_idle_ticks'] = count
+            details = self.route_execution_details.setdefault(robot,{})
+            details['stalled_idle_ticks'] = count
+            if (self.d1_repair and stalls[robot]>=3 and robot in navigation_failures
+                    and indices[robot]<len(paths.get(robot,()))
+                    and details.get('last_block_reason')=='endpoint_shortfall'):
+                # A failed physical prefix may have no explicit macro blockage.
+                # Store only the witnessed exit and only for a failed dispatch.
+                xy = tuple(map(float,paths[robot][indices[robot]]))
+                key = (robot,self.robot_floor_id[robot])
+                self._nav_contacts.setdefault(key,{})[xy] = self.segment
+                details.update(last_block_reason='stalled_forward',stalled_waypoint_xz=xy)
         for robot, (original, changed) in open_retries.items():
             self.route_execution_details[robot].update(
                 admitted_endpoint_xz=list(original), open_retry_replanned=changed)
@@ -1802,6 +1882,10 @@ class HabitatObservedProvider:
                         receipt['effect']=='shared_door_route_enabled')
                 if receipt['effect'] == 'shared_elevator_floor_transition':
                     self._apply_elevator_transition(receipt,traces)
+                if self.d1_repair and receipt['effect'] in {
+                        'shared_door_route_enabled','shared_door_route_disabled',
+                        'shared_elevator_floor_transition'}:
+                    self._nav_contacts.clear()
                 # Explicit completion attestation at the successful commit branch.
                 native_skill_status[control.robot_id]='completed'
                 if control.arm is RequestArm.OPEN and getattr(self, 'open_contact_memory', False):
@@ -1861,7 +1945,8 @@ class HabitatObservedProvider:
                 controller_mode='observed_astar_waypoint', intended_binding_id=control.binding_id,
                 plan_id=plan.plan_id, admission_id=before.identity, receipt_sha256=receipt_sha,
                 map_evidence_id_at_dispatch=before.metadata['hetero_graph']['provenance']['map_evidence_id'],
-                topology_edge_ids=[], frontier_lineage_ids=[], delivered_coverage_delta_m2=0.,
+                topology_edge_ids=[], delivered_coverage_delta_m2=0.,
+                frontier_lineage_ids=(frontier_lineages(self.decision,control) if self.d1_repair else []),
                 energy_delta=energy[robot], comm_event_delta=0, min_body_clearance_m=0.,
                 mean_body_clearance_m=0., unknown_path_ratio=0., contact_count=collisions[robot],
                 nonzero_control_zero_motion_s=immobile[robot]*self.dt, goal_progress_delta_m=progress,

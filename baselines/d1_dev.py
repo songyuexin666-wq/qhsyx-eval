@@ -41,6 +41,8 @@ def schedule(steps):
 def config_for(root, budget):
     cfg = read(root/'baselines/c2_dev_bc2_guarded.json')
     cfg.update({k:budget[k] for k in ('opt_warmup','anneal_updates','filter_warmup','interaction_weight')})
+    if budget['steps']==2000:
+        cfg.update(partial_bc=True)
     return dict(cfg, policy_transition=True)
 
 
@@ -49,6 +51,8 @@ def train_plan(req, root, budget):
     cmd=list(plan.command)
     if req.method==FULL:
         cmd[cmd.index('--teacher-bc-scale')+1]=str(budget['bc_scale'])
+        if budget['steps']==2000:
+            cmd.append('--dev-d1-repair')
     elif req.method==GRAPH:
         # Historical M1 requires a C5 independent holdout. D1 has a separately
         # pinned unsealed Dev set; no evaluation data are given to either trainer.
@@ -71,6 +75,8 @@ def train_plan(req, root, budget):
             and a.teacher_bc_filter_warmup_updates==budget['filter_warmup']
             and a.teacher_bc_anneal_updates==budget['anneal_updates'] and a.teacher_bc_final_scale==0):
         raise ValueError('D1 完整模型开关不符')
+    if a.dev_d1_repair and not a.teacher_bc_partial:
+        raise ValueError('D1 短训缺少分机器人监督')
     return replace(plan,command=tuple(cmd))
 
 
@@ -169,6 +175,11 @@ def health(path,window=20,*,completed=None):
         stats['active_interaction_accuracy']=sum(r['bc/interaction_accuracy']*r['bc/interaction_kept']
                                                  for r in active)/kept
     warnings=[]
+    if active and 'bc/failed_navigation_rejected' in active[0]:
+        keys=('failed_navigation_rejected','failed_navigation_kept','unknown_rejected','partial_rows')
+        stats['verified_bc']={k:sum(r['bc/'+k] for r in active) for k in keys}
+        if stats['verified_bc']['failed_navigation_kept']:
+            raise ValueError('已失败导航仍进入联合模仿监督')
     if any('imag/invalid_action_rate' not in r for r in rows): warnings.append('missing_invalid_rate')
     if any(not stats['confirmed_by_skill'][k] for k in skills[:4]): warnings.append('missing_confirmed_skill')
     if stats['active_interaction_accuracy'] is None: warnings.append('missing_interaction_accuracy')
@@ -335,6 +346,9 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
         full_config=None,dev_decoder_units=None,dev_bc_arm=None,dev_horizon=h,
         checkpoint=agent,checkpoint_sha256=file_sha256(agent))
     ev=build_plan(req,plan.repo_root)
+    repair = '--dev-d1-repair' in plan.command
+    if repair:
+        ev=replace(ev,command=(*ev.command,'--dev-d1-repair'))
     from c3_nsr_evaluation import D1_TRAIN
     reuse=plan.git_sha==D1_TRAIN and req.method==FULL and req.steps==10000 and h in (0,3)
     if ev.git_sha!=plan.git_sha and not reuse:
@@ -355,6 +369,10 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
     report=read(directory/'evaluation/report.json')
     cfg=dict(report['evaluation_config'])
     dev=cfg.pop('dev_settings',None)
+    if repair:
+        from c3_d1_repair import WORKER_OPTIONS
+        if cfg.get('dev_worker_overrides')!=WORKER_OPTIONS:
+            raise ValueError('D1 短训评估执行器不一致')
     if reuse and ev.git_sha!=plan.git_sha and not (report.get('nsr_audit') or {}).get('dev_migration'):
         raise ValueError('旧权重复评缺少源码兼容审计')
     if (report['code_commit']!=ev.git_sha or report['frozen_sha256']!=FROZEN
@@ -384,6 +402,11 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
         protocol=[cfg,report['policy_platform'],report['discount_gamma']],
         pairs=[{k:r[k] for k in ('scene_id','variant_id','episode_seed','initial_observation_sha256','task_complete')}
                for r in report['episodes']],**stats)
+    if repair:
+        from c3_d1_repair import AGENT_OPTIONS
+        summary.update(dev_worker_overrides=WORKER_OPTIONS,dev_agent_options=AGENT_OPTIONS,
+            diagnostics=[dict(episode=r['index']+1,scene=r['scene_id'],success=r['task_complete'],
+                              **r['d1_diagnostics']) for r in report['episodes']])
     if h==3:
         steps={(r['index'],i+1) for r in report['episodes'] for i in range(r['steps'])}
         trace=directory/'evaluation/actions.jsonl'
@@ -503,15 +526,15 @@ def execute(method,work,env,budget,check,*,eval_only=False):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['plan','check','run','monitor','bounded','recheck','short'])
+    p.add_argument('action',choices=['plan','check','run','monitor','bounded','recheck','short','check-short'])
     p.add_argument('--steps',type=int,default=10000)
     p.add_argument('--method',choices=['both',FULL,GRAPH],default='both')
     a=p.parse_args()
-    if a.action in ('short','recheck'):
+    if a.action in ('short','check-short','recheck'):
         a.method=FULL
-        if a.steps!=(2000 if a.action=='short' else 10000):
+        if a.steps!=(2000 if a.action in ('short','check-short') else 10000):
             raise ValueError('short 仅支持 2000 步，recheck 仅支持 10000 步')
-    budget=short_schedule() if a.steps==2000 and a.action in ('short','monitor') else schedule(a.steps)
+    budget=short_schedule() if a.steps==2000 and a.action in ('short','check-short','monitor') else schedule(a.steps)
     emit(budget)
     if a.action=='plan': return
     root=repo_root()
@@ -544,7 +567,7 @@ def main():
             emit(health(path) if method==FULL else read(path/'checkpoint_status.json')
                  if (path/'checkpoint_status.json').exists() else '尚无检查点')
             continue
-        results[method]=execute(method,work,os.environ,budget,a.action=='check',eval_only=a.action=='recheck')
+        results[method]=execute(method,work,os.environ,budget,a.action in ('check','check-short'),eval_only=a.action=='recheck')
     if a.action=='run' and len(results)==2:
         result=dict(scope='dev_only',full_minus_graph=comparison(results[FULL],results[GRAPH]),
             lift_v1='missing_verified_historical_run',freeze='pending_review')
