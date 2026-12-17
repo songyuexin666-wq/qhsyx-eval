@@ -147,6 +147,7 @@ policy action. No future true menu is provided during imagination.
         output.update(candidate_mapping(frame,self.decision.plan_menu,
                                         max_plans=self.encoder.max_plans))
         output.update(current_templates(snapshot,frame,entity_capacity=self.nsr_entity_capacity,
+            goal_offsets=self.encoder.last_goal_offsets,
             skill_state=self.boundary.metadata.get('skill_state'),
             mission=self.decision.cycle_result.get('mission')))
         graph = self.encoder.last_graph

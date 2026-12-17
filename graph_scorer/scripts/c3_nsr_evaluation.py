@@ -8,6 +8,46 @@ from graph_scorer.c3.planning.canonical import sha256_hex
 from graph_scorer.c3.planning.feasibility_contract import schema_manifest, CHANNELS
 
 HORIZONS=(1,5,10,20)
+D1_DATA='deb03f82662f42fb35c195f9e44d83358abcae6d63f24dd891145e236cdf02d9'
+D1_TRAIN='6ad86d848d25ecf03ebf4c05eb807529fc116e43'
+# Exact old -> new pairs for one reviewed Dev migration only.
+D1_PATCH={
+    "scripts/c3_nsr_policy.py": [
+        "ff0a4433f9ef5164477b750f915ba44858290ef6e463b5339e150add8a74eeef",
+        "0007f945f74488b8e418ffeb0a439c4a20628c4b33a60149a1cbdccd389ddd2f"
+    ],
+    "graph_scorer/c3/world_model/nsr_delivered.py": [
+        "f5225656c5954c8714ea2d91cbb04710e858a09e76c54c9614d3dd30c42b317b",
+        "ee32c69a65205c20d4e7e2b415bedc034699fd96cd52a6ba7d768cd9174e9909"
+    ]
+}
+GOAL_SOURCES={
+    "graph_scorer/c3/planning/candidate_semantics.py": "124e8da76bbad91b7d49aacf317441c844ece94774b3ae0d0c76f47ab1536165",
+    "graph_scorer/c3/world_model/raw_graph.py": "4cf1aa2a0e06a95de1d65bef0e2693cfe8d26f0035847f05224e542d4c1f0b72",
+    "graph_scorer/c3/world_model/upstream_observed.py": "d1a784b563fd61fd53ae1320712437ab3591eb8d6ac23af8bb1de1642252bc9c"
+}
+
+
+def dev_migration(run,experiment,manifest,saved,current):
+    if ((experiment or {}).get('scope')!='dev_engineering_smoke' or manifest.get('independence')
+            or manifest.get('frozen_sha256')!=D1_DATA or manifest.get('nsr_derivation')):
+        return None
+    train=json.loads((Path(run)/'run_manifest.json').read_text())
+    if (train.get('git_sha'),train.get('method'),train.get('suite'),train.get('phase'),
+        train['request'].get('steps'),train['request'].get('stage'))!=(D1_TRAIN,'lift_nsr','dev','smoke',10000,'train'):
+        return None
+    sources=dict(current['sources'])
+    for path,(old,new) in D1_PATCH.items():
+        if sources.get(path)!=new or saved['sources'].get(path)!=old:
+            return None
+        sources[path]=old
+    for path,digest in GOAL_SOURCES.items():
+        if sources.pop(path,None)!=digest:
+            return None
+    if dict(current,sources=sources)!=saved:
+        return None
+    return dict(training_git_sha=D1_TRAIN,eval_sources=current['sources'],
+                reason='delivered_target_xy_and_top8_boundary')
 
 
 def runtime_binding(config, integration):
@@ -23,6 +63,7 @@ def runtime_binding(config, integration):
     if config.get('nsr_recover_uncertain') or config.get('teacher_bc_receipts'):
         files.extend(['scripts/c3_nsr_policy.py', 'scripts/c3_semantic_teacher.py',
                       'scripts/c3_semantic_set.py'])
+    files.extend(GOAL_SOURCES)
     files.extend(['scripts/c3_joint_actions.py', 'scripts/c3_frontier_tracking.py'])
     if config.get('nsr_route_counts') is not None:
         files.append('scripts/c3_route_calibration.py')
@@ -51,9 +92,13 @@ def validate_binding(run, pinned, experiment_path, manifest, agent_config=None):
     # elements.Config restores sequences as tuples. integration.json stores arrays.
     if agent_config is not None and not same_agent_config(agent_config, saved['agent']):
         raise ValueError('NSR checkpoint agent configuration differs from training binding')
-    if saved != runtime_binding(saved['agent'],integration):
-        raise ValueError('NSR rule/condition/KB/model source or prior mismatch')
     experiment=json.loads(Path(experiment_path).read_text()) if experiment_path else None
+    current=runtime_binding(saved['agent'],integration)
+    migration=None
+    if saved!=current:
+        migration=dev_migration(run,experiment,manifest,saved,current)
+        if not migration:
+            raise ValueError('NSR rule/condition/KB/model source or prior mismatch')
     abi_paths={name:Path(run)/name for name in ('nsr_schema.json','worker_spec.json','lineage.json','action_input_schema.json')}
     abi_hashes={name:file_sha256(path) for name,path in abi_paths.items()}
     model_abi=json.loads(abi_paths['nsr_schema.json'].read_text())
@@ -78,7 +123,7 @@ def validate_binding(run, pinned, experiment_path, manifest, agent_config=None):
         validate_checkpoint_audit(pinned,audit)
     if saved['kb_prototype'] is not None or saved['kb_initialization']!='episode_reset_prior_only':
         raise ValueError('prototype evaluation requires audited training-source importer; unavailable')
-    return dict(experiment=experiment,binding=saved,experiment_sha256=file_sha256(experiment_path))
+    return dict(experiment=experiment,binding=saved,experiment_sha256=file_sha256(experiment_path),dev_migration=migration)
 
 
 def audit_kb_reset(directory, observation):

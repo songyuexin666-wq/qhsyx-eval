@@ -258,8 +258,10 @@ class RawGraphFeatures:
             packed_edges[:len(edges)] = edges
             edge_mask[:len(edges)] = 1
         if self.candidate_abi == SEMANTIC_ABI:
+            from ..planning.candidate_semantics import delivered_goal_offsets
+            self.last_goal_offsets = delivered_goal_offsets(graph)
             batch = tensorize_semantic_candidates(
-                decision.planning_snapshot, decision.plan_menu,
+                decision.planning_snapshot, decision.plan_menu, goal_offsets=self.last_goal_offsets,
                 robot_ids=boundary.metadata['robot_ids'], max_plans=self.max_plans,
                 skill_state=boundary.metadata.get('skill_state'),
                 mission=decision.cycle_result.get('mission'))

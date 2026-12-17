@@ -126,7 +126,7 @@ def test_new_model_options_fail_closed(options):
     with pytest.raises(ValueError):raw_model(dict(config(),**options))
 
 
-def test_shortlist_does_not_silently_resolve_indistinguishable_actions():
+def test_shortlist_only_rejects_ties_split_by_capacity():
     obs,_=nsr_observations();obs={k:v[:,0] for k,v in obs.items()}
     duplicate=dict(obs)
     for key in SET_KEYS:
@@ -136,7 +136,13 @@ def test_shortlist_does_not_silently_resolve_indistinguishable_actions():
         else:value[:,:3]=value[:,:1]
         duplicate[key]=value
     _,valid,ambiguous=legal_shortlist(jnp.zeros((1,5)),duplicate)
-    assert bool(ambiguous[0]) and int(valid.sum())==3
+    assert not bool(ambiguous[0]) and int(valid.sum())==3
+    group={k:np.repeat(duplicate[k][:,:1],10,axis=1) for k in SET_KEYS}
+    for count in (8,9):
+        group['candidate_valid'][:]=np.arange(10)<count
+        slots,valid,ambiguous=legal_shortlist(jnp.zeros((1,10)),group)
+        assert len(set(map(int,slots[0])))==int(valid.sum())==8
+        assert bool(ambiguous[0])==(count>8)
 
 
 

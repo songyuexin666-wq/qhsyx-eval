@@ -201,7 +201,7 @@ def teacher_supervision(directory, length):
                 nsr_next_skill_labels=skill_labels,nsr_next_skill_mask=skill_mask)
 
 
-def current_templates(snapshot, frame, *, entity_capacity, skill_state=None, mission=None):
+def current_templates(snapshot, frame, *, entity_capacity, skill_state=None, mission=None, goal_offsets=None):
     """Bounded future action vocabulary: one declared active control + HOLD.
 
     Structural presence is independent of today's route/condition truth. All
@@ -231,7 +231,7 @@ def current_templates(snapshot, frame, *, entity_capacity, skill_state=None, mis
             slots.append(slot)
             entity[slot,j],skill[slot,j],mapped[slot,j]=i,SKILLS.index(context.skill),True
     packed=tensorize_semantic_candidates(snapshot,tuple(plans),robot_ids=frame.robot_ids,
-        max_plans=len(plans),skill_state=skill_state,mission=mission).learning_inputs()
+        max_plans=len(plans),skill_state=skill_state,mission=mission,goal_offsets=goal_offsets).learning_inputs()
     output={}
     for key in LEARNING_KEYS:
         values=np.zeros((count,)+packed[key].shape[1:],packed[key].dtype)

@@ -67,6 +67,67 @@ def verify_episode_start(dataset, reference, spaces, actual_hash, observation=No
                          f"{reference['file']} changed_fields={changed}")
 
 
+def verify_dev_start(worker,dataset,reference,spaces,observation):
+    # The old and new encoders must see exactly the same reset. Never replace
+    # any policy input by values loaded from the recorded future trajectory.
+    from graph_scorer.c3.planning.candidate_semantics import SEMANTIC_FIELDS
+    legacy=dict(observation)
+    fields=worker.decision_evidence('legacy_start_fields')
+    xy=[SEMANTIC_FIELDS.index('relative_goal_'+k) for k in ('x','y')]
+    for key,old in fields.items():
+        short=key.removeprefix('nsr_template_')
+        if short not in ('candidate_semantics','candidate_semantic_known','candidate_unknown'):
+            raise ValueError('unexpected legacy field')
+        new=observation[key]
+        if new.shape!=old.shape or new.dtype!=old.dtype:
+            raise ValueError('candidate ABI changed')
+        if short!='candidate_unknown' and not np.array_equal(np.delete(new,xy,-1),np.delete(old,xy,-1)):
+            raise ValueError('non-coordinate candidate features changed')
+        legacy[key]=old
+    for prefix in ('','nsr_template_'):
+        key=prefix+'candidate_unknown'
+        if key in legacy:
+            known=prefix+'candidate_semantic_known'
+            changed=np.any(legacy[known]!=observation[known],axis=(-1,-2))
+            if np.any((legacy[key]!=observation[key]) & ~changed):
+                raise ValueError('candidate unknown mask changed without coordinate evidence')
+    digest=observation_sha256(legacy,spaces)
+    verify_episode_start(dataset,reference,spaces,digest,legacy)
+    return digest
+
+
+def physical_tie(worker,observation,policy_out):
+    from c3_semantic_set import semantic_descriptor_numpy
+    valid=np.asarray(observation['candidate_valid'],bool)
+    logits=np.asarray(policy_out['log/policy_logits'])[0]
+    if not valid.any() or not np.isfinite(logits[valid]).all():
+        raise ValueError('empty candidates or nonfinite policy scores')
+    tied=np.flatnonzero(valid & (logits==logits[valid].max())).tolist()
+    if len(tied)<2:
+        raise ValueError('unresolved flag without a top-score tie')
+    coords=worker.decision_evidence('physical_targets',tied)
+    descriptors=semantic_descriptor_numpy(observation)
+    # Coordinates and path geometry distinguish shared waypoints. If no
+    # physical distinction survives, fail rather than silently using a slot.
+    keys=[hashlib.sha256(json.dumps(target,allow_nan=False,separators=(',',':')).encode()
+          +descriptors[i].astype('<f4').tobytes()).hexdigest() for i,target in zip(tied,coords,strict=True)]
+    if keys.count(min(keys))!=1:
+        raise ValueError('physically indistinguishable maximum after delivered target tie-break')
+    slot=tied[keys.index(min(keys))]
+    return slot,dict(count=len(tied),target_sha256=min(keys),resolution='delivered_geometry')
+
+
+def correct_previous_action(carry,slot,batch,model):
+    import jax
+    from c3_semantic_set import semantic_descriptor_numpy, fixed_action_context_numpy
+    context=(semantic_descriptor_numpy if model.action_input=='semantic_action_v2'
+             else fixed_action_context_numpy)(batch)[0,slot]
+    previous=carry[-1]
+    def put(key,value):
+        return [jax.device_put(value,previous[key][0].sharding)]
+    return (*carry[:-1],dict(previous,plan=put('plan',np.int32(slot)),_semantic=put('_semantic',context)))
+
+
 def interaction_stages(policy_out, skills, valid, selected):
     """Count skills once per decision. Score ties include every maximum."""
     from graph_scorer.c3.planning.feasibility_contract import INTERACTION_SKILLS, SKILLS
@@ -88,6 +149,8 @@ def interaction_stages(policy_out, skills, valid, selected):
         stages['forecast_valid'] = names(slots[mask])
         for name in ('forecast','value'):
             stages[name+'_best'] = names(slots[maxima(field('rerank_'+name),mask)])
+        if 'log/nsr_rerank_shortlist_ambiguous' in policy_out and field('rerank_shortlist_ambiguous'):
+            stages['shortlist_boundary_tie']=['decisions']
         if field('rerank_fallback'):
             stages['fallback'] = ['decisions']
     return stages
@@ -313,7 +376,14 @@ def evaluate(args):
             if actual != wanted:
                 raise ValueError(f'holdout episode {index} changed: {actual} != {wanted}')
             start_hash = observation_sha256(observation, actual_spaces)
-            verify_episode_start(args.dataset, reference, actual_spaces, start_hash, observation)
+            frozen_start_hash=start_hash
+            try:
+                verify_episode_start(args.dataset, reference, actual_spaces, start_hash, observation)
+            except ValueError:
+                from c3_nsr_evaluation import D1_DATA
+                if args.require_independent or frozen.get('independence') or frozen['frozen_sha256']!=D1_DATA:
+                    raise
+                frozen_start_hash=verify_dev_start(worker,args.dataset,reference,actual_spaces,observation)
             if 'kb_reliability' in observation:
                 from c3_nsr_evaluation import audit_kb_reset
                 kb_resets.append(audit_kb_reset(worker.worker_info['nsr_directory'],observation))
@@ -352,6 +422,7 @@ def evaluate(args):
             available_skills = Counter()
             stage_counts = {}
             stage_latency=[]
+            resolved_ties=0
             for step in range(args.max_segments):
                 decision_start=time.perf_counter()
                 if agent is None:
@@ -370,12 +441,22 @@ def evaluate(args):
                 if agent is not None:
                     from profile_c3_latency_and_menu import synchronize_tree
                     synchronize_tree((carry,action,policy_out))
-                policy_ms=(time.perf_counter()-decision_start)*1000
+                tie_audit=None
+                if agent is not None and np.any(policy_out.get('log/empty_candidates', False)):
+                    raise ValueError(f'empty legal candidates index={index} step={step+1}')
                 if agent is not None and np.any(policy_out.get('log/invalid_execution_probability', False)):
                     raise FloatingPointError('invalid execution probability on a legal candidate')
-                if agent is not None and any(bool(np.asarray(policy_out.get(key, False)).any())
-                        for key in ('log/empty_candidates', 'log/unresolved_semantic_tie')):
-                    raise ValueError('semantic policy has no unique valid physical selection')
+                if agent is not None and np.any(policy_out.get('log/unresolved_semantic_tie',False)):
+                    if args.require_independent or frozen.get('independence') or stress or mode!='eval':
+                        raise ValueError('unresolved semantic tie outside standard Dev')
+                    try:
+                        slot,tie_audit=physical_tie(worker,observation,policy_out)
+                    except ValueError as exc:
+                        raise ValueError(f'physical tie index={index} step={step+1}: {exc}') from exc
+                    carry=correct_previous_action(carry,slot,batch,agent.model)
+                    synchronize_tree(carry)
+                    resolved_ties+=1
+                policy_ms=(time.perf_counter()-decision_start)*1000
                 mask_key = 'candidate_valid' if 'candidate_valid' in observation else 'candidatevalid'
                 if not np.asarray(observation[mask_key])[slot]:
                     raise ValueError(f'policy selected invalid plan {slot}')
@@ -428,7 +509,7 @@ def evaluate(args):
                     stream.write(json.dumps(dict(index=index,
                         decision_step=step + 1, plan_slot=slot,
                         candidate_audit=candidate_audit,
-                        ranking=ranking)) + '\n')
+                        physical_tie=tie_audit,ranking=ranking)) + '\n')
                 worker_start=time.perf_counter()
                 try:
                     observation = worker.step({'reset': False,
@@ -504,6 +585,8 @@ def evaluate(args):
                     alternatives_available=sum(d['alternative_available'] for d in decisions))
                 row['nsr_stress'].update(decisions=decisions,recovery=recovery(stress,decisions,faults))
             row['stage_latency']=stage_latency
+            row['physical_tie_count']=resolved_ties
+            row['verified_frozen_start_sha256']=frozen_start_hash
             # Keep prior Dev report fields as aliases of the v2 accounting.
             totals = row['physical_totals']
             row.update(gamma=row['discount_gamma'], simulated_time_s=totals['time_s'],
@@ -525,6 +608,7 @@ def evaluate(args):
                       policy_platform=(args.policy_platform if agent is not None
                                        else None),
                       policy_impl_sha256=agent_source_sha256,
+                      physical_tie_count=sum(r['physical_tie_count'] for r in episodes),
                       checkpoint_id=pinned['id'] if pinned else None,
                       checkpoint_agent_sha256=pinned['agent_sha256'] if pinned else None,
                       checkpoint=pinned, discount_gamma=DISCOUNT_GAMMA,

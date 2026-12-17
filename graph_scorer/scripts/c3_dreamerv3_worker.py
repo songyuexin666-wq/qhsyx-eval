@@ -42,6 +42,43 @@ def worker_metadata(env, spec):
         scene_assignment=assignment)
 
 
+def legacy_start_fields(env):
+    """Rebuild only the waypoint-era candidate fields at the same delivered reset."""
+    from graph_scorer.c3.planning.candidate_semantics import tensorize_semantic_candidates
+    from graph_scorer.c3.world_model.nsr_delivered import current_templates
+    if env.writer.count!=0:
+        raise ValueError('reset evidence requested after a decision')
+    snapshot=env.decision.planning_snapshot
+    args=dict(skill_state=env.boundary.metadata.get('skill_state'),
+              mission=env.decision.cycle_result.get('mission'))
+    raw=tensorize_semantic_candidates(snapshot,env.decision.plan_menu,robot_ids=env.robot_ids,
+                                      max_plans=env.encoder.max_plans,**args).learning_inputs()
+    if env.nsr_enabled:
+        raw.update(current_templates(snapshot,env.provider.nsr_frame,entity_capacity=env.nsr_entity_capacity,**args))
+    return {k:v for k,v in raw.items() if k.removeprefix('nsr_template_') in
+            ('candidate_semantics','candidate_semantic_known','candidate_unknown')}
+
+
+def physical_targets(env, slots):
+    """Ordered by robot. Never include menu, plan, target or binding identifiers."""
+    snapshot=env.decision.planning_snapshot
+    output=[]
+    for slot in slots:
+        controls={c.robot_id:c for c in env.decision.plan_menu[slot].controls}
+        targets=[]
+        for robot in env.robot_ids:
+            control=controls[robot]
+            key=(robot,control.binding_id)
+            route=snapshot.route_for(*key) if control.binding_id else None
+            offset=path=None
+            if route is not None and route.delivered:
+                offset=env.encoder.last_goal_offsets.get(key)
+                path=tuple(tuple(map(float,xy)) for xy in route.world_waypoints_xy)
+            targets.append((control.arm.value,offset,path))
+        output.append(targets)
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--fd', type=int, required=True)
@@ -66,6 +103,12 @@ def main():
             command, value = conn.recv()
             if command == 'close':
                 break
+            if command == 'legacy_start_fields':
+                conn.send(('ok',legacy_start_fields(env)))
+                continue
+            if command == 'physical_targets':
+                conn.send(('ok',physical_targets(env,value)))
+                continue
             if command == 'teacher_plan':
                 result = env.provider.observed_teacher_plan(**value)
                 conn.send(('ok', int(result)))

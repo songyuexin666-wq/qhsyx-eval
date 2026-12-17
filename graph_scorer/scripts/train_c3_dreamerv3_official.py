@@ -377,6 +377,12 @@ class WorkerEnv:
         self.send(('step', action))
         return self.receive()
 
+    def decision_evidence(self,command,slots=None):
+        if command not in ('legacy_start_fields','physical_targets') or self.awaiting_description or self.pending_initial:
+            raise ValueError('invalid observation evidence request')
+        self.conn.send((command,slots))
+        return self._receive()
+
     def observed_teacher_plan(self, *, seed, step):
         """Query a collection-only policy without advancing Habitat."""
         if self.awaiting_description or self.pending_initial:

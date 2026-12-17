@@ -4,7 +4,7 @@ umask 077
 cd "$(dirname "$0")/.."
 repo=$PWD
 mode=${1:-check}
-case "$mode" in plan|check|run|monitor|bounded) ;; *) echo "Usage: bash $0 plan|check|run|monitor|bounded"; exit 2;; esac
+case "$mode" in plan|check|run|monitor|bounded|recheck|short) ;; *) echo "Usage: bash $0 plan|check|run|monitor|bounded|recheck|short"; exit 2;; esac
 session=$(bash Coding/start_session.sh "Step D1 Dev $mode")
 export C2_ROOT=${C2_ROOT:-/home/aslam/c3/outputs_ijcai2027/yuexin/c2_complete_20261214_224726}
 if [[ "$mode" != plan ]]; then
@@ -16,6 +16,7 @@ cd "$repo"
 export PYTHONPATH="$repo/baselines:$repo/graph_scorer/scripts:$repo/graph_scorer:$repo/third_party/dreamerv3:$repo"
 PY=${PY:-/home/aslam/anaconda3/envs/c3-dreamer/bin/python}
 steps=${D1_STEPS:-10000}
+if [[ "$mode" == short ]]; then steps=2000; fi
 tag=${D1_TAG:-first}
 export D1_SEED=${D1_SEED:-20261208}
 [[ "$tag" =~ ^[A-Za-z0-9_-]+$ && "$steps" =~ ^[0-9]+$ && "$D1_SEED" =~ ^[0-9]+$ ]] || exit 2

@@ -56,17 +56,21 @@ def legal_shortlist(logits, obs):
     keys=descriptor_tiebreak(obs)
     remaining=valid
     slots=[]; masks=[]
-    ambiguous=jnp.zeros(valid.shape[:-1],bool)
+    # Ties inside the shortlist are reranked together. Only a split
+    # equivalence class makes membership depend on the menu order.
     for index in range(8):
         eligible=(remaining & interaction if index<4 else remaining)
         # Fewer than four interactions: fill remaining capacity from all legal.
         eligible=jnp.where(jnp.any(eligible,-1,keepdims=True),eligible,remaining)
         available=jnp.any(eligible,-1)
-        slot,tied=semantic_argmax(logits,dict(obs,candidate_valid=eligible),keys)
-        ambiguous=ambiguous | (available & tied)
+        slot,_=semantic_argmax(logits,dict(obs,candidate_valid=eligible),keys)
         slots.append(slot);masks.append(available)
         remaining=remaining & ~(jnp.arange(valid.shape[-1])==slot[...,None])
-    return jnp.stack(slots,-1),jnp.stack(masks,-1),ambiguous
+    slots,masks=jnp.stack(slots,-1),jnp.stack(masks,-1)
+    split=masks[...,None] & remaining[...,None,:]
+    for field in (logits,*keys):
+        split &= field[...,None,:] == jnp.take_along_axis(field,slots,-1)[...,None]
+    return slots,masks,jnp.any(split,axis=(-2,-1))
 
 def _select_topk_mask(score, eligible, pool, k):
     """Select up to k eligible templates using permutation-equivariant tie-breaking."""

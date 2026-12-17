@@ -130,8 +130,22 @@ class SemanticCandidateBatch:
                                          label_source=list(sources)))
 
 
+def delivered_goal_offsets(graph):
+    """The assignment table has zero placeholders for missing targets.
+    Require a resolved delivered node; a genuine zero offset is valid.
+    """
+    offsets = {}
+    for key, features in graph.assignment_route_features.items():
+        context = graph.binding_contexts.get(key[1])
+        if (context is None or not context.target_type or
+                context.target_id not in graph.id_to_index.get(context.target_type, {})):
+            continue
+        offsets[key] = tuple(map(float, features[:2]))
+    return offsets
+
+
 def tensorize_semantic_candidates(snapshot, plans, *, robot_ids, max_plans,
-                                  skill_state=None, mission=None):
+                                  skill_state=None, mission=None, goal_offsets=None):
     """Pack a complete joint menu without consulting graph or menu indices.
 
     Missing binding evidence (e.g. a KEEP incumbent) stays unknown. A HOLD
@@ -231,11 +245,14 @@ def tensorize_semantic_candidates(snapshot, plans, *, robot_ids, max_plans,
                 if facts.delivered:
                     route[p, j] = [getattr(facts, name) for name in ROUTE_FIELDS]
                     rk[p, j] = True
-                    if facts.world_waypoints_xy:
+                    offset = (goal_offsets or {}).get((robot,control.binding_id))
+                    if offset is None and facts.world_waypoints_xy:
                         goal = facts.world_waypoints_xy[-1]
                         pose = capabilities[robot].pose_xy
-                        put('relative_goal_x', goal[0] - pose[0])
-                        put('relative_goal_y', goal[1] - pose[1])
+                        offset = (goal[0]-pose[0],goal[1]-pose[1])
+                    if offset is not None:
+                        put('relative_goal_x',offset[0])
+                        put('relative_goal_y',offset[1])
             observed = targets.get(control.target_id, {})
             state_applicable[p, j] = control.arm != RequestArm.HOLD
             if observed.get('observed'):

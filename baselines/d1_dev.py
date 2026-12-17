@@ -23,6 +23,11 @@ GRAPH = 'dreamerv3_graph'
 FULL = 'lift_nsr'
 
 
+def short_schedule():
+    return dict(steps=2000,expected_updates=30,opt_warmup=2,anneal_updates=15,
+                filter_warmup=8,bc_scale=.4,interaction_weight=12.)
+
+
 def schedule(steps):
     if type(steps) is not int or not 10000 <= steps <= 20000 or steps % 2:
         raise ValueError('D1 仅接受 10000–20000 偶数环境步')
@@ -330,7 +335,9 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
         full_config=None,dev_decoder_units=None,dev_bc_arm=None,dev_horizon=h,
         checkpoint=agent,checkpoint_sha256=file_sha256(agent))
     ev=build_plan(req,plan.repo_root)
-    if ev.git_sha!=plan.git_sha:
+    from c3_nsr_evaluation import D1_TRAIN
+    reuse=plan.git_sha==D1_TRAIN and req.method==FULL and req.steps==10000 and h in (0,3)
+    if ev.git_sha!=plan.git_sha and not reuse:
         raise ValueError('训练与评估代码不同')
     pointer=work/('graph.eval' if h is None else f'h{h}.eval')
     if pointer.exists():
@@ -348,7 +355,9 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
     report=read(directory/'evaluation/report.json')
     cfg=dict(report['evaluation_config'])
     dev=cfg.pop('dev_settings',None)
-    if (report['code_commit']!=plan.git_sha or report['frozen_sha256']!=FROZEN
+    if reuse and ev.git_sha!=plan.git_sha and not (report.get('nsr_audit') or {}).get('dev_migration'):
+        raise ValueError('旧权重复评缺少源码兼容审计')
+    if (report['code_commit']!=ev.git_sha or report['frozen_sha256']!=FROZEN
             or identities(report['episodes'],3)!=expected or report['checkpoint_agent_sha256']!=req.checkpoint_sha256
             or report.get('independence') or report['policy_platform']!='cuda'
             or report['discount_gamma']!=EVALUATION_GAMMA or report['checkpoint_id']!=agent.parent.name
@@ -364,6 +373,11 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
     p95=stats['policy_p95_ms']
     summary=dict(scope='dev_smoke',method=req.method,seed=req.seed,steps=req.steps,cups_id=cups,
         train=str(train),evaluation=str(directory),train_sha=plan.git_sha,eval_sha=ev.git_sha,
+        physical_tie_count=report.get('physical_tie_count',0),
+        shortlist_boundary_ties=sum(r.get('interaction_stages',{}).get('shortlist_boundary_tie',{}).get('decisions',0)
+                                    for r in report['episodes']),
+        legacy_reset_checks=sum(r.get('verified_frozen_start_sha256',r['initial_observation_sha256'])
+                                !=r['initial_observation_sha256'] for r in report['episodes']),
         eval_horizon=h,frozen_sha256=FROZEN,checkpoint_agent_sha256=req.checkpoint_sha256,
         report_sha256=receipt['report_sha256'],latency_under_20ms=(p95<20 if p95 is not None
             and report['policy_platform']=='cuda' and stats['timed_decisions']>=20 else None),
@@ -380,7 +394,22 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
     return summary,report
 
 
-def execute(method,work,env,budget,check):
+def old_training(env,budget,method,work):
+    from c3_nsr_evaluation import D1_TRAIN
+    if method!=FULL or budget['steps']!=10000:
+        return None
+    seed=int(env.get('D1_SEED','20261208'))
+    candidate=Path(env['C2_ROOT'])/f'd1_{D1_TRAIN[:8]}_s{seed}_b10000'/work.parent.name/FULL
+    if candidate==work or ((work/'training.path').exists() and not (work/'reuse.json').exists()):
+        return None
+    if not (candidate/'training.path').is_file() and not (work/'reuse.json').exists():
+        return None
+    if not (candidate/'training.complete.json').is_file():
+        raise ValueError('旧训练无完成回执，拒绝自动重训')
+    return candidate
+
+
+def execute(method,work,env,budget,check,*,eval_only=False):
     root=repo_root()
     ref=Path(env['C2_ROOT'])/'fusion_637f31be/first'
     train,data,spec=[Path(env[k]).resolve() for k in ('DEV_TRAIN_SPEC','DEV_DATA','DEV_EVAL_SPEC')]
@@ -400,13 +429,34 @@ def execute(method,work,env,budget,check):
             view=work/'graph_worker.json'
             checked_output(view,source)
             req=replace(req,worker_spec=view)
+    old=old_training(env,budget,method,work)
+    if eval_only and not old and not (work/'training.complete.json').is_file():
+        raise ValueError('未找到已完成的 D1 训练，复评模式不会启动训练')
     if method==FULL:
-        cfg=work/'config.json'
+        cfg=(old or work)/'config.json'
         content=config_for(root,budget)
-        checked_output(cfg,content)
+        if old:
+            if read(cfg)!=content: raise ValueError('旧权重的训练配置不匹配')
+        else:
+            checked_output(cfg,content)
         req=replace(req,teacher=ref/'teacher',teacher_pool=ref/'pool.json',full_config=cfg,
                     dev_decoder_units=128,dev_bc_arm='annealed')
     plan=train_plan(req,root,budget)
+    if old:
+        from c3_nsr_evaluation import D1_TRAIN
+        plan=replace(plan,git_sha=D1_TRAIN)
+        source=Path((old/'training.path').read_text().strip())
+        agent=trained(plan,source,budget)
+        receipt=training_receipt(source,agent)
+        if read(old/'training.complete.json')!=receipt:
+            raise ValueError('旧模型与原始训练证据不一致')
+        print('复用已验证的 10k Dev 权重',agent,flush=True)
+        if check: return
+        checked_output(work/'reuse.json',dict(path=str(old),sha256=file_sha256(old/'training.complete.json')))
+        checked_output(work/'training.complete.json',receipt)
+        if not (work/'training.path').exists():
+            with (work/'training.path').open('x') as f:
+                f.write(str(source)+'\n')
     if check:
         verify_run_preconditions(plan)
         print('D1 Dev 预检通过',method,plan.shell_command(),flush=True)
@@ -414,6 +464,7 @@ def execute(method,work,env,budget,check):
     pointer=work/'training.path'
     completed=work/'training.complete.json'
     if not pointer.exists():
+        if eval_only: raise ValueError('复评缺少训练路径')
         if completed.exists() or any(work.glob('*.eval')) or (work/'summary.json').exists():
             raise ValueError('训练路径丢失，已有结果目录拒绝再次训练')
         print('Training',plan.run_dir,flush=True)
@@ -452,11 +503,15 @@ def execute(method,work,env,budget,check):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['plan','check','run','monitor','bounded'])
+    p.add_argument('action',choices=['plan','check','run','monitor','bounded','recheck','short'])
     p.add_argument('--steps',type=int,default=10000)
     p.add_argument('--method',choices=['both',FULL,GRAPH],default='both')
     a=p.parse_args()
-    budget=schedule(a.steps)
+    if a.action in ('short','recheck'):
+        a.method=FULL
+        if a.steps!=(2000 if a.action=='short' else 10000):
+            raise ValueError('short 仅支持 2000 步，recheck 仅支持 10000 步')
+    budget=short_schedule() if a.steps==2000 and a.action in ('short','monitor') else schedule(a.steps)
     emit(budget)
     if a.action=='plan': return
     root=repo_root()
@@ -489,7 +544,7 @@ def main():
             emit(health(path) if method==FULL else read(path/'checkpoint_status.json')
                  if (path/'checkpoint_status.json').exists() else '尚无检查点')
             continue
-        results[method]=execute(method,work,os.environ,budget,a.action=='check')
+        results[method]=execute(method,work,os.environ,budget,a.action=='check',eval_only=a.action=='recheck')
     if a.action=='run' and len(results)==2:
         result=dict(scope='dev_only',full_minus_graph=comparison(results[FULL],results[GRAPH]),
             lift_v1='missing_verified_historical_run',freeze='pending_review')

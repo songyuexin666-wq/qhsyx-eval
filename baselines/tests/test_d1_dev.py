@@ -260,3 +260,51 @@ def test_confirmed_coverage_before_annealing_only(tmp_path):
     stats=d.health(tmp_path)
     assert stats['confirmed_by_skill']['pick']==0 and stats['active_interaction_accuracy']==.25
     assert {'missing_confirmed_skill','missing_invalid_rate'}<=set(stats['warnings'])
+
+
+def test_d1_short_budget_and_read_only_recheck(tmp_path,monkeypatch):
+    from c3_nsr_evaluation import D1_TRAIN
+    root=d.repo_root()
+    env=dict(C2_ROOT=str(tmp_path),DEV_TRAIN_SPEC=str(tmp_path/'train'),
+        DEV_EVAL_SPEC=str(tmp_path/'spec'),DEV_DATA=str(tmp_path/'data'),CUPS_ID='cup')
+    monkeypatch.setattr(d,'inputs',lambda *args:[])
+    monkeypatch.setattr(d,'run',lambda *a,**kw:pytest.fail('unexpected training'))
+    work=tmp_path/'new/first'/d.FULL
+    budget=d.schedule(10000)
+    with pytest.raises(ValueError,match='未找到'):
+        d.execute(d.FULL,work,env,budget,False,eval_only=True)
+    short=d.short_schedule()
+    cfg=tmp_path/'short.json'
+    d.write_once(cfg,d.config_for(root,short))
+    req=d.ExperimentRequest(method=d.FULL,steps=2000,teacher=tmp_path,teacher_pool=tmp_path,
+        full_config=cfg,dev_decoder_units=128,dev_bc_arm='annealed')
+    cmd=d.train_plan(req,root,short).command
+    assert cmd[cmd.index('--steps')+1]=='2000' and short['expected_updates']==30
+    old=tmp_path/f'd1_{D1_TRAIN[:8]}_s20261208_b10000/first'/d.FULL
+    old.mkdir(parents=True)
+    (old/'training.path').write_text(str(tmp_path/'model'))
+    with pytest.raises(ValueError,match='完成回执'):
+        d.old_training(env,budget,d.FULL,work)
+    d.write_once(old/'training.complete.json',{'test':True})
+    d.write_once(old/'config.json',d.config_for(root,budget))
+    assert d.old_training(env,budget,d.FULL,work)==old
+    assert d.old_training(env,budget,d.GRAPH,work) is None
+    assert d.old_training(env,short,d.FULL,work) is None
+    monkeypatch.setattr(d,'trained',lambda plan,directory,budget:directory/'ckpt/id/agent.pkl')
+    monkeypatch.setattr(d,'training_receipt',lambda *args:dict(test=False))
+    with pytest.raises(ValueError,match='原始训练证据'):
+        d.execute(d.FULL,work,env,budget,False,eval_only=True)
+    assert not (work/'training.path').exists()
+    monkeypatch.setattr(d,'training_receipt',lambda *args:dict(test=True))
+    (tmp_path/'model').mkdir()
+    d.write_once(tmp_path/'model/result.json',dict(updates=280))
+    def evaluate(plan,agent,spec,cups,expected,h,work):
+        assert plan.git_sha==D1_TRAIN and plan.request.full_config==old/'config.json'
+        return dict(train_sha=plan.git_sha,eval_sha='new',eval_horizon=h),{}
+    monkeypatch.setattr(d,'evaluate',evaluate)
+    monkeypatch.setattr(d,'paired_report',lambda arms:{'h3':arms[3][0],'h0':arms[0][0]})
+    for _ in range(2):
+        result=d.execute(d.FULL,work,env,budget,False,eval_only=True)
+        assert result['updates']==280 and result['eval_sha']=='new'
+    assert d.read(work/'paired.json')['h0']['eval_horizon']==0
+    assert not (old/'paired.json').exists()
