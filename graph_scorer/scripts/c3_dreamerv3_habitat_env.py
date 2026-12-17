@@ -50,7 +50,7 @@ _MAX_PLANAR_FLOOR_DEVIATION_M = .35
 # driver's 20-menu data guard treats it as a broken worker.
 _MAX_ONLY_HOLD_MENUS = 8
 # Bound contact-driven detours inside one already admitted interaction macro.
-_MAX_INTERACTION_DETOURS = 4
+_MAX_INTERACTION_DETOURS = 12
 _OPEN_CONTACT_TTL = 8  # decision segments, within one episode
 
 
@@ -1353,6 +1353,32 @@ class HabitatObservedProvider:
         resolution = self.producer.resolution_m
         column = int(math.floor((float(blocked_xz[0])-origin[0])/resolution))
         row = int(math.floor((float(blocked_xz[1])-origin[1])/resolution))
+        start_xy = (float(start[0]), float(start[2]))
+        start_column = int(math.floor((start_xy[0]-origin[0])/resolution))
+        start_row = int(math.floor((start_xy[1]-origin[1])/resolution))
+        if (row, column) == (start_row, start_column):
+            # A contact sample can fall inside the cell that contains the
+            # current pose.  Marking that cell would block A* at its start and
+            # make every retry fail.  The witnessed obstacle lies beyond the
+            # sample along the attempted motion, so exclude the exit cell one
+            # delivered-map resolution ahead instead.
+            dx = float(blocked_xz[0])-start_xy[0]
+            dz = float(blocked_xz[1])-start_xy[1]
+            norm = math.hypot(dx, dz)
+            if norm < 1e-9:
+                # Degenerate sample at the pose; use the admitted goal
+                # direction without compressing the exact vector to zero.
+                dx = float(goal_xz[0])-start_xy[0]
+                dz = float(goal_xz[1])-start_xy[1]
+                norm = math.hypot(dx, dz)
+            if norm < 1e-9:
+                return ()
+            ahead = (float(blocked_xz[0]) + resolution*dx/norm,
+                     float(blocked_xz[1]) + resolution*dz/norm)
+            column = int(math.floor((ahead[0]-origin[0])/resolution))
+            row = int(math.floor((ahead[1]-origin[1])/resolution))
+            if (row, column) == (start_row, start_column):
+                return ()
         cell = (row,column)
         if (cell in blocked_cells or not 0 <= row < grid.shape[0]
                 or not 0 <= column < grid.shape[1]):
