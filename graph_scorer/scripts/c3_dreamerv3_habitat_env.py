@@ -1268,6 +1268,90 @@ class HabitatObservedProvider:
         # captured on the departure floor.
         self.capture()
 
+    def _boarding_path(self, control, passenger, path, facility):
+        """Approach the delivered SELECT anchor, not a shared exact waypoint.
+
+        Stay on the admitted polyline. Arrival is independently checked by
+        the facility and by the operator's actual button reach at execution.
+        """
+        anchor = self.delivered_track_xy.get(control.target_id)
+        if anchor is None:
+            return path
+        robot = passenger.robot_id
+        radius = float(facility['boarding_radius_m'])
+        if robot == control.robot_id:
+            radius = min(radius, float(ROBOT_PROFILES[robot]['continuous_capability'][4]))
+        # Leave room for noisy localization. Never enlarge the skill radius.
+        tolerance = max(0., min(1.5, radius - .2))
+        # Only shorten the final contiguous approach. A nearby point on
+        # the far side of a wall can still require a long delivered detour.
+        index = len(path)
+        while index and math.dist(path[index-1],anchor) <= tolerance:
+            index -= 1
+        here = self.agents[robot].get_state().position
+        if index == 0 and math.dist((here[0],here[2]),anchor) <= tolerance:
+            return [(float(here[0]),float(here[2]))]
+        return path[:index+1]
+
+    def _boarding_shortfall(self, robot, facility):
+        """Only forgive a terminal grid miss at a clear, connected entrance.
+
+        The projected portal is a collision probe only. Never use it as a pose,
+        a planning target or an observation. Full team checks still follow.
+        """
+        detail = self.route_execution_details[robot]
+        if (detail.get('last_block_reason') not in
+                ('endpoint_shortfall', 'floor_or_navmesh', 'navmesh_step_shortfall')
+                or not 0 <= detail.get('endpoint_gap_m', math.inf) <= .35):
+            return False
+        xyz = np.asarray(self.agents[robot].get_state().position, dtype=float)
+        floor = facility['current_floor']
+        level = facility['floor_levels_m'][floor]
+        if (self.robot_floor_id[robot] != floor or not np.isfinite(xyz).all()
+                or abs(xyz[1]-level) > .35):
+            return False
+        x,z = facility['portal_xz']
+        portal = np.array([x,level,z])
+        radius = ROBOT_PROFILES[robot]['radius_m']
+        pf = self.sim.pathfinder
+        if (math.dist(xyz[[0,2]], (x,z)) > facility['boarding_radius_m']
+                or self._closed_door_blocks(xyz,portal,radius)
+                or not pf.is_navigable(xyz)):
+            return False
+        extra = _navmesh_extra_clearance(pf,radius)
+        if extra > 0 and pf.distance_to_closest_obstacle(xyz,extra) < extra-.01:
+            return False
+        entrance = np.asarray(pf.snap_point(portal),dtype=float)
+        if (not np.isfinite(entrance).all() or abs(entrance[1]-level) > .35
+                or math.dist(entrance[[0,2]],(x,z)) > facility['boarding_radius_m']
+                or self._closed_door_blocks(xyz,entrance,radius)):
+            return False
+        reached = np.asarray(pf.try_step(xyz,entrance),dtype=float)
+        return bool(np.linalg.norm(reached-entrance) <= .05)
+
+    def _boarding_failure(self, target, operator):
+        """Check actual passengers without moving them to privileged poses."""
+        facility = self.skills.facilities[target['facility_id']]
+        floor = int(facility['current_floor'])
+        level = float(facility['floor_levels_m'][floor])
+        portal = facility['portal_xz']
+        center = np.asarray([portal[0],level,portal[1]], dtype=float)
+        for robot in facility['required_occupants']:
+            xyz = self.agents[robot].get_state().position
+            if (self.robot_floor_id[robot] != floor or not np.isfinite(xyz).all()
+                    or abs(float(xyz[1])-level) > .35):
+                return robot, 'boarding_floor_mismatch'
+            dist = min(math.dist((xyz[0],xyz[2]), facility[key])
+                       for key in ('portal_xz','cabin_xz'))
+            if dist > facility['boarding_radius_m']:
+                return robot, 'outside_boarding_region'
+            if self._closed_door_blocks(xyz, center, ROBOT_PROFILES[robot]['radius_m']):
+                return robot, 'boarding_door_blocked'
+        xyz = self.agents[operator].get_state().position
+        if not self.skills.admissible(operator, RequestArm.PRESS, target['target_id'],robot_xyz=xyz):
+            return operator, 'boarding_operator_precondition'
+        return None
+
     def _stage_elevator_passengers(self, target, traces):
         """Commit the endpoint of a delivered team boarding macro."""
         facility = self.skills.facilities[target['facility_id']]
@@ -1760,6 +1844,7 @@ class HabitatObservedProvider:
                 path = passenger_route.world_waypoints_xy
                 if self.d1_repair:
                     passenger = next(c for c in plan.controls if c.robot_id==robot)
+                    path = self._boarding_path(control, passenger, path, facility)
                     alternate = self._navigation_retry(passenger,path)
                     if alternate:
                         self._nav_goals[robot] = path[-1]
@@ -1785,6 +1870,11 @@ class HabitatObservedProvider:
                         and c.robot_id not in elevator_passengers)
                        or (self.d1_repair and (c.arm in INTERACTION_REQUEST_ARMS
                                                or c.robot_id in elevator_passengers)))}
+        progress = {}
+        if self.d1_repair:
+            from c3_d1_repair import WaypointProgress
+            progress = {r:WaypointProgress() for r in stalls if r in elevator_passengers}
+        stopped = set()
         skipped = {r: 0 for r in stalls}
         record_progress = getattr(self, 'record_route_progress', False)
         immobile = {r: 0 for r in self.robots}
@@ -1814,6 +1904,12 @@ class HabitatObservedProvider:
                         hit, stalls[robot] = self._advance_waypoint(
                             agent, point.copy(), action, stalls[robot])
                         collisions[robot] += int(hit)
+                        if robot in progress and action == 'move_forward':
+                            after = np.asarray(agent.get_state().position)[[0,2]]
+                            distance = float(np.linalg.norm(after-path[index]))
+                            if progress[robot].blocked(index,float(np.linalg.norm(delta)),distance,hit):
+                                stalls[robot] = 3
+                                stopped.add(robot)
                     else:
                         collisions[robot] += int(bool(agent.act(action)))
                     if (record_progress and action == 'move_forward'
@@ -1837,6 +1933,9 @@ class HabitatObservedProvider:
         for robot, count in skipped.items():
             details = self.route_execution_details.setdefault(robot,{})
             details['stalled_idle_ticks'] = count
+            if self.d1_repair:
+                details['progress_stop'] = robot in stopped
+                details['boarding_passenger'] = robot in elevator_passengers
             if (self.d1_repair and stalls[robot]>=3 and robot in navigation_failures
                     and indices[robot]<len(paths.get(robot,()))
                     and details.get('last_block_reason')=='endpoint_shortfall'):
@@ -1850,12 +1949,35 @@ class HabitatObservedProvider:
             self.route_execution_details[robot].update(
                 admitted_endpoint_xz=list(original), open_retry_replanned=changed)
         self._observe_frontier_arrivals(plan,traces,energy)
+        if self.d1_repair:
+            for robot in self.robots:
+                self.route_execution_details.setdefault(robot,{})['segment_energy_wh'] = float(energy[robot])
         for _control,target in elevator_selects:
             if self.d1_repair:
                 required = self.skills.facilities[target['facility_id']]['required_occupants']
-                if any(r in navigation_failures for r in required):
+                failed = [r for r in required if r in navigation_failures]
+                details = self.route_execution_details.setdefault(_control.robot_id,{})
+                details['boarding_attempt'] = True
+                facility = self.skills.facilities[target['facility_id']]
+                if (failed and all(navigation_failures[r] == 'physical_route_endpoint_blocked'
+                                   and self._boarding_shortfall(r,facility) for r in failed)
+                        and self._boarding_failure(target,_control.robot_id) is None):
+                    details['boarding_region_accepted'] = list(failed)
+                    for r in failed:
+                        del navigation_failures[r]
+                    failed = []
+                if failed:
+                    details.update(boarding_blockers=failed,boarding_reason='passenger_route_blocked')
                     navigation_failures.setdefault(_control.robot_id,'passenger_route_blocked')
                     continue
+                failure = self._boarding_failure(target, _control.robot_id)
+                if failure:
+                    robot, reason = failure
+                    details.update(boarding_blockers=[robot],boarding_reason=reason)
+                    navigation_failures[_control.robot_id] = reason
+                # The skill executor consumes actual team positions. Never
+                # relocate a blocked passenger or use portal geometry to steer.
+                continue
             if self._stage_elevator_passengers(target,traces) is False:
                 navigation_failures.setdefault(_control.robot_id,'passenger_route_blocked')
         self.capture()
@@ -1926,6 +2048,8 @@ class HabitatObservedProvider:
                         receipt['effect']=='shared_door_route_enabled')
                 if receipt['effect'] == 'shared_elevator_floor_transition':
                     self._apply_elevator_transition(receipt,traces)
+                    if self.d1_repair:
+                        self.route_execution_details[control.robot_id]['boarding_transition'] = True
                 if self.d1_repair and receipt['effect'] in {
                         'shared_door_route_enabled','shared_door_route_disabled',
                         'shared_elevator_floor_transition'}:
