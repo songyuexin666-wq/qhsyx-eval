@@ -90,10 +90,30 @@ def fast_shortlist(logits, obs, task_ready=None):
     return slots,masks,jnp.any(same & masks[...,None] & remaining[...,None,:],(-2,-1))
 
 
+def distinct_rescue(score, eligible, keys, k):
+    """Match the sequential selector: a tied class consumes one attempt
+    and none of its members are returned. No slot-based tie breaking.
+    """
+    ids = jnp.broadcast_to(jnp.arange(score.shape[-1],dtype=jnp.int32), score.shape)
+    value, first, second, order = jax.lax.sort(
+        (jnp.where(eligible,-score,jnp.inf), *keys, ids), dimension=-1, num_keys=3)
+    same = ((value[...,1:]==value[...,:-1]) & (first[...,1:]==first[...,:-1])
+            & (second[...,1:]==second[...,:-1]))
+    edge = jnp.ones_like(value[...,:1], bool)
+    start = jnp.concatenate([edge, ~same], -1)
+    end = jnp.concatenate([~same, edge], -1)
+    keep = start & end & (jnp.cumsum(start,-1) <= k)
+    # Invert the sorting permutation. Each destination is written once.
+    n = eligible.shape[-1]
+    flat = order.reshape(-1,n)
+    selected = jnp.zeros_like(flat, bool).at[jnp.arange(flat.shape[0])[:,None],flat].set(
+        keep.reshape(-1,n), unique_indices=True)
+    return eligible & selected.reshape(eligible.shape)
+
+
 def lazy_template_pool(obs, condition, tau, mode, k):
     """Skip eight repeated descriptor reductions if no row needs rescue."""
     from c3_condition_effect import imagined_template_pool
-    from c3_nsr_policy import _select_topk_mask
     pool, result = imagined_template_pool(obs, condition, tau, recover=True,
                                           score_mode=mode, fallback_topk=0)
     hold = obs['nsr_template_hold'] & obs['nsr_template_candidate_valid']
@@ -101,8 +121,9 @@ def lazy_template_pool(obs, condition, tau, mode, k):
     rescue = valid & ~hold & result['strict_empty'][...,None]
 
     def limit(mask):
-        chosen = _select_topk_mask(result['gate_score'],mask,
-            dict(pool,candidate_valid=obs['nsr_template_candidate_valid']),k)
+        keys = ((obs['_d1_key1'],obs['_d1_key2']) if '_d1_key1' in obs else
+                descriptor_tiebreak(dict(pool,candidate_valid=obs['nsr_template_candidate_valid'])))
+        chosen = distinct_rescue(result['gate_score'],mask,keys,k)
         return (valid & ~mask) | chosen
 
     valid = jax.lax.cond(rescue.any(),limit,lambda _:valid,rescue)

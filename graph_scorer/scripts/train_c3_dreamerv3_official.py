@@ -1512,7 +1512,8 @@ def train(args):
     if repair:
         manifest['teacher_bc'].update(receipt_gate=True,
             filter_policy='verified joint successes only, Q filter for navigation, local success marginal on failed joints',
-            interaction_loss='0.75 group NLL + 0.25 joint CE on matched demonstrations')
+            interaction_loss='0.75 group NLL + 0.25 joint CE + 0.5 top-1 hinge (margin 0.2) on verified groups',
+            partial_policy='mixed menus require a verified local interaction')
         manifest['action_proposal'].update(dev_worker_overrides=WORKER_OPTIONS,
             recovery='post-reset admitted task atoms, single-cell frontiers after HOLD-only menus')
     manifest['frozen_holdout'] = frozen_holdout

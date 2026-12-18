@@ -1,5 +1,5 @@
 """Dev short-run profile. Only post-reset decisions may expand the original menu."""
-from collections import Counter
+from collections import Counter, deque
 import json
 
 from graph_scorer.c3.planning.action_space import legal_atomic_assignments, build_plan_from_members
@@ -7,8 +7,28 @@ from graph_scorer.c3.planning.contracts import INTERACTION_REQUEST_ARMS, Request
 
 WORKER_OPTIONS = dict(stop_stalled_forward=True, record_route_progress=True,
                       open_contact_memory=True, d1_repair=True)
-AGENT_OPTIONS = dict(d1_repair=True, d1_calibrated=True, actor_risk_mode='bounded',
+AGENT_OPTIONS = dict(d1_repair=True, d1_calibrated=True, d1_direct_score=True, actor_risk_mode='bounded',
                      actor_risk_weight=.10, final_risk_mode='bounded')
+
+
+class WaypointProgress:
+    """Count *forward* attempts at one waypoint, even across intervening turns."""
+    def __init__(self):
+        self.index = None
+        self.window = deque(maxlen=6)
+
+    def blocked(self, index, before, after, hit):
+        if index != self.index:
+            self.index = index
+            self.window.clear()
+        self.window.append((before, bool(hit)))
+        if after < .15 or len(self.window) < self.window.maxlen:
+            return False
+        gain = self.window[0][0] - after
+        contacts = sum(h for _,h in self.window)
+        # Sliding contact with meaningful progress is allowed. A repeated
+        # overshoot can also oscillate without a reported collision.
+        return (contacts >= 3 and gain < .05) or gain < .005
 
 
 def frontier_lineages(decision, control):
@@ -123,12 +143,29 @@ def summarize_execution(directory, reward_rows, offsets=None):
     if seen != expected:
         raise ValueError('task trace does not match the episode')
     controls = set()
+    boarding = []
+    robot_contacts = Counter()
+    robot_wh = Counter()
     for row in records('nsr_native_receipts.jsonl'):
         key = (row['before_step']+1,row['robot_id'])
         if key in controls or key[0] not in expected:
             raise ValueError('misaligned or duplicate robot receipt')
         controls.add(key)
         route = row['native_receipt'].get('route_execution') or {}
+        robot_contacts[row['robot_id']] += row['collision_count']
+        if 'segment_energy_wh' in route:
+            robot_wh[row['robot_id']] += route['segment_energy_wh']
+        if route.get('progress_stop'):
+            stats['progress_stops'] += 1
+        if route.get('boarding_passenger'):
+            stats['boarding_contacts'] += row['collision_count']
+            if 'segment_energy_wh' in route:
+                stats['boarding_wh'] += route['segment_energy_wh']
+        if route.get('boarding_attempt'):
+            boarding.append(dict(step=key[0], operator=row['robot_id'],
+                transition=bool(route.get('boarding_transition')),
+                blockers=route.get('boarding_blockers',[]),
+                failure=route.get('boarding_reason') or row['failure_reason']))
         stats['contacts'] += row['collision_count']
         stats['blocked'] += row['failure_reason']=='physical_route_endpoint_blocked'
         stats['stalled_idle_ticks'] += route.get('stalled_idle_ticks',0)
@@ -137,4 +174,9 @@ def summarize_execution(directory, reward_rows, offsets=None):
     if (len(controls)!=3*len(expected)
             or stats['contacts']!=sum(r['raw']['collision_count'] for r in reward_rows)):
         raise ValueError('incomplete or inconsistent D1 receipts')
-    return dict(execution=dict(stats),tasks={k:dict(v) for k,v in tasks.items()})
+    if boarding:
+        stats['boarding_contact_fraction'] = stats['boarding_contacts']/max(1,stats['contacts'])
+        if sum(robot_wh.values()) > 0:
+            stats['boarding_energy_fraction'] = stats['boarding_wh']/sum(robot_wh.values())
+    return dict(execution=dict(stats),tasks={k:dict(v) for k,v in tasks.items()},
+                robot_contacts=dict(robot_contacts),robot_wh=dict(robot_wh),boarding=boarding)

@@ -180,6 +180,13 @@ def health(path,window=20,*,completed=None):
         hits = sum(r['bc/group_hits'] for r in active)
         stats['interaction_group'] = dict(hits=hits, rows=total, accuracy=hits/total if total else None)
         if not hits: warnings.append('no_semantic_teacher_match')
+        if 'bc/rank_rows' in active[0]:
+            n = sum(r['bc/rank_rows'] for r in active)
+            stats['interaction_rank'] = dict(rows=n,
+                hits=sum(r['bc/rank_hits'] for r in active),
+                mean_gap=sum(r['bc/rank_gap_sum'] for r in active)/n if n else None,
+                mean_hinge=sum(r['bc/rank_loss_sum'] for r in active)/n if n else None)
+            if not n: warnings.append('no_competing_teacher_choices')
     if active and 'bc/failed_navigation_rejected' in active[0]:
         keys=('failed_navigation_rejected','failed_navigation_kept','unknown_rejected','partial_rows')
         stats['verified_bc']={k:sum(r['bc/'+k] for r in active) for k in keys}
@@ -411,6 +418,7 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
         from c3_d1_repair import AGENT_OPTIONS
         summary.update(dev_worker_overrides=WORKER_OPTIONS,dev_agent_options=AGENT_OPTIONS,
             diagnostics=[dict(episode=r['index']+1,scene=r['scene_id'],success=r['task_complete'],
+                              decisions=r['steps'],energy_wh=r['energy_wh'],
                               **r['d1_diagnostics']) for r in report['episodes']])
     if h==3:
         steps={(r['index'],i+1) for r in report['episodes'] for i in range(r['steps'])}

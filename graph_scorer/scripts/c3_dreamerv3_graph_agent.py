@@ -19,7 +19,7 @@ from dreamerv3.agent import (
 from dreamerv3.rssm import Decoder, RSSM as UpstreamRSSM
 from c3_semantic_set import (
     SET_KEYS, VALUE_GROUPS, SemanticCandidateEncoder, SetCandidateScorer, SemanticSetPolicy,
-    fixed_action_context, semantic_descriptor, semantic_argmax)
+    fixed_action_context, semantic_descriptor, semantic_argmax, descriptor_tiebreak)
 from graph_scorer.c3.world_model.condition_effect_ninjax import (
     ConditionEffectHead as ConditionEffectNinjaxHead)
 
@@ -166,8 +166,19 @@ def teacher_behavior_cloning(
         nll = jnp.where(supervised, .25*nll - .75*logmass, nll)
         best = jnp.max(jnp.where(group, masked_logits, -1e30), -1)
         other = jnp.max(jnp.where(observed_valid & ~group, masked_logits, -1e30), -1)
+        # BC optimizes group mass, but greedy execution compares individual
+        # candidates. Focus the extra gradient on the strongest competitor.
+        # A tied max distributes its gradient without choosing by slot number.
+        ranked = supervised & (observed_valid & ~group).any(-1)
+        gap = jnp.where(ranked, best - other, 0.)
+        margin_loss = jnp.where(ranked, jax.nn.relu(.2 - gap), 0.)
+        nll += .5 * margin_loss
         group_metrics = {'bc/group_hits': (supervised & (best > other)).sum().astype(jnp.float32),
-                         'bc/group_count': supervised.sum().astype(jnp.float32)}
+                         'bc/group_count': supervised.sum().astype(jnp.float32),
+                         'bc/rank_rows': ranked.sum().astype(jnp.float32),
+                         'bc/rank_hits': (ranked & (gap > 0)).sum().astype(jnp.float32),
+                         'bc/rank_gap_sum': gap.sum(),
+                         'bc/rank_loss_sum': margin_loss.sum()}
     teacher_count = requested.astype(jnp.float32).sum()
     usable_count = usable.astype(jnp.float32).sum()
     denominator = jnp.maximum(usable_count, 1.)
@@ -1384,7 +1395,11 @@ class SemanticSetAgent(GraphAgent):
                 raise ValueError('graph decoder rank must reduce the output parameter count')
             decoder_config.update(graph_rank=rank)
         self.dec = GraphDecoder(dec_space, candidate_head=legacy_heads, **decoder_config, name='dec')
-        self.pol = SemanticSetPolicy(units=int(getattr(config, 'set_units', 128)), name='pol')
+        direct_score = bool(getattr(config, 'd1_direct_score', False))
+        if direct_score and not self.d1_calibrated:
+            raise ValueError('direct semantic score requires the calibrated D1 profile')
+        self.pol = SemanticSetPolicy(units=int(getattr(config, 'set_units', 128)),
+                                     direct_score=direct_score, name='pol')
         self.modules = [self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
         if self.nsr_enabled:
             e = obs_space['nsr_entity_present'].shape[0]
@@ -1564,7 +1579,9 @@ class SemanticSetAgent(GraphAgent):
             else:
                 pool=self._future_pool(state,origin_obs,condition=previous)
                 _,scores=self._set_policy(state,pool)
-                plan,unresolved=semantic_argmax(scores['logits'],pool)
+                keys = ((origin_obs['_d1_key1'], origin_obs['_d1_key2'])
+                        if '_d1_key1' in origin_obs else None)
+                plan,unresolved=semantic_argmax(scores['logits'],pool,keys)
                 matched=matched & ~unresolved
                 if getattr(self.config,'dev_trace_future',False):
                     # The same eligible templates, before and after the execution prior.
@@ -1580,7 +1597,9 @@ class SemanticSetAgent(GraphAgent):
             safe=jnp.clip(plan,0,valid.shape[-1]-1)
             matched=matched & (plan>=0) & (plan<valid.shape[-1]) & jnp.take_along_axis(
                 valid,safe[...,None],-1)[...,0]
-            action=dict(plan=safe,_semantic=self._select_context(self._action_context(pool),safe))
+            context = (origin_obs['_d1_context'] if step and '_d1_context' in origin_obs
+                       else self._action_context(pool))
+            action=dict(plan=safe,_semantic=self._select_context(context,safe))
             _,(state,_) = self.dyn.imagine(state,action,1,False,single=True)
             if transition or step == horizon - 1:
                 logits = self._condition_logits(state, origin_obs, safe, step > 0, previous)
@@ -1618,6 +1637,18 @@ class SemanticSetAgent(GraphAgent):
                     skill_only=incomplete,
                     rollout_mode=jnp.asarray(2 if joint else int(origin_template_actions is not None),jnp.int32))
 
+    def _project_rollout_templates(self, obs):
+        # Future gates only remove rows from this structural vocabulary.
+        # Encode once per decision, never cache a state-dependent probability.
+        pool = {key:obs['nsr_template_'+key] for key in SET_KEYS}
+        kappa,features,weakest = candidate_kb(obs,obs['nsr_template_entity'],
+            obs['nsr_template_skill'],obs['nsr_template_mapped'],with_weakest=True)
+        action, empirical = self.execution_residual.project_templates(pool,features)
+        first,second = descriptor_tiebreak(pool)
+        return dict(_d1_encoded=self.pol.encode_candidates(pool), _d1_context=self._action_context(pool),
+                    _d1_key1=first, _d1_key2=second, _d1_action=action, _d1_empirical=empirical,
+                    _d1_kappa=kappa, _d1_weakest=weakest)
+
     def _rerank_policy(self, feat, obs, scores):
         calibrated = getattr(self, 'd1_calibrated', False)
         if calibrated:
@@ -1627,7 +1658,10 @@ class SemanticSetAgent(GraphAgent):
             slots,mask,ambiguous = legal_shortlist(scores['logits'],obs)
         if self.plan_horizon:
             batch=slots.shape[0]
-            repeated={key:jnp.repeat(value,8,axis=0) for key,value in obs.items()}
+            shared = obs
+            if calibrated and self.plan_horizon > 1 and 'nsr_template_candidate_valid' in obs:
+                shared = dict(obs, **self._project_rollout_templates(obs))
+            repeated={key:jnp.repeat(value,8,axis=0) for key,value in shared.items()}
             origin={key:jnp.repeat(feat[key],8,axis=0) for key in ('deter','stoch')}
             predicted=self.forecast_conditions(origin,repeated,slots.reshape(-1),self.plan_horizon)
             offset,scale=self.valnorm.stats()
@@ -1691,7 +1725,11 @@ class SemanticSetAgent(GraphAgent):
         # imagination prior; keep the execution and condition losses separate.
         proposal = result['gate_score']
         if self.kb_enabled:
-            kappa,features,weakest=candidate_kb(obs,obs['nsr_template_entity'],obs['nsr_template_skill'],obs['nsr_template_mapped'],with_weakest=True)
+            if '_d1_encoded' in obs:
+                kappa, weakest, features = obs['_d1_kappa'], obs['_d1_weakest'], None
+                pool = dict(pool, **{k:obs[k] for k in ('_d1_encoded','_d1_action','_d1_empirical')})
+            else:
+                kappa,features,weakest=candidate_kb(obs,obs['nsr_template_entity'],obs['nsr_template_skill'],obs['nsr_template_mapped'],with_weakest=True)
             # semantic_descriptor zeroes masked candidates. Encode the same
             # templates as at sampling even if the batched threshold flips.
             residual_pool = pool if sampled_valid is None else dict(pool, candidate_valid=sampled_valid)
@@ -1993,7 +2031,7 @@ class SemanticSetAgent(GraphAgent):
         if self.teacher_bc_scale:
             if teacher_plan is None or teacher_mask is None:
                 raise ValueError('semantic_set BC requires explicit teacher provenance')
-            bc_scores = self.pol(sg(belief), obs)['logits']
+            bc_scores = real['logits']
             from c3_semantic_teacher import semantic_bc_policy, confirmed_interactions, selected_skills
             step=self.opt.step.read().astype(jnp.float32)
             keep,distribution,policy_metrics=semantic_bc_policy(
@@ -2027,7 +2065,8 @@ class SemanticSetAgent(GraphAgent):
                 target_distribution=distribution,row_weights=row_weights,semantic_group=group)
             if self.teacher_bc_partial:
                 from c3_semantic_teacher import partial_bc_loss
-                local, rows = partial_bc_loss(bc_scores, obs, teacher_plan, teacher_mask)
+                local, rows = partial_bc_loss(bc_scores, obs, teacher_plan, teacher_mask,
+                    protect_interactions=self.d1_calibrated)
                 losses['bc'] += .25 * local
                 metrics['bc/partial_rows'] = rows
                 metrics['bc/partial_loss'] = local.mean()

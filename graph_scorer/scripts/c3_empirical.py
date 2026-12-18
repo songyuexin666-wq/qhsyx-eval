@@ -31,11 +31,19 @@ def candidate_kb(obs,entity,skill,mapped, *, with_weakest=False):
 class ExecutionResidualHead(nj.Module):
     units:int=128
 
+    def project_templates(self, pool, kb_features):
+        x = semantic_descriptor(pool)
+        action = self.sub('action',nn.Linear,self.units)(nn.cast(jnp.sign(x)*jnp.log1p(jnp.abs(x))))
+        empirical = self.sub('kb',nn.Linear,self.units)(nn.cast(kb_features))
+        return action, empirical
+
     def __call__(self,latent,pool,kb_features):
         clean=lambda x:nn.cast(jnp.sign(x)*jnp.log1p(jnp.abs(x)))
         state=self.sub('state',nn.Linear,self.units)(clean(latent))
-        action=self.sub('action',nn.Linear,self.units)(clean(semantic_descriptor(pool)))
-        empirical=self.sub('kb',nn.Linear,self.units)(nn.cast(kb_features))
+        if '_d1_action' in pool:
+            action, empirical = pool['_d1_action'], pool['_d1_empirical']
+        else:
+            action, empirical = self.project_templates(pool, kb_features)
         hidden=jax.nn.silu(state[...,None,:]+action+empirical)
         # Initial residual is exactly zero; the prior remains interpretable.
         return self.sub('out',nn.Linear,1,outscale=0.)(nn.cast(hidden))[...,0].astype(jnp.float32)

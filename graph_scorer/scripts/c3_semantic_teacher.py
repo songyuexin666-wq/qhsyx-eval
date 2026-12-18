@@ -265,7 +265,7 @@ def local_successes(target, plan, robot_ids, receipts):
     return success
 
 
-def partial_bc_loss(logits, obs, teacher_plan, teacher_mask):
+def partial_bc_loss(logits, obs, teacher_plan, teacher_mask, *, protect_interactions=False):
     # Optimize marginal mass on observed successful controls. A failed teammate
     # may only HOLD. Do not label any alternative joint action as executed.
     import jax
@@ -279,6 +279,12 @@ def partial_bc_loss(logits, obs, teacher_plan, teacher_mask):
     ok = obs['bc_local_success'][...,None,:]
     matches = (same & ok).any(-1) & ((same & ok) | (skill==3)).all(-1)
     matches &= valid & (jnp.arange(valid.shape[-1])!=safe[...,None])
+    if protect_interactions:
+        # A successful navigation by a teammate is not evidence against
+        # every available manipulation. On mixed menus, only transfer an
+        # actual verified interaction, never a navigation-only substitute.
+        interactive = ((skill >= 4) & (skill <= 8)).any(-1) & valid
+        matches &= ~interactive.any(-1, keepdims=True) | interactive
     usable = (teacher_mask & ~obs['is_last'] & (teacher_plan==safe) &
               jnp.take_along_axis(valid,safe[...,None],-1)[...,0] &
               obs['nsr_execution_mask'] & (obs['nsr_execution_label']==0) & matches.any(-1))

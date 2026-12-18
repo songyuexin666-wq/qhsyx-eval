@@ -7,21 +7,21 @@
 在服务器更新到本提交后，使用新标签。短训只运行 LIFT-NSR，预检成功后训练一次，用同一份新权重在相同的 10 个 Dev 初态上分别评估 H3 和 H0。
 
 ```bash
-export D1_TAG=calibration2 D1_SEED=20261208
+export D1_TAG=coordination3 D1_SEED=20261208
 bash baselines/run_d1_dev.sh check-short && bash baselines/run_d1_dev.sh short
 ```
 
-本次短训用新权重。环境奖励、任务完成判定、技能前置条件和冻结初态保持不变。预期 30 次更新，教师系数由 0.4 在 24 次更新内退火到零。保留导航价值过滤和交互权重 12。对有成功回执且目标已映射的交互，用 75% 的权重学习相同机器人、技能、实体的候选集合总概率，另 25% 保留原联合动作交叉熵。未经确认的整条轨迹不能直接充当成功示范。
+本次短训用新权重。环境奖励、任务完成判定、技能前置条件和冻结初态保持不变。预期 30 次更新，教师系数由 0.4 在 24 次更新内退火到零。保留导航价值过滤和交互权重 12。对有成功回执且目标已映射的交互，用 75% 的权重学习相同机器人、技能、实体的候选集合总概率，另 25% 保留原联合动作交叉熵。仅在有合法组外竞争者时，再加 0.5 倍排序损失，要求组内最高分领先组外最高分 0.2。混合菜单的失败联合示范只在替代动作保留已验证的交互时提供局部监督。纯导航菜单保留原有局部监督。
 
 另开终端查看进度。
 
 ```bash
-D1_TAG=calibration2 D1_STEPS=2000 D1_SEED=20261208 D1_METHOD=lift_nsr bash baselines/run_d1_dev.sh monitor
+D1_TAG=coordination3 D1_STEPS=2000 D1_SEED=20261208 D1_METHOD=lift_nsr bash baselines/run_d1_dev.sh monitor
 ```
 
 - 预检需能读取原教师目录下的 `habitat/**/nsr_native_receipts.jsonl` 并验证摘要。沿用原教师编码，未重新采集。失败与未知联合动作退出正向联合模仿，失败联合动作中有回执的成功分量可单独学习。世界模型仍能学习失败记录。
 - 训练与评估使用相同执行器。连续卡住后保留时间成本，按机器人和楼层短期记忆阻塞点，尝试在已观测地图中绕行。首次观测后，允许恢复被截断且通过准入检查的任务单动作。Actor 和重排采用有界风险惩罚，权重分别为 0.10 和 0.25，均待实测。
-- 默认结果在 `$C2_ROOT/d1_<提交前8位>_s20261208_b2000/calibration2/lift_nsr/`。查看 `summary.json` 中 `monitor.verified_bc.failed_navigation_kept` 是否为 0，同时检查拒绝样本和局部监督数量。`paired.json` 的 `h3.diagnostics` 和 `h0.diagnostics` 记录各回合的阻塞、空转、绕行结果和任务候选。结合 `evaluation/actions.jsonl` 查看风险调整前后分数。
+- 默认结果在 `$C2_ROOT/d1_<提交前8位>_s20261208_b2000/coordination3/lift_nsr/`。查看 `summary.json` 中 `monitor.verified_bc.failed_navigation_kept` 是否为 0，同时检查拒绝样本和局部监督数量。`paired.json` 的 `h3.diagnostics` 和 `h0.diagnostics` 记录各回合的阻塞、空转、绕行结果和任务候选。结合 `evaluation/actions.jsonl` 查看风险调整前后分数。
 - 比较两组的任务完成、碰撞、每决策碰撞、阻塞、耗时和抓放结果。减少无效前进本身就能降低碰撞计数，需要结合绕行成功和任务完成判断实际改善。多项改动同时启用，无法从这次短训单独确定某个组件的收益。
 - 修复配置仅由本次 D1 短训启用。长训默认配置保持原样。新版本修改了模型和执行器源码，勿用历史权重代替这次新训，也不要绕过源码校验。以下旧权重兼容流程请在历史版本 `6b56aa5` 使用。
 
@@ -31,6 +31,15 @@ D1_TAG=calibration2 D1_STEPS=2000 D1_SEED=20261208 D1_METHOD=lift_nsr bash basel
 2. 检查 `future.ranking` 的 `strict_reversal_to_noninteraction`、`forecast_strict_interaction`、`interaction_selected` 和 `dev_review`。对正执行估计的合法候选，以当前候选分数标准差为单位。令 p 为综合执行估计，e 为最弱成员经验可靠度较先验 0.8 的相对降幅，最小为 0。当前决策的扣分为 `σ × [e + w × (1-p) × (0.25+0.75e)]`。零概率仍强扣分。仅对已绑定、前置条件满足、无已知阻塞且 e=0 的任务候选加 `0.35σp`。这是待验证的排序参数。H3 日志分别记录 `forecast`、`task_credit`、`risk_cost`、`value`，可逐步核对收益及改判原因。
 3. `monitor.interaction_group` 统计活跃教师更新中语义组严格胜出的次数。它与精确联合动作命中率分开，不能替代闭环执行成功率。结合 `diagnostics` 检查召梯、乘员全部到位、选层、巡检、返程，以及开门后巡检和先抓后放。遇阻的导航每段最多尝试两次局部绕行，电梯登乘失败应有失败回执。
 4. 在同一台 GPU 比较完整策略 P95 和任务完成率。D1 仍使用 Top-8、H3，复用规则与执行预测，按需运行候选恢复。不得把 CPU 子模块耗时当作 GPU 闭环延迟。
+
+### 与 e0fe616 配对结果对照
+
+- 同一训练产物的 H0、H3 在 `paired.json`。先看 H0 的 `raw_actor` 是否选出交互，再比较 H3 的闭环成功、Return、时间和碰撞。此前 H0 为 4/10，H3 为 8/10。短训单种子只能作为开发诊断。
+- `d1_direct_score` 在 Actor 上增加一个零初始化的共享线性层，读取候选语义编码的均方根归一化结果，训练后对每个候选贡献一个可学习的分数。初始贡献为零，不使用动作编号或额外教师输入。必须重新训练。
+- `summary.json.monitor.interaction_rank` 记录有竞争的有效教师行数、严格胜出次数、原始分差均值和未乘系数的排序损失均值。分差大于 0 表示组内最佳超过所有组外候选。空集合没有排名。
+- `diagnostics` 给出每回合决策数、能耗、各机器人接触次数与能耗。登梯时沿已交付路线接近，操作员仍须能够到达按钮，乘员仍须位于同楼层合法区域，登梯前不再统一搬到门口。`boarding` 给出逐次选层决策、阻塞乘员、失败原因和真实换层标记。若有尝试，`execution.boarding_contact_fraction` 和 `boarding_energy_fraction` 统计登梯段占该回合的比例。二者不含召梯和其他楼层探索动作。
+- 对同一航点，保留原地连续三次接触停止，并检查最近六次前进的净推进量，转向不清空窗口。回合仍按实际接触和模拟功率计费，检查 `progress_stops`、`stalled_idle_ticks` 及到达结果，避免将原地空转当作改善。
+- H3 只在当前决策内共享原始模板编码和静态投影。每个推演分支仍独立计算动态条件、风险、价值和动作选择。GPU P95 沿用原计时协议。
 
 ## 历史流程 · 共享路径末点修复后的 Dev 复评
 

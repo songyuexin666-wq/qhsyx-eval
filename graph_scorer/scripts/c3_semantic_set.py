@@ -141,8 +141,23 @@ class SetCandidateScorer(nj.Module):
 
 class SemanticSetPolicy(nj.Module):
     units: int = 128
+    direct_score: bool = False
+
+    def encode_candidates(self, obs):
+        return self.sub('candidates', SemanticCandidateEncoder, units=self.units)(obs)
 
     def __call__(self, belief, obs):
-        candidates = self.sub('candidates', SemanticCandidateEncoder, units=self.units)(obs)
-        return self.sub('scorer', SetCandidateScorer, units=self.units)(
-            belief, candidates, jnp.asarray(obs['candidate_valid'], bool))
+        candidates = obs.get('_d1_encoded')
+        if candidates is None:
+            candidates = self.encode_candidates(obs)
+        valid = jnp.asarray(obs['candidate_valid'], bool)
+        result = self.sub('scorer', SetCandidateScorer, units=self.units)(belief, candidates, valid)
+        if self.direct_score:
+            # A zero-start linear readout lets sparse BC gradients distinguish
+            # plans directly. Share it across robots, slots and imagined menus.
+            x = candidates.astype(jnp.float32)
+            x *= jax.lax.rsqrt(jnp.mean(x*x, -1, keepdims=True) + 1e-5)
+            delta = self.sub('semantic_score', nn.Linear, 1, bias=False, outscale=0.)(
+                nn.cast(x))[...,0].astype(jnp.float32)
+            result['logits'] += jnp.where(valid, delta, 0.)
+        return result
