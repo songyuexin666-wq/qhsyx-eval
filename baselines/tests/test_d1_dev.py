@@ -308,3 +308,119 @@ def test_d1_short_budget_and_read_only_recheck(tmp_path,monkeypatch):
         assert result['updates']==280 and result['eval_sha']=='new'
     assert d.read(work/'paired.json')['h0']['eval_horizon']==0
     assert not (old/'paired.json').exists()
+
+
+@pytest.mark.parametrize('method',[d.FULL,d.GRAPH])
+def test_final_profile_train_and_eval_share_executor(tmp_path,method):
+    from types import SimpleNamespace
+    from train_c3_dreamerv3_official import argument_parser, apply_d1_worker_profile
+    from evaluate_c3_policy import final_dev_protocol
+    from c3_d1_repair import WORKER_OPTIONS
+    from c3_nsr_evaluation import D1_DATA
+    budget=d.final_schedule()
+    cfg=tmp_path/'config.json'
+    d.write_once(cfg,d.config_for(d.repo_root(),budget))
+    full=method==d.FULL
+    req=d.ExperimentRequest(method=method,steps=10000,**(dict(teacher=tmp_path,teacher_pool=tmp_path,
+        full_config=cfg,dev_decoder_units=128,dev_bc_arm='annealed') if full else {}))
+    plan=d.train_plan(req,d.repo_root(),budget)
+    a=argument_parser().parse_args(plan.command[3:])
+    assert a.dev_d1_final and a.compute_dtype=='float32'
+    assert a.dev_d1_repair==a.teacher_bc_partial==a.nsr_enabled==full
+    spec={'kwargs':{}}
+    apply_d1_worker_profile(a,spec)
+    assert spec['kwargs']==WORKER_OPTIONS
+    if full:
+        assert (a.teacher_bc_anneal_updates,a.teacher_bc_filter_warmup_updates)==(140,70)
+    else:
+        with pytest.raises(ValueError):
+            apply_d1_worker_profile(a,{'kwargs':{'kb_enabled':True}})
+    a.compute_dtype='bfloat16'
+    with pytest.raises(ValueError):
+        apply_d1_worker_profile(a,spec)
+    d.write_once(tmp_path/'run_manifest.json',plan.manifest())
+    d.write_once(tmp_path/'integration.json',{'action_proposal':dict(dev_worker_overrides=WORKER_OPTIONS)})
+    args=SimpleNamespace(dev_d1_repair=full,require_independent=False,nsr_stress_arm=None,
+                         method='actor',action_selection='greedy',policy_platform='cuda',
+                         start_index=0,episodes=10,max_segments=64,dev_plan_horizon=3 if full else None,
+                         nsr_experiment=full)
+    assert final_dev_protocol(args,tmp_path,dict(frozen_sha256=D1_DATA),plan.git_sha)['seed']==req.seed
+    with pytest.raises(ValueError):
+        final_dev_protocol(args,tmp_path,dict(frozen_sha256='other'),plan.git_sha)
+
+
+def test_final_rng_time_and_missed_first_metric(tmp_path):
+    from types import SimpleNamespace
+    from threading import Lock
+    from evaluate_c3_policy import reset_dev_policy_counter,D1_COUNTER_BASE
+    from d1_final import verify_episodes
+    agent=SimpleNamespace(config=SimpleNamespace(seed=42),n_actions=SimpleNamespace(lock=Lock(),value=0))
+    start=reset_dev_policy_counter(agent,3,42)
+    agent.n_actions.value+=35
+    assert reset_dev_policy_counter(agent,3,42)==start
+    with pytest.raises(ValueError):
+        reset_dev_policy_counter(agent,3,41)
+    rows=[]
+    for i in range(10):
+        offset=reset_dev_policy_counter(agent,i,42)
+        rows.append(dict(index=i,steps=1,policy_counter_start=offset,policy_counter_end=offset+1,
+            stage_latency=[dict(step=0,policy_ms=16.,includes_lazy_compile=i==0)],coverage_fraction=.8,
+            minimum_floor_coverage_fraction=.6,return_=2.,discounted_return=1.,collision_count=0,energy_wh=1.))
+    report=dict(evaluation_config=dict(policy_rng=dict(seed=42,base=D1_COUNTER_BASE,stride=64)),episodes=rows)
+    verify_episodes(report,42)
+    rows[2]['policy_counter_end']+=1
+    with pytest.raises(ValueError): verify_episodes(report,42)
+    rows[2]['policy_counter_end']-=1
+    rows[3]['stage_latency'][0]['includes_lazy_compile']=True
+    with pytest.raises(ValueError): verify_episodes(report,42)
+    (tmp_path/'training_metrics.jsonl').write_text('{"step":1055,"updates":1}\n')
+    with pytest.raises(ValueError):
+        d.health(tmp_path,completed=dict(steps=1055,eligible_env_steps=32,updates=1,d1_final_metrics_aligned=True))
+
+
+def test_final_raw_receipts_and_paired_evidence(tmp_path):
+    from d1_final import skill_evidence,review
+    from graph_scorer.c3.planning.canonical import sha256_hex
+    raw=tmp_path/'habitat'
+    raw.mkdir()
+    ledger=raw/'nsr_native_receipts.jsonl'
+    rows=[dict(execution_episode_id=str(i),steps=2,decisions_with_skill_selected={}) for i in range(10)]
+    with ledger.open('w') as stream:
+        for i,k,t in [(2,'OPEN',0),(7,'PICK',0),(7,'PLACE',1)]:
+            r=dict(skill=k,before_step=t,episode_id=str(i),status='completed',
+                   robot_id='g1',collision_count=0,plan_id='plan',failure_reason='')
+            stream.write(json.dumps(dict(r,receipt_sha256=sha256_hex(r)))+'\n')
+            rows[i]['decisions_with_skill_selected'][k]=1
+    events=skill_evidence(tmp_path,rows)
+    arm=dict(train_sha='abc',eval_sha='abc',steps=10000,policy_p95_ms=20,latency_under_20ms=False,
+             timed_decisions=100,skills=events,cups_id='cup',update_drift=0,
+             updates=280,training_audit=dict(measured_updates=280,final_parameters_finite=True,
+                 max_imag_invalid_action_rate=0),
+             monitor=dict(fallback_full_run=dict(mean=0)),overall=dict(task_complete=1.,steps=2,
+             collision_count=2,collisions_per_decision=1,energy_wh=2.,return_=3.),
+             pairs=[dict(variant_id='cup' if i==7 else None) for i in range(10)],
+             diagnostics=[dict(episode=i+1,scene='elevator' if i in (0,5) else 'other',success=True,
+                 decisions=2,energy_wh=2.,execution=dict(contacts=2),boarding=[dict(transition=True)]) for i in range(10)])
+    graph=dict(arm,diagnostics=[dict(x,success=False) for x in arm['diagnostics']],
+               overall=dict(arm['overall'],task_complete=0))
+    result=review(d.MAIN,dict(h3=arm,h0=arm),graph)
+    assert result['checks']['cups_complete_in_order'] and result['checks']['successful_episode_with_open']
+    assert result['h3_minus_graph']['wins']==10 and result['h3_minus_h0']['ties']==10
+    assert result['h3_minus_graph']['exploratory_mcnemar_exact_two_sided']==2/1024
+    assert 'h3_latency' in result['review_items']
+    events[7][0]['status']='failed'
+    assert not review(d.MAIN,dict(h3=arm,h0=arm),graph)['checks']['cups_complete_in_order']
+    ledger.write_text(ledger.read_text().replace('completed','failed'))
+    with pytest.raises(ValueError): skill_evidence(tmp_path,rows)
+
+
+def test_final_preflight_does_not_reuse_old_weights(tmp_path,monkeypatch):
+    env=dict(C2_ROOT=str(tmp_path),DEV_TRAIN_SPEC=str(tmp_path/'train'),
+        DEV_EVAL_SPEC=str(tmp_path/'spec'),DEV_DATA=str(tmp_path/'data'),CUPS_ID='cup')
+    monkeypatch.setattr(d,'inputs',lambda *args:[])
+    monkeypatch.setattr(d,'old_training',lambda *a:pytest.fail('unexpected legacy model lookup'))
+    monkeypatch.setattr(d,'run',lambda *a,**kw:pytest.fail('unexpected training'))
+    calls=[]
+    monkeypatch.setattr(d,'verify_run_preconditions',lambda p:calls.append(p.command))
+    d.execute(d.FULL,tmp_path/'new/first'/d.FULL,env,d.final_schedule(),True)
+    assert len(calls)==1 and '--dev-d1-final' in calls[0]

@@ -18,7 +18,7 @@ from policy_adapter import ExperimentRequest, build_plan, DEFAULT_WORKER_PYTHON
 from run_yuexin_experiment import repo_root, run, verify_run_preconditions
 from study import read, write_once
 
-MAIN = '6540293e08a201bfd24027dec768739a6be1a12c'
+MAIN = '8c7969faaf688e6b71c0e031e55b934db6e7e1c5'
 GRAPH = 'dreamerv3_graph'
 FULL = 'lift_nsr'
 
@@ -38,10 +38,14 @@ def schedule(steps):
                 bc_scale=.4, interaction_weight=12.)
 
 
+def final_schedule():
+    return dict(schedule(10000), d1_final=True)
+
+
 def config_for(root, budget):
     cfg = read(root/'baselines/c2_dev_bc2_guarded.json')
     cfg.update({k:budget[k] for k in ('opt_warmup','anneal_updates','filter_warmup','interaction_weight')})
-    if budget['steps']==2000:
+    if budget['steps']==2000 or budget.get('d1_final'):
         cfg.update(partial_bc=True)
     return dict(cfg, policy_transition=True)
 
@@ -51,7 +55,7 @@ def train_plan(req, root, budget):
     cmd=list(plan.command)
     if req.method==FULL:
         cmd[cmd.index('--teacher-bc-scale')+1]=str(budget['bc_scale'])
-        if budget['steps']==2000:
+        if budget['steps']==2000 or budget.get('d1_final'):
             cmd.append('--dev-d1-repair')
     elif req.method==GRAPH:
         # Historical M1 requires a C5 independent holdout. D1 has a separately
@@ -63,6 +67,10 @@ def train_plan(req, root, budget):
                     '--no-teacher-sampling-enabled','--teacher-bc-scale','0'])
     else:
         raise ValueError('unknown D1 model')
+    if budget.get('d1_final'):
+        if req.suite!='dev' or req.phase!='smoke' or req.steps!=10000:
+            raise ValueError('D1-Final 仅限 10k Dev')
+        cmd.append('--dev-d1-final')
     from train_c3_dreamerv3_official import argument_parser
     a=argument_parser().parse_args(cmd[3:])
     if (a.steps,a.batch_size,a.batch_length,a.train_ratio,a.prefill_steps,a.compute_dtype,a.opt_warmup)!=(
@@ -75,8 +83,11 @@ def train_plan(req, root, budget):
             and a.teacher_bc_filter_warmup_updates==budget['filter_warmup']
             and a.teacher_bc_anneal_updates==budget['anneal_updates'] and a.teacher_bc_final_scale==0):
         raise ValueError('D1 完整模型开关不符')
+    if a.dev_d1_final:
+        from train_c3_dreamerv3_official import apply_d1_worker_profile
+        apply_d1_worker_profile(a, {'kwargs': {}})
     if a.dev_d1_repair and not a.teacher_bc_partial:
-        raise ValueError('D1 短训缺少分机器人监督')
+        raise ValueError('D1 缺少分机器人监督')
     return replace(plan,command=tuple(cmd))
 
 
@@ -144,7 +155,7 @@ def health(path,window=20,*,completed=None):
             r=json.loads(line)
             if completed is not None and (r['updates']!=index or r['step']!=completed['steps']
                     - completed['eligible_env_steps'] + index*32 or
-                    (index>1 and 'loss/policy' not in r)):
+                    ((index>1 or completed.get('d1_final_metrics_aligned')) and 'loss/policy' not in r)):
                 raise ValueError('训练更新记录缺失、重复或步数不符')
             if not all(math.isfinite(v) for v in r.values() if isinstance(v,(float,int))):
                 raise ValueError('训练指标包含 NaN 或 Inf')
@@ -174,6 +185,12 @@ def health(path,window=20,*,completed=None):
     if kept and all('bc/interaction_accuracy' in r and 'bc/interaction_kept' in r for r in active):
         stats['active_interaction_accuracy']=sum(r['bc/interaction_accuracy']*r['bc/interaction_kept']
                                                  for r in active)/kept
+    fallbacks=[r['imag/nsr_fallback_hold'] for r in rows if 'imag/nsr_fallback_hold' in r]
+    if any(not 0 <= f <= 1 for f in fallbacks):
+        raise ValueError('HOLD 回退率越界')
+    stats['fallback_full_run']=dict(measured=len(fallbacks), expected=len(rows),
+        mean=mean(rows,'imag/nsr_fallback_hold'), peak=max(fallbacks,default=None),
+        nonzero_updates=sum(x>0 for x in fallbacks))
     warnings=[]
     if active and 'bc/group_count' in active[0]:
         total = sum(r['bc/group_count'] for r in active)
@@ -341,6 +358,15 @@ def trained(plan,directory,budget):
     agent=directory/'ckpt'/latest/'agent.pkl'
     if not agent.is_file() or not agent.stat().st_size or not (agent.parent/'done').is_file():
         raise ValueError('检查点未写完')
+    if budget.get('d1_final'):
+        from c3_d1_repair import WORKER_OPTIONS
+        integration=read(directory/'integration.json')
+        kwargs=integration['worker_spec']['kwargs']
+        if (result.get('d1_final_metrics_aligned') is not True or result.get('final_parameters_finite') is not True
+                or integration['action_proposal'].get('dev_worker_overrides')!=WORKER_OPTIONS
+                or any(kwargs.get(k)!=v for k,v in WORKER_OPTIONS.items())
+                or any(bool(kwargs.get(k))!=full for k in ('nsr_enabled','kb_enabled'))):
+            raise ValueError('D1-Final 训练的执行器或观测配置不符')
     if full:
         final_agent(directory,steps)
     health(directory,completed=result)
@@ -361,6 +387,9 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
     repair = '--dev-d1-repair' in plan.command
     if repair:
         ev=replace(ev,command=(*ev.command,'--dev-d1-repair'))
+    final = '--dev-d1-final' in plan.command
+    if final:
+        ev=replace(ev,command=(*ev.command,'--dev-d1-final','--checkpoint-sha256',req.checkpoint_sha256))
     from c3_nsr_evaluation import D1_TRAIN
     reuse=plan.git_sha==D1_TRAIN and req.method==FULL and req.steps==10000 and h in (0,3)
     if ev.git_sha!=plan.git_sha and not reuse:
@@ -381,10 +410,10 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
     report=read(directory/'evaluation/report.json')
     cfg=dict(report['evaluation_config'])
     dev=cfg.pop('dev_settings',None)
-    if repair:
+    if repair or final:
         from c3_d1_repair import WORKER_OPTIONS
         if cfg.get('dev_worker_overrides')!=WORKER_OPTIONS:
-            raise ValueError('D1 短训评估执行器不一致')
+            raise ValueError('D1 评估执行器不一致')
     if reuse and ev.git_sha!=plan.git_sha and not (report.get('nsr_audit') or {}).get('dev_migration'):
         raise ValueError('旧权重复评缺少源码兼容审计')
     if (report['code_commit']!=ev.git_sha or report['frozen_sha256']!=FROZEN
@@ -414,9 +443,13 @@ def evaluate(plan,agent,spec,cups,expected,h,work):
         protocol=[cfg,report['policy_platform'],report['discount_gamma']],
         pairs=[{k:r[k] for k in ('scene_id','variant_id','episode_seed','initial_observation_sha256','task_complete')}
                for r in report['episodes']],**stats)
-    if repair:
+    if final:
+        from d1_final import skill_evidence, verify_episodes
+        verify_episodes(report, req.seed)
+        summary['skills']=skill_evidence(directory/'evaluation', report['episodes'])
+    if repair or final:
         from c3_d1_repair import AGENT_OPTIONS
-        summary.update(dev_worker_overrides=WORKER_OPTIONS,dev_agent_options=AGENT_OPTIONS,
+        summary.update(dev_worker_overrides=WORKER_OPTIONS,dev_agent_options=AGENT_OPTIONS if repair else {},
             diagnostics=[dict(episode=r['index']+1,scene=r['scene_id'],success=r['task_complete'],
                               decisions=r['steps'],energy_wh=r['energy_wh'],
                               **r['d1_diagnostics']) for r in report['episodes']])
@@ -479,7 +512,9 @@ def execute(method,work,env,budget,check,*,eval_only=False):
             view=work/'graph_worker.json'
             checked_output(view,source)
             req=replace(req,worker_spec=view)
-    old=old_training(env,budget,method,work)
+    old=old_training(env,budget,method,work) if eval_only and not budget.get('d1_final') else None
+    if budget.get('d1_final') and (work/'reuse.json').exists():
+        raise ValueError('D1-Final 禁止使用历史训练结果')
     if eval_only and not old and not (work/'training.complete.json').is_file():
         raise ValueError('未找到已完成的 D1 训练，复评模式不会启动训练')
     if method==FULL:
@@ -529,9 +564,16 @@ def execute(method,work,env,budget,check,*,eval_only=False):
         raise SystemExit(f'训练仍在运行或未完成 {directory}，保留原目录，另起训练可设置 D1_TAG')
     agent=trained(plan,directory,budget)
     checked_output(completed,training_receipt(directory,agent))
-    actual=read(directory/'result.json')['updates']
+    training=read(directory/'result.json')
+    actual=training['updates']
     progress=dict(updates=actual,update_schedule=budget,update_drift=actual-budget['expected_updates'],
                   training_receipt_sha256=file_sha256(completed))
+    if budget.get('d1_final'):
+        # trained() already validated every scalar and the asynchronous tail.
+        progress['training_audit']=dict(measured_updates=actual,
+            final_parameters_finite=training['final_parameters_finite'],
+            max_imag_invalid_action_rate=training['max_imag_invalid_action_rate'],
+            learner_devices=training['learner_devices'])
     if method==FULL:
         emit(dict(actual_updates=actual,expected_updates=budget['expected_updates'],
                   training_health=health(directory)))
@@ -562,10 +604,15 @@ def main():
         if a.steps!=(2000 if a.action in ('short','check-short') else 10000):
             raise ValueError('short 仅支持 2000 步，recheck 仅支持 10000 步')
     budget=short_schedule() if a.steps==2000 and a.action in ('short','check-short','monitor') else schedule(a.steps)
+    if a.steps==10000 and a.action in ('check','run','plan','monitor'):
+        budget=final_schedule()
     emit(budget)
     if a.action=='plan': return
     root=repo_root()
     subprocess.run(['git','-C',str(root),'merge-base','--is-ancestor',MAIN,'HEAD'],check=True)
+    if budget.get('d1_final'):
+        from d1_final import verify_baseline
+        verify_baseline(root, MAIN)
     dest=Path(os.environ['D1_DIR'])
     if a.action=='bounded':
         from bc2_review import risk
@@ -581,6 +628,11 @@ def main():
         return risk(work/'paired.json',work/'risk.json')
     methods=(FULL,GRAPH) if a.method=='both' else (a.method,)
     results={}
+    if budget.get('d1_final') and a.action=='run' and len(methods)==2:
+        # Do not spend 10k steps before discovering an invalid second arm.
+        for method in methods:
+            if not (dest/method/'training.path').exists():
+                execute(method,dest/method,os.environ,budget,True)
     for method in methods:
         work=dest/method
         if a.action=='monitor':
@@ -599,16 +651,24 @@ def main():
         result=dict(scope='dev_only',full_minus_graph=comparison(results[FULL],results[GRAPH]),
             lift_v1='missing_verified_historical_run',freeze='pending_review')
         full=results[FULL]
-        result.update(above_2k_reference=full['overall']['task_complete']>.4,
-            cups_success=full['cups']['task_complete'],p95_under_20ms=full['latency_under_20ms'],
+        result.update(cups_success=full['cups']['task_complete'],p95_under_20ms=full['latency_under_20ms'],
             future=full['future'],training_health=full['monitor'],full_report=full['report_sha256'],
             graph_report=results[GRAPH]['report_sha256'],
             updates={m:r['updates'] for m,r in results.items()},
             matched_update_budget=all(r['update_drift']==0 for r in results.values()))
         if os.environ.get('D1_V1_EVAL'):
             v1=historical_v1(Path(os.environ['D1_V1_EVAL']),os.environ['D1_V1_SHA256'],full['cups_id'])
-            result.update(lift_v1=v1['checkpoint_agent_sha256'],full_minus_v1=comparison(full,v1))
-        name='comparison_with_v1.json' if 'full_minus_v1' in result else 'comparison.json'
+            result.update(lift_v1=v1['checkpoint_agent_sha256'],
+                          historical_v1={k:v1[k] for k in ('seed','steps','overall','policy_p95_ms')})
+            if (all(v1[k]==full[k] for k in ('seed','steps','protocol'))
+                    and identities(full['pairs'])==identities(v1['pairs'])):
+                result['full_minus_v1']=comparison(full,v1)
+            else:
+                result['v1_comparability']='historical_only_protocol_or_initial_state_differs'
+        if budget.get('d1_final'):
+            from d1_final import review
+            result['d1_final']=review(MAIN, read(dest/FULL/'paired.json'), results[GRAPH])
+        name='comparison_with_v1.json' if 'historical_v1' in result else 'comparison.json'
         checked_output(dest/name,result)
         emit(result)
 

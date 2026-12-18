@@ -1188,6 +1188,35 @@ def replay_callback(replay, workers, logdir, *, qualification, preserve_teacher_
     return add_replay
 
 
+def apply_d1_worker_profile(args, spec):
+    # Apply the same physical executor in both arms. Graph never receives
+    # the NSR agent options, teacher samples or condition features.
+    final = getattr(args, 'dev_d1_final', False)
+    repair = getattr(args, 'dev_d1_repair', False)
+    if not (final or repair):
+        return
+    from c3_d1_repair import WORKER_OPTIONS
+    kwargs = spec['kwargs']
+    if kwargs.get('nsr_stress_protocol') or args.steps != (10000 if final else 2000):
+        raise ValueError('D1 executor requires the 2k short or 10k final Dev budget')
+    if final and (args.compute_dtype != 'float32' or args.platform != 'cuda'
+                  or args.actor_type != 'semantic_set' or args.action_input != 'semantic_action_v2'
+                  or args.environment_seed != args.seed or args.slot_id_ablation
+                  or args.frozen_holdout or args.envs != 2):
+        raise ValueError('invalid D1-Final training protocol')
+    if repair:
+        if not (args.nsr_policy_transition and args.nsr_enabled and args.nsr_kb_enabled
+                and args.teacher_bc_guarded and args.teacher_bc_partial
+                and args.teacher_bc_filter_enabled and args.teacher_dataset
+                and not args.teacher_bc_receipts):
+            raise ValueError('D1 repair requires guarded partial BC')
+    elif (args.nsr_enabled or args.nsr_kb_enabled or kwargs.get('nsr_enabled')
+          or kwargs.get('kb_enabled') or args.teacher_dataset or args.teacher_bc_scale
+          or args.teacher_sampling_enabled or args.teacher_bc_partial):
+        raise ValueError('D1-Final Graph requires a teacher-free graph worker')
+    kwargs.update(WORKER_OPTIONS)
+
+
 def train(args):
     # Configure before importing JAX or any upstream module. CUDA cannot silently
     # fall back to CPU, and leave GPU memory available for Habitat renderers.
@@ -1234,13 +1263,7 @@ def train(args):
         if kb_enabled: spec['kwargs']['kb_enabled']=True
     transition = getattr(args, 'nsr_policy_transition', False)
     repair = getattr(args,'dev_d1_repair',False)
-    if repair:
-        from c3_d1_repair import WORKER_OPTIONS
-        if not (args.steps == 2000 and transition and kb_enabled and args.teacher_bc_guarded
-                and args.teacher_bc_partial and args.teacher_bc_filter_enabled and datasets
-                and not args.teacher_bc_receipts and not spec['kwargs'].get('nsr_stress_protocol')):
-            raise ValueError('D1 repair requires the 2k guarded partial-BC Dev profile')
-        spec['kwargs'].update(WORKER_OPTIONS)
+    apply_d1_worker_profile(args, spec)
     route_counts = None
     if getattr(args, 'nsr_route_counts', None):
         if not transition:
@@ -1514,6 +1537,8 @@ def train(args):
             filter_policy='verified joint successes only, Q filter for navigation, local success marginal on failed joints',
             interaction_loss='0.75 group NLL + 0.25 joint CE + 0.5 top-1 hinge (margin 0.2) on verified groups',
             partial_policy='mixed menus require a verified local interaction')
+    if repair or getattr(args, 'dev_d1_final', False):
+        from c3_d1_repair import WORKER_OPTIONS
         manifest['action_proposal'].update(dev_worker_overrides=WORKER_OPTIONS,
             recovery='post-reset admitted task atoms, single-cell frontiers after HOLD-only menus')
     manifest['frozen_holdout'] = frozen_holdout
@@ -1751,8 +1776,51 @@ def train(args):
             weighted_loss=0.0, weighted_accuracy=0.0,
             weighted_valid_fraction=0.0, zero_teacher_updates=0)
         metrics_path = logdir / 'training_metrics.jsonl'
+        final_dev = getattr(args, 'dev_d1_final', False)
+        pending_stamp = None
+
+        def record_metrics(metrics, env_step, update_id, eligible, elapsed_ms):
+            if final_dev and 'loss/policy' not in metrics:
+                raise RuntimeError('D1-Final missing policy metrics')
+            scalar = {k: float(np.asarray(v)) for k, v in metrics.items()
+                      if np.asarray(v).shape == ()}
+            validate_training_metrics(scalar, args.teacher_bc_scale)
+            if getattr(args,'profile_updates',False):
+                scalar['profile/update_ms']=elapsed_ms
+            max_abs_policy_loss[0] = max(
+                max_abs_policy_loss[0], abs(scalar.get('loss/policy', 0.0)))
+            max_imag_invalid_action_rate[0] = max(
+                max_imag_invalid_action_rate[0],
+                scalar.get('imag/invalid_action_rate', 0.0))
+            if teacher_bc_enabled and 'bc/teacher_count' in scalar:
+                count = scalar['bc/teacher_count']
+                if semantic_set and 'bc/effective_scale' in scalar:
+                    effective = scalar['bc/effective_scale']
+                    semantic_audit['last_effective_scale'] = effective
+                    if effective > 0:
+                        semantic_audit['active_updates'] += 1
+                        semantic_audit['active_teacher_rows'] += int(count)
+                        for name in ('nav_count', 'nav_kept', 'nav_soft_count'):
+                            semantic_audit[name] += int(scalar['bc/' + name])
+                teacher_bc_audit['audited_updates'] += 1
+                teacher_bc_audit['total_teacher_rows'] += count
+                teacher_bc_audit['weighted_loss'] += scalar['bc/loss'] * count
+                teacher_bc_audit['weighted_accuracy'] += (
+                    scalar['bc/accuracy'] * count)
+                teacher_bc_audit['weighted_valid_fraction'] += (
+                    scalar['bc/valid_teacher_fraction'] * count)
+                teacher_bc_audit['zero_teacher_updates'] += int(count == 0.0)
+            with metrics_path.open('a') as f:
+                f.write(json.dumps(dict(step=env_step, updates=update_id,
+                    eligible_env_steps=eligible, train_ratio=train_ratio,
+                    target_updates_per_env_step=target_updates_per_env_step,
+                    teacher_bc_scale=args.teacher_bc_scale,
+                    min_teacher_rows_per_update=(
+                        args.min_teacher_rows_per_update),
+                    **scalar)) + '\n')
+
         def update(row, worker):
-            nonlocal stream
+            nonlocal stream, pending_stamp
             if int(step) < args.prefill_steps:
                 return
             if len(replay) < required_replay_items:
@@ -1778,43 +1846,20 @@ def train(args):
                     elapsed_ms=(time.perf_counter()-update_start)*1000
                 if 'replay' in outs:
                     replay.update(outs['replay'])
-                scalar = {k: float(np.asarray(v)) for k, v in metrics.items()
-                          if np.asarray(v).shape == ()}
-                validate_training_metrics(scalar, args.teacher_bc_scale)
-                if getattr(args,'profile_updates',False):
-                    scalar['profile/update_ms']=elapsed_ms
-                max_abs_policy_loss[0] = max(
-                    max_abs_policy_loss[0], abs(scalar.get('loss/policy', 0.0)))
-                max_imag_invalid_action_rate[0] = max(
-                    max_imag_invalid_action_rate[0],
-                    scalar.get('imag/invalid_action_rate', 0.0))
-                if teacher_bc_enabled and 'bc/teacher_count' in scalar:
-                    count = scalar['bc/teacher_count']
-                    if semantic_set and 'bc/effective_scale' in scalar:
-                        effective = scalar['bc/effective_scale']
-                        semantic_audit['last_effective_scale'] = effective
-                        if effective > 0:
-                            semantic_audit['active_updates'] += 1
-                            semantic_audit['active_teacher_rows'] += int(count)
-                            for name in ('nav_count', 'nav_kept', 'nav_soft_count'):
-                                semantic_audit[name] += int(scalar['bc/' + name])
-                    teacher_bc_audit['audited_updates'] += 1
-                    teacher_bc_audit['total_teacher_rows'] += count
-                    teacher_bc_audit['weighted_loss'] += scalar['bc/loss'] * count
-                    teacher_bc_audit['weighted_accuracy'] += (
-                        scalar['bc/accuracy'] * count)
-                    teacher_bc_audit['weighted_valid_fraction'] += (
-                        scalar['bc/valid_teacher_fraction'] * count)
-                    teacher_bc_audit['zero_teacher_updates'] += int(count == 0.0)
                 updates.increment()
-                with metrics_path.open('a') as f:
-                    f.write(json.dumps(dict(step=int(step), updates=int(updates),
-                        eligible_env_steps=eligible_env_steps[0], train_ratio=train_ratio,
-                        target_updates_per_env_step=target_updates_per_env_step,
-                        teacher_bc_scale=args.teacher_bc_scale,
-                        min_teacher_rows_per_update=(
-                            args.min_teacher_rows_per_update),
-                        **scalar)) + '\n')
+                stamp = (int(step), int(updates), eligible_env_steps[0],
+                         elapsed_ms if getattr(args,'profile_updates',False) else None)
+                if final_dev:
+                    # The pinned Dreamer runtime returns the PREVIOUS update's
+                    # metrics asynchronously. Keep the corresponding step with it.
+                    if pending_stamp is None:
+                        if metrics:
+                            raise RuntimeError('D1-Final expected a fresh async learner')
+                    else:
+                        record_metrics(metrics, *pending_stamp)
+                    pending_stamp = stamp
+                else:
+                    record_metrics(metrics, *stamp)
         driver.on_step(update)
         driver.reset(agent.init_policy)
         def policy(carry, obs):
@@ -1862,6 +1907,13 @@ def train(args):
                 save_checkpoint_with_record(
                     cp, logdir, step, updates, reason='periodic')
                 next_save = (int(step) // args.save_every + 1) * args.save_every
+        if final_dev:
+            if pending_stamp is None or not agent.pending_mets:
+                raise RuntimeError('D1-Final missing last update')
+            record_metrics(agent._take_outs(agent.pending_mets), *pending_stamp)
+            for name, value in agent.params.items():
+                if not np.isfinite(np.asarray(jax.device_get(value))).all():
+                    raise FloatingPointError(f'nonfinite D1-Final parameter: {name}')
         # Large JAX graphs can temporarily exceed host RAM while pickling a
         # checkpoint. Long continuation runs may deliberately defer this write
         # and keep collecting/training; metrics and replay remain durable.
@@ -1932,6 +1984,8 @@ def train(args):
                       teacher_bc=teacher_bc_report,
                       trajectory_diversity=trajectory_audit,
                       maximum_unfinished_all_hold_menus=data_guard.maximum)
+        if final_dev:
+            report.update(d1_final_metrics_aligned=True, final_parameters_finite=True)
         if encoder_before is not None:
             squares = [np.square(np.asarray(jax.device_get(agent.params[k]))-v).sum(dtype=np.float64)
                        for k,v in encoder_before.items()]
@@ -1970,6 +2024,7 @@ def argument_parser():
     p.add_argument('--teacher-bc-guarded', action='store_true')
     p.add_argument('--teacher-bc-partial', action='store_true')
     p.add_argument('--dev-d1-repair', action='store_true')
+    p.add_argument('--dev-d1-final', action='store_true')
     p.add_argument('--plan-tau',type=float,default=.5)
     p.add_argument('--plan-score-mode',choices=('geo','conjunction'),default='conjunction')
     p.add_argument('--imag-fallback-topk',type=int,default=0)

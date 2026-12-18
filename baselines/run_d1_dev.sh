@@ -18,6 +18,7 @@ PY=${PY:-/home/aslam/anaconda3/envs/c3-dreamer/bin/python}
 steps=${D1_STEPS:-10000}
 if [[ "$mode" == short || "$mode" == check-short ]]; then steps=2000; fi
 tag=${D1_TAG:-first}
+if [[ "$steps" == 10000 && "$mode" != recheck ]]; then tag=${D1_TAG:-final}; fi
 export D1_SEED=${D1_SEED:-20261208}
 [[ "$tag" =~ ^[A-Za-z0-9_-]+$ && "$steps" =~ ^[0-9]+$ && "$D1_SEED" =~ ^[0-9]+$ ]] || exit 2
 rev=$(git rev-parse HEAD)

@@ -275,6 +275,40 @@ def make_agent(run, output, worker, action_selection, policy_platform, pinned=No
     return agent, obs_space, file_sha256(Path(agent_module.__file__))
 
 
+D1_COUNTER_BASE = 1 << 30
+
+
+def reset_dev_policy_counter(agent, index, seed):
+    # Dreamer samples RSSM state even in greedy mode. Keep all 64 possible
+    # calls disjoint across episodes, independent of preceding rollout lengths.
+    if not 0 <= index < 10 or agent.config.seed != seed:
+        raise ValueError('D1-Final episode index or learner seed mismatch')
+    start = D1_COUNTER_BASE + 64 * index
+    with agent.n_actions.lock:
+        agent.n_actions.value = start
+    return start
+
+
+def final_dev_protocol(args, run, frozen, commit):
+    from c3_d1_repair import WORKER_OPTIONS
+    from c3_nsr_evaluation import D1_DATA
+    train = json.loads((run/'run_manifest.json').read_text())
+    integration = json.loads((run/'integration.json').read_text())
+    full = args.dev_d1_repair
+    if (args.require_independent or frozen.get('independence') or frozen.get('nsr_derivation')
+            or frozen['frozen_sha256'] != D1_DATA or args.nsr_stress_arm
+            or (args.method, args.action_selection, args.policy_platform) != ('actor','greedy','cuda')
+            or (args.start_index, args.episodes, args.max_segments) != (0,10,64)
+            or (train['suite'], train['phase'], train['git_sha']) != ('dev','smoke',commit)
+            or train['method'] != ('lift_nsr' if full else 'dreamerv3_graph')
+            or train['request']['stage'] != 'train' or train['request']['steps'] != 10000
+            or '--dev-d1-final' not in train['command']
+            or integration['action_proposal'].get('dev_worker_overrides') != WORKER_OPTIONS
+            or (not full and (args.dev_plan_horizon is not None or args.nsr_experiment))):
+        raise ValueError('D1-Final requires matched 10k Dev training and evaluation')
+    return dict(seed=train['request']['seed'], base=D1_COUNTER_BASE, stride=64)
+
+
 def evaluate(args):
     if getattr(args,'nsr_explanations',False) and (args.method!='actor' or args.action_selection!='greedy'):
         raise ValueError('NSR explanations require greedy actor evaluation with origin belief logs')
@@ -333,6 +367,11 @@ def evaluate(args):
             overrides['lambda_res']=args.dev_lambda_res
         evaluation_config['dev_settings']=dict(overrides)
     repair = getattr(args,'dev_d1_repair',False)
+    final = getattr(args, 'dev_d1_final', False)
+    if final:
+        from c3_d1_repair import WORKER_OPTIONS
+        evaluation_config['policy_rng'] = final_dev_protocol(args, run, frozen, identity['code_commit'])
+        evaluation_config['dev_worker_overrides'] = dict(WORKER_OPTIONS)
     if dev is not None:
         saved=json.loads((run/'integration.json').read_text())['nsr_evaluation_binding']['agent']
         if bool(saved.get('d1_repair')) != repair:
@@ -350,7 +389,7 @@ def evaluate(args):
     if len(expected) != args.episodes:
         raise ValueError('requested more episodes than the fixed holdout contains')
     spec = json.loads(args.worker_spec.read_text())
-    if repair:
+    if repair or final:
         spec['kwargs'].update(WORKER_OPTIONS)
     stress=spec.get('kwargs',{}).get('nsr_stress_protocol')
     if bool(stress)!=bool(getattr(args,'nsr_stress_arm',None)):
@@ -434,6 +473,8 @@ def evaluate(args):
             with (output / 'episode_starts.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(index=index, scene_id=actual[0],
                     episode_seed=actual[2], observation_sha256=start_hash)) + '\n')
+            if final:
+                counter_start = reset_dev_policy_counter(agent, index, evaluation_config['policy_rng']['seed'])
             carry = agent.init_policy(1) if agent is not None else None
             rewards = []
             steps = 0
@@ -587,7 +628,13 @@ def evaluate(args):
                        decisions_with_skill_available=dict(available_skills),
                        decisions_with_skill_selected=dict(selected_skills),
                        failure_reason=last['failure_reason'])
-            if repair:
+            if final:
+                row['execution_episode_id'] = current[0]['episode_id']
+                row['policy_counter_start'] = counter_start
+                row['policy_counter_end'] = int(agent.n_actions)
+                if row['policy_counter_end'] != counter_start + steps:
+                    raise ValueError('D1-Final policy counter drift')
+            if repair or final:
                 from c3_d1_repair import summarize_execution
                 row['d1_diagnostics'] = summarize_execution(reward_path.parent,current,receipt_offsets)
             row = episode_metrics_v2(rewards, current, **row,
@@ -671,6 +718,7 @@ def main():
     parser.add_argument('--dev-plan-risk-weight', type=float, default=None)
     parser.add_argument('--dev-final-risk', choices=('log','bounded'))
     parser.add_argument('--dev-d1-repair', action='store_true')
+    parser.add_argument('--dev-d1-final', action='store_true')
     parser.add_argument('--dev-failure-gain', type=float)
     parser.add_argument('--dev-lambda-res', type=float)
     parser.add_argument('--run', type=Path, help='required for actor evaluation')

@@ -234,12 +234,15 @@ def verify_run_preconditions(plan) -> None:
                 spec["kwargs"].update(nsr_enabled=True, nsr_entity_capacity=128)
                 if args.nsr_kb_enabled:
                     spec["kwargs"]["kb_enabled"] = True
+            if args.dev_d1_final or args.dev_d1_repair:
+                from train_c3_dreamerv3_official import apply_d1_worker_profile
+                if req.phase != 'smoke' or req.suite != 'dev':
+                    raise ValueError('D1 仅限 Dev')
+                apply_d1_worker_profile(args, spec)
             if args.dev_d1_repair:
-                from c3_d1_repair import WORKER_OPTIONS
                 from c3_semantic_teacher import native_index
                 if req.phase!='smoke' or req.suite!='dev' or not req.teacher or not native_index(req.teacher):
-                    raise ValueError('D1 短训需要 Dev 和可验证的原始教师回执')
-                spec['kwargs'].update(WORKER_OPTIONS)
+                    raise ValueError('D1 需要 Dev 和可验证的原始教师回执')
             from train_c3_dreamerv3_official import resolve_teacher_controls
             from c3_semantic_teacher import SEMANTIC_TEACHER_SCHEMA
             resolve_teacher_controls(args.teacher_sampling_enabled, args.teacher_bc_scale,
