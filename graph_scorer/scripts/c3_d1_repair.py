@@ -161,6 +161,8 @@ def summarize_execution(directory, reward_rows, offsets=None):
             stats['boarding_contacts'] += row['collision_count']
             if 'segment_energy_wh' in route:
                 stats['boarding_wh'] += route['segment_energy_wh']
+        if route.get('boarding_region_accepted'):
+            stats['boarding_region_accepts'] += 1
         if route.get('boarding_attempt'):
             boarding.append(dict(step=key[0], operator=row['robot_id'],
                 transition=bool(route.get('boarding_transition')),

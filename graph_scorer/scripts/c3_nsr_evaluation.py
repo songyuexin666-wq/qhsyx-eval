@@ -28,11 +28,38 @@ GOAL_SOURCES={
 }
 
 
+LIFT_TRAIN = 'e0fe616af4272ea03ede42ff238fa02c9e6d1d7f'
+LIFT_AGENT = 'b83150bc7627c58847327807ebeb2b7a3e518ad8079a78aa06521acd9e51c7a8'
+LIFT_EXECUTOR = {
+    'scripts/c3_d1_repair.py': (
+        'fea2132c6ecce649a4af925ca720c5effbf69dffbf7c59ba63b80b2ddf4b6219',
+        '96de41346501afd0607fd8fd3ec034f8ab3ae5b5dae769582c8b0d8f1b398b56'),
+    'scripts/c3_dreamerv3_habitat_env.py': (
+        '887f2f443b3e73d6c329e3ef2ae479ee0f6d472c85beb73cb9917eeb881ad9bd',
+        'c2bc9bbca9a129c8b4571c1d40c91cc9289933e1a90222f77b893fffd696d329'),
+}
+
+
 def dev_migration(run,experiment,manifest,saved,current):
     if ((experiment or {}).get('scope')!='dev_engineering_smoke' or manifest.get('independence')
             or manifest.get('frozen_sha256')!=D1_DATA or manifest.get('nsr_derivation')):
         return None
     train=json.loads((Path(run)/'run_manifest.json').read_text())
+    if train.get('git_sha') == LIFT_TRAIN:
+        req = train['request']
+        if ((train['method'],train['suite'],train['phase'],req['steps'],req['stage'],req['seed'])
+                != ('lift_nsr','dev','smoke',2000,'train',20261208)
+                or experiment.get('checkpoint_agent_sha256') != LIFT_AGENT):
+            return None
+        sources = dict(current['sources'])
+        for path,(old,new) in LIFT_EXECUTOR.items():
+            if sources.get(path)!=new or saved['sources'].get(path)!=old:
+                return None
+            sources[path]=old
+        if dict(current,sources=sources)!=saved:
+            return None
+        return dict(training_git_sha=LIFT_TRAIN,eval_sources=current['sources'],
+                    reason='elevator_executor_only')
     if (train.get('git_sha'),train.get('method'),train.get('suite'),train.get('phase'),
         train['request'].get('steps'),train['request'].get('stage'))!=(D1_TRAIN,'lift_nsr','dev','smoke',10000,'train'):
         return None

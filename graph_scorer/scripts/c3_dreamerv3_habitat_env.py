@@ -1293,6 +1293,42 @@ class HabitatObservedProvider:
             return [(float(here[0]),float(here[2]))]
         return path[:index+1]
 
+    def _boarding_shortfall(self, robot, facility):
+        """Only forgive a terminal grid miss at a clear, connected entrance.
+
+        The projected portal is a collision probe only. Never use it as a pose,
+        a planning target or an observation. Full team checks still follow.
+        """
+        detail = self.route_execution_details[robot]
+        if (detail.get('last_block_reason') not in
+                ('endpoint_shortfall', 'floor_or_navmesh', 'navmesh_step_shortfall')
+                or not 0 <= detail.get('endpoint_gap_m', math.inf) <= .35):
+            return False
+        xyz = np.asarray(self.agents[robot].get_state().position, dtype=float)
+        floor = facility['current_floor']
+        level = facility['floor_levels_m'][floor]
+        if (self.robot_floor_id[robot] != floor or not np.isfinite(xyz).all()
+                or abs(xyz[1]-level) > .35):
+            return False
+        x,z = facility['portal_xz']
+        portal = np.array([x,level,z])
+        radius = ROBOT_PROFILES[robot]['radius_m']
+        pf = self.sim.pathfinder
+        if (math.dist(xyz[[0,2]], (x,z)) > facility['boarding_radius_m']
+                or self._closed_door_blocks(xyz,portal,radius)
+                or not pf.is_navigable(xyz)):
+            return False
+        extra = _navmesh_extra_clearance(pf,radius)
+        if extra > 0 and pf.distance_to_closest_obstacle(xyz,extra) < extra-.01:
+            return False
+        entrance = np.asarray(pf.snap_point(portal),dtype=float)
+        if (not np.isfinite(entrance).all() or abs(entrance[1]-level) > .35
+                or math.dist(entrance[[0,2]],(x,z)) > facility['boarding_radius_m']
+                or self._closed_door_blocks(xyz,entrance,radius)):
+            return False
+        reached = np.asarray(pf.try_step(xyz,entrance),dtype=float)
+        return bool(np.linalg.norm(reached-entrance) <= .05)
+
     def _boarding_failure(self, target, operator):
         """Check actual passengers without moving them to privileged poses."""
         facility = self.skills.facilities[target['facility_id']]
@@ -1922,6 +1958,14 @@ class HabitatObservedProvider:
                 failed = [r for r in required if r in navigation_failures]
                 details = self.route_execution_details.setdefault(_control.robot_id,{})
                 details['boarding_attempt'] = True
+                facility = self.skills.facilities[target['facility_id']]
+                if (failed and all(navigation_failures[r] == 'physical_route_endpoint_blocked'
+                                   and self._boarding_shortfall(r,facility) for r in failed)
+                        and self._boarding_failure(target,_control.robot_id) is None):
+                    details['boarding_region_accepted'] = list(failed)
+                    for r in failed:
+                        del navigation_failures[r]
+                    failed = []
                 if failed:
                     details.update(boarding_blockers=failed,boarding_reason='passenger_route_blocked')
                     navigation_failures.setdefault(_control.robot_id,'passenger_route_blocked')
