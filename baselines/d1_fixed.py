@@ -9,8 +9,9 @@ import d1_dev as d
 from d1_final import verify_baseline, verify_episodes, skill_evidence
 from d1_inference import SOURCE
 
+SEARCH_REV = '060db3fac735794d304df43ca5171c790b20414c'
 ARMS = {'graph_marginal': (d.GRAPH, None), 'search': (d.FULL, 3), 'packed': (d.FULL, 0),
-        'graph_sample': (d.GRAPH, None)}
+        'graph_sample': (d.GRAPH, None), 'search_packed': (d.FULL, 3)}
 
 
 def actions(directory, episodes):
@@ -65,26 +66,80 @@ def compare(name, old, new, original, current):
         if old[key] != new[key]:
             raise ValueError('复评身份改变 ' + key)
     cfg = dict(new['evaluation_config'])
-    if cfg.pop('fixed_probe')['name'] != name:
+    probe = cfg.pop('fixed_probe')
+    baseline_cfg = dict(old['evaluation_config'])
+    if name == 'search_packed':
+        # The unmodified 16d3af4 H3 lacks search and cannot be a latency control.
+        reference = baseline_cfg.pop('fixed_probe', None)
+        if (not reference or reference.get('name') != 'search'
+                or reference.get('source') != SOURCE or not reference.get('module_sha256')
+                or probe != dict(reference, name=name)):
+            raise ValueError('H3 加速必须对照相同推理模块的原始 H3-Search')
+    if probe['name'] != name:
         raise ValueError('复评模式不匹配')
     if name == 'graph_sample':
         if cfg['action_selection'] != 'sampled':
             raise ValueError('缺少 Graph 采样标记')
         cfg['action_selection'] = 'greedy'
-    if cfg != old['evaluation_config']:
+    if cfg != baseline_cfg:
         raise ValueError('其他评估条件改变')
     signature = lambda rows: [(a['index'], a['decision_step'], a['plan_slot'],
                               a['candidate_audit']['selected_skills']) for a in rows]
     identical = signature(original) == signature(current)
-    if name == 'packed':
+    if name == 'search_packed':
+        for a,b in zip(original,current,strict=True):
+            # Check the model choice *before* search and the location of every
+            # search override. A coincidentally identical final outcome is insufficient.
+            left, right = (r['candidate_audit']['search'] for r in (a,b))
+            keys = ('original','changed','fallback','offered','matched','selected','ambiguous')
+            if (not left or not right or any(left.get(k)!=right.get(k) for k in keys)
+                    or set(left.get('positive_gains',{})) != set(right.get('positive_gains',{}))):
+                raise ValueError(f"H3 搜索改选不一致，回合 {a['index']+1} 第 {a['decision_step']} 步")
+    if name in ('packed', 'search_packed'):
         metrics = ('steps','task_complete','coverage_fraction','minimum_floor_coverage_fraction',
                    'return_','discounted_return','energy_wh','collision_count','failure_reason')
         if not identical or any(a[k] != b[k] for a,b in zip(old['episodes'],new['episodes'])
                                  for k in metrics):
-            raise ValueError('H0 加速前后动作或任务指标变化，不接受延迟对比')
+            raise ValueError(f'{name} 加速前后动作或任务指标变化，不接受延迟对比')
     return dict(actions_identical=identical, changed_outcomes=[
         dict(index=a['index'],before=a['task_complete'],after=b['task_complete'])
         for a,b in zip(old['episodes'],new['episodes']) if a['task_complete']!=b['task_complete']])
+
+
+def search_reference(source, seed, old, original):
+    """Read the completed H3-Search result with its original report and action hashes."""
+    fixed = source.parents[1]/f'd1_{SEARCH_REV[:8]}_s{seed}_b10000'/source.name/'fixed'
+    pointer = d.read(fixed/'search.eval')
+    directory = Path(pointer['directory'])
+    receipt_path = directory/'evaluation_receipt.json'
+    d.verified_file(receipt_path, pointer['receipt_sha256'])
+    receipt = d.read(receipt_path)
+    path = directory/'evaluation/report.json'
+    d.verified_file(path, receipt['report_sha256'])
+    report = d.read(path)
+    verify_episodes(report, seed)
+    if (report['code_commit'] != SEARCH_REV
+            or report['checkpoint']['config_sha256'] != old['checkpoint']['config_sha256']
+            or report['checkpoint']['source_run'] != old['checkpoint']['source_run']
+            or report['evaluation_config'].get('dev_settings',{}).get('plan_horizon') != 3):
+        raise ValueError('H3-Search 参照版本、配置或权重来源不一致')
+    ref = report['evaluation_config']['fixed_probe']
+    if ref['source'] != SOURCE:
+        raise ValueError('H3-Search 参照训练版本不一致')
+    d.verified_file(Path(__file__).with_name('d1_inference.py'), ref['module_sha256'])
+    rows = actions(directory, report['episodes'])
+    compare('search',old,report,original,rows)
+    return report,rows,dict(eval_sha=SEARCH_REV, evaluation=str(directory),
+                            report_sha256=receipt['report_sha256'])
+
+
+def latency_comparison(before, after):
+    n = before['timed_decisions']
+    if n < 20 or n != after['timed_decisions']:
+        raise ValueError('配对计时样本不足或数量不一致')
+    a,b = before['policy_p95_ms'],after['policy_p95_ms']
+    return dict(timed_decisions=n, before_p95_ms=a, after_p95_ms=b, saved_ms=a-b,
+                reduction_pct=100*(a-b)/a, under_20ms=b<20)
 
 
 def prepare(name, source, seed, data, spec, cups):
@@ -145,6 +200,8 @@ def main():
     names = ('graph_marginal','search','packed') if wanted == 'all' else (wanted,)
     for name in names:
         plan,old,original = prepare(name,source,seed,data,spec,cups)
+        if name == 'search_packed':
+            old,original,reference = search_reference(source,seed,old,original)
         before = diagnostics(old,original,cups)
         d.emit(dict(probe=name,before=before))
         if sys.argv[1] == 'audit':
@@ -171,12 +228,14 @@ def main():
         current = actions(directory,new['episodes'])
         paired = compare(name,old,new,original,current)
         after = diagnostics(new,current,cups)
-        if name == 'search':
+        if name in ('search','search_packed'):
             after['future'] = d.future_audit(directory/'evaluation/actions.jsonl',
                 {(r['index'],i+1) for r in new['episodes'] for i in range(r['steps'])})
         result = dict(scope='dev_fixed_probe',probe=name,source=SOURCE,eval_sha=plan.git_sha,
                       before=before,after=after,paired=paired,report_sha256=receipt['report_sha256'],
                       evaluation=str(directory))
+        if name == 'search_packed':
+            result.update(reference=reference, latency=latency_comparison(before,after))
         d.checked_output(dest/(name+'.json'),result)
         d.checked_output(pointer,dict(directory=str(directory),
                                      receipt_sha256=d.file_sha256(directory/'evaluation_receipt.json')))

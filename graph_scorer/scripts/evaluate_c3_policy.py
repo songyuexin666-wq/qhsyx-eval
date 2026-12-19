@@ -299,7 +299,7 @@ def final_dev_protocol(args, run, frozen, commit):
                 or not args.config_sha256 or not args.checkpoint_id
                 or (args.dev_d1_repair, args.dev_plan_horizon) != {
                     'graph_sample': (False, None), 'graph_marginal': (False, None),
-                    'search': (True, 3), 'packed': (True, 0)}[probe]):
+                    'search': (True, 3), 'search_packed': (True, 3), 'packed': (True, 0)}[probe]):
             raise ValueError('fixed Dev probe needs a pinned compatible D1 checkpoint')
         verify_baseline(Path(__file__).resolve().parents[2], SOURCE)
         commit = SOURCE
@@ -472,7 +472,7 @@ def evaluate(args):
                 agent, obs_space, agent_source_sha256 = make_agent(
                     run, output, worker, args.action_selection,
                     args.policy_platform, pinned=pinned, **({'overrides':overrides} if overrides else {}))
-                if probe == 'packed':
+                if probe in ('packed', 'search_packed'):
                     fast = d1_inference.PackedPolicy(agent)
                 if getattr(agent.model,'nsr_enabled',False):
                     from c3_nsr_evaluation import validate_binding
@@ -498,7 +498,7 @@ def evaluate(args):
             if final:
                 counter_start = reset_dev_policy_counter(agent, index, evaluation_config['policy_rng']['seed'])
             carry = agent.init_policy(1) if agent is not None else None
-            memory = d1_inference.ViewpointMemory() if probe == 'search' else None
+            memory = d1_inference.ViewpointMemory() if probe in ('search', 'search_packed') else None
             rewards = []
             steps = 0
             decisions=[]
@@ -768,7 +768,7 @@ def main():
     parser.add_argument('--dev-final-risk', choices=('log','bounded'))
     parser.add_argument('--dev-d1-repair', action='store_true')
     parser.add_argument('--dev-d1-final', action='store_true')
-    parser.add_argument('--dev-fixed-policy', choices=('graph_sample', 'graph_marginal', 'search', 'packed'))
+    parser.add_argument('--dev-fixed-policy', choices=('graph_sample', 'graph_marginal', 'search', 'search_packed', 'packed'))
     parser.add_argument('--dev-failure-gain', type=float)
     parser.add_argument('--dev-lambda-res', type=float)
     parser.add_argument('--run', type=Path, help='required for actor evaluation')

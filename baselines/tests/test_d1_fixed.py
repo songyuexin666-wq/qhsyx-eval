@@ -115,7 +115,8 @@ def test_packed_h0_action_drift_is_a_failure():
     with pytest.raises(ValueError): compare('packed',orig,new,[a],[dict(a,plan_slot=1)])
 
 
-def test_real_packed_h0_preserves_recurrent_state_and_logits(tmp_path):
+@pytest.mark.parametrize('horizon',[0,3])
+def test_real_packed_preserves_recurrent_state_and_logits(tmp_path,horizon):
     import jax
     import elements
     from test_nsr_kb_learner import observations,config,spaces,KB_MODEL_SCHEMA,SemanticSetAgent
@@ -126,14 +127,22 @@ def test_real_packed_h0_preserves_recurrent_state_and_logits(tmp_path):
         jax=dict(platform='cpu',compute_dtype='float32',prealloc=False,precompile=False,
                  profiler=False,transfer_guard=False))
     from c3_nsr_policy import COOPERATION_SCHEMA
-    cfg.update(AGENT_OPTIONS,plan_horizon=0,rerank_enabled=False,nsr_recover_uncertain=True,
+    slots = 64 if horizon else 5
+    if horizon:
+        for key, value in obs.items():
+            if key.startswith(('candidate_', 'nsr_candidate_')) and value.shape[2]==5:
+                obs[key]=np.take(value,np.arange(slots)%5,axis=2)
+        obs['candidate_valid'][:,:,5:]=False
+    cfg.update(AGENT_OPTIONS,plan_horizon=horizon,rerank_enabled=bool(horizon),dev_trace_future=bool(horizon),
+        nsr_recover_uncertain=True,
         nsr_transition=True,nsr_policy_transition=True,nsr_task_carry='hold_move',
         nsr_spatial_carry='all_hold',plan_score_mode='geo',plan_risk_weight=.25,imag_fallback_topk=8,
         teacher_bc_scale=.4, teacher_bc_anneal_updates=140,teacher_bc_soft_targets=True,
         teacher_bc_filter_enabled=True,teacher_bc_filter_warmup_updates=70,teacher_bc_interaction_weight=12.,
         teacher_bc_guarded=True,teacher_bc_partial=True,cooperation_schema=COOPERATION_SCHEMA)
-    agent=SemanticSetAgent(spaces(obs,2),{'plan':elements.Space(np.int32,(),0,5)},elements.Config(cfg))
+    agent=SemanticSetAgent(spaces(obs,2),{'plan':elements.Space(np.int32,(),0,slots)},elements.Config(cfg))
     fast=PackedPolicy(agent)
+    memories = ViewpointMemory(), ViewpointMemory()
     a=b=agent.init_policy(1)
     for i in range(3):
         batch={k:v[:,i] for k,v in obs.items()}
@@ -147,11 +156,23 @@ def test_real_packed_h0_preserves_recurrent_state_and_logits(tmp_path):
             np.testing.assert_allclose(np.asarray(x),np.asarray(y),atol=1e-6)
         for k,v in got.items():
             np.testing.assert_allclose(logs[k],v,atol=1e-6)
+        if horizon:
+            from evaluate_c3_policy import rerank_trace,interaction_stages
+            observation = {k:v[0] for k,v in batch.items()}
+            slot = int(act['plan'][0])
+            skills = observation['nsr_candidate_skill']
+            assert 'log/nsr_rerank_condition' not in got
+            assert got['log/nsr_rerank_future_trace'].shape == (1,8,2,3)
+            assert rerank_trace(got,skills) == rerank_trace(logs,skills)
+            assert interaction_stages(got,skills,observation['candidate_valid'],slot) == (
+                interaction_stages(logs,skills,observation['candidate_valid'],slot))
+            assert search_selection(memories[0],observation,logs,slot) == (
+                search_selection(memories[1],observation,got,slot))
     batch['reward']=np.array([np.nan],np.float32)
     with pytest.raises(FloatingPointError): fast(b,batch)
 
 
-@pytest.mark.parametrize('name',['graph_marginal','search','packed','graph_sample'])
+@pytest.mark.parametrize('name',['graph_marginal','search','packed','graph_sample','search_packed'])
 def test_prepare_reuses_bound_source_without_training(tmp_path,monkeypatch,name):
     import d1_fixed as f
     from evaluate_c3_policy import D1_COUNTER_BASE
@@ -207,3 +228,57 @@ def test_prepare_reuses_bound_source_without_training(tmp_path,monkeypatch,name)
     assert ('sampled' in plan.command)==(name=='graph_sample')
     ckpt.write_bytes(b'changed')
     with pytest.raises(ValueError): f.prepare(name,tmp_path,42,tmp_path,spec,'test')
+
+
+def test_search_packed_requires_exact_search_control_and_override_locations(tmp_path):
+    import d1_fixed as f
+    from evaluate_c3_policy import D1_COUNTER_BASE
+    d=f.d
+    seed=42
+    source=tmp_path/f'd1_{SOURCE[:8]}_s42_b10000'/'final'
+    fixed=tmp_path/f'd1_{f.SEARCH_REV[:8]}_s42_b10000'/'final'/'fixed'
+    fixed.mkdir(parents=True)
+    directory=tmp_path/'search_run'
+    ev=directory/'evaluation'
+    ev.mkdir(parents=True)
+    cfg=dict(dev_settings=dict(plan_horizon=3),policy_rng=dict(seed=seed,base=D1_COUNTER_BASE,stride=64))
+    probe=dict(name='search',source=SOURCE,module_sha256=d.file_sha256(ROOT/'baselines/d1_inference.py'))
+    episodes, actions = [], []
+    for i in range(10):
+        start=D1_COUNTER_BASE+i*64
+        episodes.append(dict(scene_id='scene',variant_id='goal',episode_seed=i,initial_observation_sha256=str(i),
+            index=i,steps=1,policy_counter_start=start,policy_counter_end=start+1,
+            stage_latency=[dict(step=0,includes_lazy_compile=i==0,policy_ms=25.)],
+            task_complete=True,failure_reason=None,return_=1.,discounted_return=1.,
+            coverage_fraction=1.,minimum_floor_coverage_fraction=1.,energy_wh=1.,collision_count=0))
+        actions.append(dict(index=i,decision_step=1,plan_slot=1,candidate_audit=dict(
+            search=dict(changed=i==2,original=0 if i==2 else 1,offered=1,selected=True,matched=1),
+            selected_skills=['ASSIGN_FRONTIER','HOLD','HOLD'])))
+    base=dict(episodes=episodes,checkpoint_agent_sha256='a',checkpoint_id='b',discount_gamma=.997,
+              frozen_sha256='d',policy_platform='cuda',evaluation_config=cfg,
+              checkpoint=dict(source_run='train',config_sha256='config'))
+    ref=dict(base,code_commit=f.SEARCH_REV,evaluation_config=dict(cfg,fixed_probe=probe))
+    d.write_once(ev/'report.json',ref)
+    (ev/'actions.jsonl').write_text('\n'.join(map(json.dumps,actions)))
+    receipt=directory/'evaluation_receipt.json'
+    d.write_once(receipt,dict(report_sha256=d.file_sha256(ev/'report.json'),
+                              actions_sha256=d.file_sha256(ev/'actions.jsonl')))
+    d.write_once(fixed/'search.eval',dict(directory=str(directory),receipt_sha256=d.file_sha256(receipt)))
+    old, rows, meta=f.search_reference(source,seed,base,actions)
+    assert meta['eval_sha']==f.SEARCH_REV
+    name='search_packed'
+    new=dict(base,evaluation_config=dict(cfg,fixed_probe=dict(probe,name=name)))
+    assert compare(name,old,new,rows,actions)['actions_identical']
+    with pytest.raises(ValueError): compare(name,base,new,rows,actions)
+    actions[2]['candidate_audit']['search']['changed']=False
+    with pytest.raises(ValueError,match='改选'): compare(name,old,new,rows,actions)
+    (ev/'actions.jsonl').write_text('')
+    with pytest.raises(ValueError): f.search_reference(source,seed,base,actions)
+
+
+def test_latency_target_uses_all_warm_decisions():
+    from d1_fixed import latency_comparison
+    old = dict(policy_p95_ms=25.,timed_decisions=153)
+    assert not latency_comparison(old,dict(old,policy_p95_ms=20.))['under_20ms']
+    assert latency_comparison(old,dict(old,policy_p95_ms=15.))['reduction_pct']==40.
+    with pytest.raises(ValueError): latency_comparison(old,dict(old,timed_decisions=152))
