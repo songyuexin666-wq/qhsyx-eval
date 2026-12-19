@@ -4,7 +4,7 @@ umask 077
 cd "$(dirname "$0")/.."
 repo=$PWD
 mode=${1:-check}
-case "$mode" in plan|check|run|monitor|bounded|recheck|short|check-short|audit|probe) ;; *) echo "Usage: bash $0 plan|check|run|monitor|bounded|recheck|short|check-short|audit|probe"; exit 2;; esac
+case "$mode" in plan|check|run|monitor|bounded|recheck|short|check-short|audit|probe|candidate-check|candidate|candidate-report|find-v1) ;; *) echo "Usage: bash $0 plan|check|run|monitor|bounded|recheck|short|check-short|audit|probe|candidate-check|candidate|candidate-report|find-v1"; exit 2;; esac
 session=$(bash Coding/start_session.sh "Step D1 Dev $mode")
 export C2_ROOT=${C2_ROOT:-/home/aslam/c3/outputs_ijcai2027/yuexin/c2_complete_20261214_224726}
 if [[ "$mode" != plan ]]; then
@@ -23,7 +23,10 @@ export D1_SEED=${D1_SEED:-20261208}
 [[ "$tag" =~ ^[A-Za-z0-9_-]+$ && "$steps" =~ ^[0-9]+$ && "$D1_SEED" =~ ^[0-9]+$ ]] || exit 2
 rev=$(git rev-parse HEAD)
 export D1_DIR="$C2_ROOT/d1_${rev:0:8}_s${D1_SEED}_b${steps}/$tag"
-if [[ "$mode" == audit || "$mode" == probe ]]; then
+if [[ "$mode" == candidate* || "$mode" == find-v1 ]]; then
+    [[ "$steps" == 10000 ]] || { echo "D1 验收只接受 10k"; exit 2; }
+    entry=baselines/d1_candidate.py
+elif [[ "$mode" == audit || "$mode" == probe ]]; then
     [[ "$steps" == 10000 ]] || { echo "固定复评只接受 10k"; exit 2; }
     entry=baselines/d1_fixed.py
 else

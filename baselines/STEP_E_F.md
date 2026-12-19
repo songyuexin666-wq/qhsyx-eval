@@ -73,3 +73,21 @@ python baselines/study_reports.py tables "${common[@]}" "${f[@]}" --output "$TAB
 Step B 私有包的摘要与套件父清单摘要不同。按 docs/yingqi/STEP_B_HANDOFF_20261214.md 私下核对包和 189 个文件，确认实际签收后再登记 handoff.json。只允许 A 60、B 120 条的完整配额，残缺规则 30 例独立报告。Step E 无需冻结标签即可先训练，Priority 无训练任务。Step E 的 seal 需等 Step D。在 v2.1-nsr-frozen 精确提交上封存和运行 Step F。完整 lift_nsr 与 no_feas、m2_blackbox、nsr 均覆盖各预算，三臂公平审计仍只比较后三者。旧矩阵不能直接复用，须在开跑前确定训练成本与协议。
 
 正式开封前由保管人将团队的真实授权记录写入协议同级 opening.json。字段为 status（获准时为 approved）、approved_by（签收负责人）、protocol_sha256 与 experiment_manifest_sha256（最终 F 清单摘要）。此文件用于记录授权，无法验证签名人身份。pending 时不运行正式评测。授权摘要进入评估绑定，汇总时再次核对。切勿为通过检查自行填入批准状态。
+
+## 冻结候选协议的新增选项
+
+现有 v2 签收文件沿用原矩阵。若团队选择纳入原生 Graph 对照，在签署协议之前加入以下完整字段并重新核验摘要。不得修改已签收的清单。此处仅为配置片段。
+
+```json
+{
+  "inference_profiles": {
+    "lift_nsr": "search_packed",
+    "dreamerv3_graph": "graph_sample"
+  }
+}
+```
+
+1. 两种配置同时登记。Graph 以完整预算、无教师、无 NSR、FP32 训练，使用原生采样。它进入需签收的 formal 训练组，不复用历史 Dev 权重。no_feas 和 m2_blackbox 继续作为统一主干消融。完整模型训练通过 --registered-h3 选择已有 D1 的模型配置，评估时从签收的检查点读取 H3 参数并应用打包推理及视点搜索。没有正式协议时不能使用这个开关绕过阶段检查。
+2. 训练及评估环境须在签收时已经具有一致的执行器设置（stop_stalled_forward、record_route_progress、open_contact_memory、d1_repair 均为 true）。运行时不覆盖封存的配置。由负责人核对环境是否具备这些设置。如有差异由团队处理，不可在实验脚本中改写封存套件。Graph 使用关闭 kb_enabled 和 nsr_enabled 的基础训练环境。完整模型按已签收配置添加观测，独立性证据须覆盖两种模型。
+3. candidate-check 生成的 study_draft.json 仅用于讨论，三个 seed 为占位，20% / 50% / 100% 以 10k 为例。团队需确认正式预算及 BC 退火计划、三种子、历史 LIFT v1、MAPPO 与 MAPPO+BC 的口径。历史 v1 不自动计入正式主表，MAPPO+BC 不作为纯 MAPPO。脚本中旧 E、F 签收字段仍表示训练批次和签收顺序。
+4. 正式运行仍检查冻结标签、签收、C5 独立性和一次性开封记录。未签发前只使用 Dev。D1 的 candidate-report 不生成正式凭据，也不触发任何解封动作。

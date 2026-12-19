@@ -295,3 +295,55 @@ def test_no_partial_suite_or_missing_lift_budget(tmp_path):
     req.protocol.write_text(json.dumps(p))
     with pytest.raises(ValueError, match='120'):
         plan(replace(req,protocol_sha256=file_sha256(req.protocol)))
+
+
+def test_opt_in_registered_graph_is_separate_and_teacher_free(tmp_path,monkeypatch,capsys):
+    import study
+    import study_reports
+    from c3_d1_repair import WORKER_OPTIONS
+    from train_c3_dreamerv3_official import argument_parser
+    req=inputs(tmp_path)
+    protocol=dict(read(req.protocol),budgets=[2000,5000,10000],inference_profiles=study.D1_PROFILES)
+    study_reports.print_matrix(protocol)
+    rows=capsys.readouterr().out.splitlines()
+    assert sum(',train,suite_ab,dreamerv3_graph,' in r for r in rows)==3
+    assert sum(',eval,suite_a,no_feas,' in r for r in rows)==9
+    with pytest.raises(ValueError): study.study_methods(dict(protocol,inference_profiles={'lift_nsr':'packed'}))
+    with pytest.raises(ValueError): study.check_executor(protocol,read(req.worker_spec))
+    worker=read(req.worker_spec)
+    worker['kwargs'].update(WORKER_OPTIONS)
+    req.worker_spec.write_text(json.dumps(worker))
+    protocol.update(train_worker_spec_sha256=file_sha256(req.worker_spec))
+    req.protocol.write_text(json.dumps(protocol))
+    lock=tmp_path/'release.json'
+    write_once(lock,dict(protocol_sha256=file_sha256(req.protocol),frozen_commit='1234567',
+                         stage='E',full_config_sha256='f'*64))
+    graph=replace(req,phase='formal',method='dreamerv3_graph',steps=10000,frozen_tag=study.TAG,
+                  protocol_sha256=file_sha256(req.protocol),release=lock,release_sha256=file_sha256(lock))
+    monkeypatch.setattr(study,'freeze_commit',lambda *args:'1234567')
+    monkeypatch.setattr(study,'verify_receipts',lambda *args:None)
+    train=plan(graph)
+    args=argument_parser().parse_args(train.command[3:])
+    assert train.formal_binding['inference_profile']=='graph_sample'
+    assert args.frozen_holdout is None and not args.teacher_sampling_enabled and not args.teacher_dataset
+    assert args.compute_dtype=='float32' and args.opt_warmup==22 and not args.nsr_enabled
+    assert str(graph.holdout) not in train.command
+    from policy_adapter import _command,METHODS
+    for method,profile in study.D1_PROFILES.items():
+        ev=replace(graph,method=method,stage='eval',suite='suite_a',checkpoint=tmp_path/'ckpt/id/agent.pkl',
+                   eval_spec=tmp_path/'spec')
+        binding=dict(inference_profile=profile,episodes=60,max_segments=64,evaluation_gamma=.997,
+                     checkpoint_sha256='c'*64,config_sha256='a'*64)
+        cmd=_command(ev,METHODS[method],BASE.parent,tmp_path,binding)
+        assert cmd[cmd.index('--policy-profile')+1]==profile
+        assert cmd[cmd.index('--action-selection')+1]==('greedy' if method=='lift_nsr' else 'sampled')
+        assert '--require-independent' in cmd and '--dev-d1-final' not in cmd
+    from d1_dev import config_for,final_schedule
+    cfg=tmp_path/'config.json'
+    write_once(cfg,config_for(BASE.parent,final_schedule()))
+    full=replace(graph,method='lift_nsr',full_config=cfg,teacher=tmp_path/'teacher',teacher_pool=tmp_path/'pool')
+    command=_command(full,METHODS['lift_nsr'],BASE.parent,tmp_path,
+                     dict(inference_profile='search_packed',bc_scale=.4,decoder_units=128))
+    args=argument_parser().parse_args(command[3:])
+    assert args.registered_h3 and not args.dev_d1_final and not args.dev_d1_repair
+    assert args.nsr_plan_horizon==3 and args.compute_dtype=='float32'

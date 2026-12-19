@@ -1264,6 +1264,16 @@ def train(args):
     transition = getattr(args, 'nsr_policy_transition', False)
     repair = getattr(args,'dev_d1_repair',False)
     apply_d1_worker_profile(args, spec)
+    if getattr(args, 'registered_h3', False):
+        # Use the existing D1 agent options only. The registered worker must
+        # already have the signed settings; never rewrite an independent spec.
+        from c3_d1_repair import WORKER_OPTIONS
+        if (repair or getattr(args,'dev_d1_final',False) or args.compute_dtype != 'float32'
+                or any(spec['kwargs'].get(k)!=v for k,v in WORKER_OPTIONS.items())
+                or not (transition and nsr_enabled and kb_enabled and args.teacher_bc_partial
+                        and args.teacher_bc_guarded and args.nsr_rerank_enabled
+                        and args.nsr_plan_horizon == 3 and args.imag_fallback_topk == 8)):
+            raise ValueError('registered H3 training profile mismatch')
     route_counts = None
     if getattr(args, 'nsr_route_counts', None):
         if not transition:
@@ -1356,7 +1366,7 @@ def train(args):
             value=getattr(args,key,default)
             if value!=default:
                 nested_config['agent'][key]=value
-        if repair:
+        if repair or getattr(args,'registered_h3',False):
             from c3_d1_repair import AGENT_OPTIONS
             optional.update(AGENT_OPTIONS)
         # Absent defaults preserve existing disabled checkpoint/config identity.
@@ -2024,6 +2034,7 @@ def argument_parser():
     p.add_argument('--teacher-bc-guarded', action='store_true')
     p.add_argument('--teacher-bc-partial', action='store_true')
     p.add_argument('--dev-d1-repair', action='store_true')
+    p.add_argument('--registered-h3', action='store_true')
     p.add_argument('--dev-d1-final', action='store_true')
     p.add_argument('--plan-tau',type=float,default=.5)
     p.add_argument('--plan-score-mode',choices=('geo','conjunction'),default='conjunction')

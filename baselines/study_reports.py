@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from formal_protocol import file_sha256, verified_file
-from study import (WORLD, ARMS, BASELINES, MAIN, ROOT, SUITES, TRAINABLE, freeze_commit, full_options,
+from study import (WORLD, ARMS, BASELINES, MAIN, ROOT, SUITES, study_methods, freeze_commit, full_options,
                    key, matrix, read, study_config, verify_receipts, write_once)
 
 METRICS = ('task_complete', 'coverage_fraction', 'minimum_floor_coverage_fraction', 'return_',
@@ -19,7 +19,7 @@ METRICS = ('task_complete', 'coverage_fraction', 'minimum_floor_coverage_fractio
 
 def seal(args, protocol):
     stage = args.stage
-    methods = BASELINES if stage == 'E' else TRAINABLE
+    methods = BASELINES if stage == 'E' else study_methods(protocol)
     full_options(args.full_config)
     lock = dict(stage=stage, schema='yuexin_experiment_manifest_v2', runs={},
                 protocol_sha256=args.protocol_sha256, frozen_commit=freeze_commit(ROOT, 'HEAD'),
@@ -125,7 +125,12 @@ def read_result(args, lock, suite, stage, method, seed, steps, provenance):
         if set(report['metrics']['horizons']) != {'1','5','10','20'}:
             raise ValueError('开环预测时域不完整')
         return report['metrics']['horizons']
-    if report['action_selection'] != ('priority' if method == 'priority' else
+    profile = read(args.protocol).get('inference_profiles',{}).get(method)
+    if profile and (binding.get('inference_profile') != profile or
+            report['evaluation_config'].get('inference_profile',{}).get('name') != profile):
+        raise ValueError('评估未使用预注册的策略')
+    if report['action_selection'] != ('sampled' if profile=='graph_sample' else
+                                     'priority' if method == 'priority' else
                                      'greedy' if method in set(ARMS)|{'lift_nsr'} else 'argmax'):
         raise ValueError('评估选动作方式不一致')
     return episode_values(report, binding['episode_keys']), binding['paired_keys']
@@ -136,14 +141,17 @@ def tables(args, p):
     lock = read(args.release)
     if lock['stage'] != 'F' or lock['protocol_sha256'] != args.protocol_sha256:
         raise ValueError('需完整的 Step F 清单')
-    verify_receipts(lock, p, args.protocol_sha256, TRAINABLE)
+    verify_receipts(lock, p, args.protocol_sha256, study_methods(p))
     rng = np.random.default_rng(20261214)
+    main_methods = MAIN
+    if 'inference_profiles' in p:
+        main_methods = (MAIN - {'m2_blackbox','no_feas'}) | {'dreamerv3_graph'}
     outputs = defaultdict(list)
     sources, horizons = [], []
     for suite in SUITES:
         groups = defaultdict(list)
         reference = None
-        for method, seed, steps in matrix(p, TRAINABLE | {'priority'}):
+        for method, seed, steps in matrix(p, study_methods(p) | {'priority'}):
             values, ids = read_result(args, lock, suite, 'eval', method, seed, steps, sources)
             if reference is None:
                 reference = ids
@@ -158,7 +166,7 @@ def tables(args, p):
             data = np.stack(rows)
             header = dict(suite=suite, method=method, budget=steps, seeds=len(data), episodes=len(scenes))
             summary = dict(header, **dict(zip(METRICS, data.mean((0,1)))))
-            if method in MAIN and steps == p['budgets'][-1]:
+            if method in main_methods and steps == p['budgets'][-1]:
                 outputs['main'].append(summary)
             if method in WORLD:
                 outputs['sample_efficiency'].append(summary)
@@ -167,9 +175,9 @@ def tables(args, p):
                 outputs['per_scene'].append(dict(header,scene=scene,episodes=part.shape[1],
                                                  **dict(zip(METRICS,part.mean((0,1))))))
             targets = []
-            if method in MAIN - {'lift_nsr'} and steps == p['budgets'][-1]:
+            if method in main_methods - {'lift_nsr'} and steps == p['budgets'][-1]:
                 targets.append('lift_nsr')
-            if method in {'m2_blackbox','no_feas'} and steps != p['budgets'][-1]:
+            if method in {'m2_blackbox','no_feas'} and (steps != p['budgets'][-1] or method not in main_methods):
                 targets.append('lift_nsr')
             if method in {'m2_blackbox','no_feas'}:
                 targets.append('nsr')
@@ -196,11 +204,11 @@ def tables(args, p):
 def print_matrix(protocol):
     writer = csv.writer(sys.stdout)
     writer.writerow(['step', 'stage', 'suite', 'method', 'seed', 'steps'])
-    for phase, methods in [('E', BASELINES), ('F', TRAINABLE - BASELINES)]:
+    for phase, methods in [('E', BASELINES), ('F', study_methods(protocol) - BASELINES)]:
         for row in matrix(protocol, methods):
             writer.writerow([phase, 'train', 'suite_ab', *row])
     for suite in SUITES:
-        for row in matrix(protocol, TRAINABLE | {'priority'}):
+        for row in matrix(protocol, study_methods(protocol) | {'priority'}):
             writer.writerow(['F', 'eval', suite, *row])
             if row[0] in {'nsr', 'lift_nsr'}:
                 writer.writerow(['F', 'openloop', suite, *row])

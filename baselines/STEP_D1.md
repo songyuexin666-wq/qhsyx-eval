@@ -82,3 +82,30 @@ D1_TAG=coordination3 D1_STEPS=2000 D1_SEED=20261208 D1_METHOD=lift_nsr bash base
 在主签发布 v2.1-nsr-frozen 前不运行正式实验，不读取 Suite-A/B。Step E/F 使用 STEP_E_F.md 的统一入口，预算按 20%、50%、100% 登记。旧正式矩阵以 no_feas 为统一主干的 Dreamer 对照，需先按新分工核定。历史 M1 和旧 LIFT v1 的 Dev 报告不能直接放入正式主表。
 
 在另行声明的 Dev 压力协议中，c3_nsr_stress.missing_rules(seed, count) 可生成 8 或 12 条删减项。分母为 8 个非 HOLD/KEEP 技能与 3 个条件构成的 24 个技能条件组合。统计时同时检查受影响的实际决策和回执。该计数不等于物理规则库文件的删除比例。原固定协议的单通道遮挡保持原样。实际动作准入、仿真器和封存数据不变。Suite-C 继续使用 run_c3_nsr_pair.py 的 split_floor 与 tool_return 双分支协议。
+
+## 12 月 20 日冻结候选复评
+
+原始 run、probe 和 comparison.json 保持不变。candidate 只评估已完成的 10k Dev 模型，默认读取 16d3af4c 的 final。后续另一份兼容 D1-Final 完整训练可以显式设置 D1_SOURCE_SHA 为训练提交全长和 D1_SOURCE_TAG 为原输出标签。训练与评估都需以团队 8c7969f 为祖先。候选报告分别保留两个提交，不代替同版本原始验收。
+
+```bash
+cd /home/aslam/yuexin/IJCAI
+export D1_SEED=20261208 D1_STEPS=10000 D1_TAG=freeze_review
+export D1_REPEATS=3 D1_H0_SAMPLE=1
+bash baselines/run_d1_dev.sh find-v1
+bash baselines/run_d1_dev.sh candidate-check && bash baselines/run_d1_dev.sh candidate
+```
+
+- 预检复核权重、训练日志、原始评估、Dev 身份、设备和磁盘。它会写入 plan.json 与不含开封凭据的 study_draft.json，不启动训练或模拟器。
+- 每次使用全新进程执行 10 回合。先做一次未打包 H3-Search 和一次 Graph 原生采样，再交替运行打包 H3、H0 各三次。可选的 H0 原生采样仅作诊断，默认关闭。采样沿用模型采样分支，无梯度更新。上述指令共 9 轮，90 回合，来自同一组 10 个初态。
+- 固定同一 GPU 和负载，避免其他 GPU 作业并发。只排除各进程首次编译，逐轮计算策略 P95。首轮用于任务对比，重复轮次用于验证延迟和决策一致性，每轮均展示。每轮必须单独低于 20 ms 才通过对应延迟检查。重复计时不能增加统计样本量。
+- H3 打包结果与本轮未打包 H3-Search 检查逐决策动作、搜索改选及任务结果。H0 打包结果与原始 H0 核对。跨方法核对初态。同权重 H3 和 H0 的差值还包含视点搜索。原始 H3 和原始 H0 用于观察加搜索之前的差值。
+- 中断后同版本、同配置、同标签重新运行 candidate，已完成轮次会复核回执，不重复计时。需要完全新的一组复测时改 D1_TAG。保持原训练目录、原始评估、动作日志和模型文件。不要清空它们。
+- find-v1 只列出个人 smoke 目录下标明 lift_v1 和 dev 的候选清单。需要独立验证过的历史评估目录 D1_V1_EVAL 和权重文件摘要 D1_V1_SHA256。二者齐全后用相同环境执行 candidate-report 生成 review_with_v1.json 和 .md，无需再跑评估。无来源保留缺项。
+- 验收报告保持 pending_review。人工确认执行成本、不同评估版本、历史对照和协议后再交给负责人审核。输出均保存在本次 D1_DIR 下的 candidate 子目录。
+
+```bash
+root=${C2_ROOT:-/home/aslam/c3/outputs_ijcai2027/yuexin/c2_complete_20261214_224726}
+dir="$root/d1_$(git rev-parse --short=8 HEAD)_s${D1_SEED}_b10000/$D1_TAG/candidate"
+find "$dir" -maxdepth 1 -name '*.eval' | wc -l
+cat "$dir/review.md"
+```

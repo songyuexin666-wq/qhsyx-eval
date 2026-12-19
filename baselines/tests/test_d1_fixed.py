@@ -282,3 +282,162 @@ def test_latency_target_uses_all_warm_decisions():
     assert not latency_comparison(old,dict(old,policy_p95_ms=20.))['under_20ms']
     assert latency_comparison(old,dict(old,policy_p95_ms=15.))['reduction_pct']==40.
     with pytest.raises(ValueError): latency_comparison(old,dict(old,timed_decisions=152))
+
+
+def test_candidate_profiles_and_sealed_boundary(tmp_path):
+    from inference_profiles import PROFILES,validate_profile,verify_training_source
+    import subprocess
+    head = subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip()
+    verify_training_source(ROOT,SOURCE,head)
+    with pytest.raises(ValueError):
+        verify_training_source(ROOT,'HEAD',head)
+    for name, p in PROFILES.items():
+        train = dict(method=p.method, suite='dev',phase='smoke',git_sha=SOURCE,
+                     request=dict(stage='train'))
+        args = SimpleNamespace(dev_d1_repair=p.horizon is not None, dev_d1_final=True,
+            require_independent=False,nsr_stress_arm=None,method='actor',action_selection=p.selection,
+            policy_platform='cuda',dev_plan_horizon=p.horizon,nsr_explanations=False,
+            checkpoint_sha256='a',config_sha256='b',checkpoint_id='id')
+        assert validate_profile(name,args,train,head) == p
+        args.require_independent=True
+        with pytest.raises(ValueError): validate_profile(name,args,train,head)
+        args.dev_d1_final=args.dev_d1_repair=False
+        args.dev_plan_horizon=None
+        with pytest.raises(ValueError): validate_profile(name,args,train,head)
+        registered=dict(train,suite='suite_ab',phase='formal',git_sha=head,
+                        formal_binding=dict(inference_profile=name))
+        if name in ('search_packed','graph_sample'):
+            assert validate_profile(name,args,registered,head)==p
+            with pytest.raises(ValueError):
+                validate_profile(name,args,dict(registered,git_sha=SOURCE),head)
+        else:
+            with pytest.raises(ValueError): validate_profile(name,args,registered,head)
+
+
+def test_candidate_end_to_end_no_training(tmp_path,monkeypatch):
+    """Use real manifests, hashes, counter checks, resume and aggregation. Stub the GPU worker."""
+    import copy
+    import d1_candidate as c
+    from d1_dev import FROZEN
+    from evaluate_c3_policy import D1_COUNTER_BASE
+    from c3_d1_repair import WORKER_OPTIONS
+    d=c.d
+    seed=42
+    source=tmp_path/f'd1_{SOURCE[:8]}_s42_b10000'/'final'
+    dest=tmp_path/'current'
+    spec=tmp_path/'spec.json'
+    spec.write_text('{}')
+    for key,value in dict(DEV_DATA=tmp_path,DEV_TRAIN_SPEC=spec,DEV_EVAL_SPEC=spec,
+            C2_ROOT=tmp_path,D1_DIR=dest,D1_SEED=seed,CUPS_ID='cups',D1_H0_SAMPLE=1,
+            D1_REPEATS=3,D1_SOURCE_TAG='final',D1_SOURCE_SHA=SOURCE).items():
+        monkeypatch.setenv(key,str(value))
+    for field in ('D1_V1_SHA256','D1_V1_EVAL'):
+        monkeypatch.delenv(field,raising=False)
+    monkeypatch.setattr(d,'check_dev',lambda *args:FROZEN)
+    monkeypatch.setattr(d,'verify_run_preconditions', lambda p: None)
+    originals={}
+    def save(directory,report,search=False):
+        ev=directory/'evaluation'
+        ev.mkdir(parents=True)
+        d.write_once(ev/'report.json', report)
+        action_rows=[]
+        for r in report['episodes']:
+            for i in range(1,4):
+                a=dict(selected_skills=['ASSIGN_FRONTIER']*3,interaction_stages={},
+                       rerank=[dict(slot=1,skills=['ASSIGN_FRONTIER'],forecast=1.,value=1.,
+                            decision_probability=1.,future=[dict(step=j,hold=False,nonhold_available=True,
+                                                before_prior_prefers_nonhold=True) for j in (1,2)])])
+                if search:
+                    a['search']=dict(original=1,changed=False,offered=1,fallback=False)
+                action_rows.append(json.dumps(dict(index=r['index'],decision_step=i,plan_slot=1,candidate_audit=a)))
+        (ev/'actions.jsonl').write_text('\n'.join(action_rows))
+        d.write_once(directory/'evaluation_receipt.json',
+           dict(actions_sha256=d.file_sha256(ev/'actions.jsonl'),report_sha256=d.file_sha256(ev/'report.json'),
+                manifest_sha256=d.file_sha256(directory/'run_manifest.json')))
+    for method in (d.GRAPH,d.FULL):
+        run=tmp_path/method
+        base=source/method
+        base.mkdir(parents=True)
+        ckpt=run/'ckpt/saved/agent.pkl'
+        ckpt.parent.mkdir(parents=True)
+        (ckpt.parent/'done').touch()
+        (run/'ckpt/latest').write_text('saved')
+        ckpt.write_bytes(method.encode())
+        for fn in ('checkpoint_status.json','config.yaml','integration.json'):
+            (run/fn).write_text('{}')
+        d.write_once(run/'run_manifest.json',dict(git_sha=SOURCE,method=method,suite='dev',phase='smoke',
+            request=dict(stage='train',steps=10000,seed=seed),command=['--dev-d1-final','--compute-dtype','float32']))
+        d.write_once(run/'result.json',dict(updates=280,new_updates=280,new_steps=10000,steps=10000,
+            d1_final_metrics_aligned=True,final_parameters_finite=True,trained=True,eligible_env_steps=8977,
+            teacher_bc=dict(enabled=method==d.FULL),max_imag_invalid_action_rate=0,learner_devices=[dict(platform='gpu')]))
+        (run/'training_metrics.jsonl').write_text(''.join(json.dumps(dict(updates=i,step=1023+i*32,
+            **{'loss/policy':1.,'imag/nsr_fallback_hold':0.}))+'\n' for i in range(1,281)))
+        d.write_once(base/'training.complete.json',d.training_receipt(run,ckpt))
+        refs={}
+        for h in ([None] if method==d.GRAPH else [0,3]):
+            cfg=dict(policy_rng=dict(seed=seed,base=D1_COUNTER_BASE,stride=64),dev_worker_overrides=WORKER_OPTIONS,
+                method='actor',max_segments=64,action_selection='greedy',worker_spec_sha256=d.file_sha256(spec))
+            if h is not None:
+                cfg.update(dev_settings=dict(plan_horizon=h,rerank_enabled=h>0,plan_tau=.5))
+            episodes=[]
+            for i in range(10):
+                start=D1_COUNTER_BASE+64*i
+                episodes.append(dict(index=i,episode_seed=i,scene_id='elevator' if i<2 else 'room',
+                    execution_episode_id=str(i),decisions_with_skill_selected={},variant_id='cups' if i==7 else None,
+                    initial_observation_sha256=str(i),steps=3,policy_counter_start=start,policy_counter_end=start+3,
+                    stage_latency=[dict(step=j,includes_lazy_compile=i==j==0,policy_ms=18.) for j in range(3)],
+                    task_complete=True,return_=1.,discounted_return=1.,collision_count=0,energy_wh=1.,
+                    coverage_fraction=1.,minimum_floor_coverage_fraction=1.,failure_reason=None,
+                    d1_diagnostics=dict(execution=dict(contacts=0,only_hold_steps=0),boarding=[])))
+            report=dict(code_commit=SOURCE,method='actor',policy_platform='cuda',action_selection='greedy',
+                frozen_sha256=FROZEN,discount_gamma=d.EVALUATION_GAMMA,episode_count=10,episodes=episodes,
+                checkpoint_agent_sha256=d.file_sha256(ckpt),checkpoint_id='saved',evaluation_config=cfg,
+                checkpoint=dict(source_run=str(run),config_sha256=d.file_sha256(run/'config.yaml')))
+            originals[h]=report
+            directory=run/str(h)
+            directory.mkdir()
+            d.write_once(directory/'run_manifest.json',{})
+            save(directory, report)
+            refs[f'h{h}']=dict(train_sha=SOURCE,eval_sha=SOURCE,method=method,seed=seed,steps=10000,
+                eval_horizon=h,frozen_sha256=FROZEN,cups_id='cups',train=str(run),evaluation=str(directory),
+                training_receipt_sha256=d.file_sha256(base/'training.complete.json'),
+                checkpoint_agent_sha256=d.file_sha256(ckpt),report_sha256=d.file_sha256(directory/'evaluation/report.json'))
+        if method==d.GRAPH: d.write_once(base/'summary.json',refs['hNone'])
+        else: d.write_once(base/'paired.json',refs)
+    real_plan=d.build_plan
+    monkeypatch.setattr(d,'build_plan',lambda req,root:real_plan(c.replace(req,output_root=tmp_path/'smoke'),root))
+    calls=[]
+    def simulate(plan):
+        assert plan.request.stage=='eval' and '--dev-d1-final' in plan.command
+        assert '--dev-fixed-policy' not in plan.command
+        name=plan.command[plan.command.index('--policy-profile')+1]
+        profile=c.PROFILES[name]
+        calls.append(name)
+        if len(calls)==3: return 1
+        new=copy.deepcopy(originals[profile.horizon])
+        new.update(code_commit=plan.git_sha, action_selection=profile.selection)
+        new['evaluation_config'].update(action_selection=profile.selection,
+            inference_profile=dict(name=name,source=SOURCE,module_sha256=d.file_sha256(ROOT/'baselines/d1_inference.py')))
+        assert plan.command[plan.command.index('--action-selection')+1]==profile.selection
+        plan.run_dir.mkdir(parents=True)
+        d.write_once(plan.run_dir/'run_manifest.json',dict(**plan.manifest(),manifest_sha256=plan.manifest_sha256()))
+        save(plan.run_dir,new,profile.search)
+        return 0
+    monkeypatch.setattr(d,'run',simulate)
+    c.main('candidate-check')
+    assert calls==[]
+    with pytest.raises(SystemExit): c.main('candidate')
+    c.main('candidate')
+    path=dest/'candidate'
+    review=d.read(path/'review.json')
+    assert len(calls)==10 and calls.count('graph_sample')==1
+    assert len(review['timings']['search_packed'])==3 and review['actions_identical_to_search']
+    assert review['checks']['packed_p95_under_20ms'] and not review['checks']['more_completions']
+    assert 'missing_verified_historical_run' in review['review_items'] and review['freeze']=='pending_review'
+    assert review['arms']['search_packed']['future']['selected_rollouts']==30
+    c.main('candidate-report')
+    c.main('candidate')
+    assert len(calls)==10
+    saved=Path(review['timings']['packed'][0]['evaluation'])
+    (saved/'evaluation/actions.jsonl').write_text('')
+    with pytest.raises(ValueError,match='SHA-256'): c.main('candidate-report')

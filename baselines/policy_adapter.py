@@ -67,7 +67,7 @@ METHODS: Mapping[str, MethodDefinition] = {
     "dreamerv3_graph": MethodDefinition(
         "dreamerv3_graph", "DreamerV3-Graph", "smoke",
         "graph_scorer/scripts/train_c3_dreamerv3_official.py",
-        "历史 M1 的 Dev 入口。正式对照使用 no_feas。"),
+        "原生 Graph 与 no_feas 分列，正式使用需协议登记。"),
     **{key: MethodDefinition(key, label, "smoke", "graph_scorer/scripts/train_c3_dreamerv3_official.py",
                              "完整模型按指定配置运行。" if key == "lift_nsr" else "统一主干消融。")
        for key, label in (("no_feas", "DreamerV3-Graph (no_feas)"),
@@ -75,7 +75,7 @@ METHODS: Mapping[str, MethodDefinition] = {
                           ("lift_nsr", "LIFT-NSR"))},
 }
 FORMAL_STAGES = {k: ("train", "eval") for k in TRAINABLE}
-FORMAL_STAGES.update(priority=("eval",), nsr=("train", "eval", "openloop"),
+FORMAL_STAGES.update(dreamerv3_graph=('train','eval'), priority=("eval",), nsr=("train", "eval", "openloop"),
                      lift_nsr=("train", "eval", "openloop"))
 
 
@@ -355,9 +355,13 @@ def _command(
             checkpoint = request.checkpoint
             if checkpoint.name != "agent.pkl" or checkpoint.parent.parent.name != "ckpt":
                 raise ValueError("Dreamer checkpoint 路径应为 RUN/ckpt/ID/agent.pkl。")
+            profile = (formal_binding or {}).get('inference_profile')
+            selection = 'sampled' if profile == 'graph_sample' else 'greedy'
             policy = ("--method", "actor", "--run", str(checkpoint.parents[2]),
-                      "--policy-platform", "cuda", "--action-selection", "greedy",
+                      "--policy-platform", "cuda", "--action-selection", selection,
                       "--checkpoint-id", checkpoint.parent.name)
+            if profile:
+                policy += ('--policy-profile', profile)
             if request.method in WORLD:
                 policy += ("--nsr-experiment", str(run_dir / "nsr_experiment.json"))
                 if request.dev_horizon is not None:
@@ -398,6 +402,13 @@ def _command(
     if request.method in WORLD:
         return world_command(request, repo_root, run_dir, formal_binding)
     if request.method == "dreamerv3_graph":
+        registered = (formal_binding or {}).get('inference_profile') == 'graph_sample'
+        # A registered Graph baseline is teacher-free. The C5 proof is checked
+        # on release; the training process must never consume an evaluation set.
+        graph_inputs = (("--compute-dtype", "float32", "--teacher-bc-scale", "0",
+                         "--no-teacher-sampling-enabled", "--opt-warmup", str(round(
+                             ((request.steps-1024+1)*8//256)*.08)))
+                        if registered else ("--frozen-holdout", str(request.holdout)))
         env_seed = (() if formal_binding is None else (
             "--environment-seed", str(formal_binding["training_environment_seed"])))
         smoke_options = (() if request.phase != "smoke" else (
@@ -408,7 +419,7 @@ def _command(
             "--upstream", str(repo_root / "third_party/dreamerv3"),
             "--worker-python", str(request.worker_python),
             "--worker-spec", str(request.worker_spec),
-            "--frozen-holdout", str(request.holdout),
+            *graph_inputs,
             "--actor-type", "semantic_set",
             "--action-input", "semantic_action_v2",
             "--candidate-td-scale", "0.1",
@@ -478,6 +489,14 @@ def world_command(req, root, run_dir, binding):
     if req.method == "lift_nsr":
         options=full_options(req.full_config, req.dev_bc_arm)
         if binding:
+            if binding.get('inference_profile') == 'search_packed':
+                from study import read
+                cfg = read(req.full_config)
+                if (cfg['horizon'] != 3 or cfg.get('imag_fallback_topk') != 8
+                        or not all(cfg.get(k) for k in ('partial_bc','guard_interactions','policy_transition',
+                                                        'kb','critic','filter_bc'))):
+                    raise ValueError('冻结配置缺少 D1 H3、Top-8 或教师/条件开关')
+                options.append('--registered-h3')
             if '--compute-dtype' not in options:
                 options.extend(['--compute-dtype','float32'])
             elif options[options.index('--compute-dtype')+1]!='float32':

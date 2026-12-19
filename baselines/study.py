@@ -26,6 +26,25 @@ SCHEMA = 'yuexin_study_v2'
 TAG = 'v2.1-nsr-frozen'
 
 
+# Optional amendment to the signed v2 protocol. Do not reinterpret old studies.
+D1_PROFILES = {'lift_nsr':'search_packed', 'dreamerv3_graph':'graph_sample'}
+
+
+def study_methods(p):
+    if 'inference_profiles' not in p:
+        return TRAINABLE
+    if p['inference_profiles'] != D1_PROFILES:
+        raise ValueError('正式协议需同时绑定 H3 搜索和独立 Graph 原生采样')
+    return TRAINABLE | {'dreamerv3_graph'}
+
+
+def check_executor(p, spec):
+    if 'inference_profiles' in p:
+        from c3_d1_repair import WORKER_OPTIONS
+        if any(spec['kwargs'].get(k) != v for k,v in WORKER_OPTIONS.items()):
+            raise ValueError('签收的环境未包含相同 D1 执行器配置，禁止临时覆盖')
+
+
 def scope_for(suite):
     return 'task_disjoint' if suite == 'suite_b' else 'scene_disjoint'
 
@@ -128,6 +147,7 @@ def study_config(path, sha):
     if p.get('schema') != SCHEMA or p.get('candidate_abi') != 'semantic_v2' or (
             p.get('evaluation_gamma') != EVALUATION_GAMMA):
         raise ValueError('新版协议要求 semantic_v2 和统一评估折扣')
+    study_methods(p)
     seeds, budgets = p['training_seeds'], p['budgets']
     if (len(seeds) != 3 or any(type(x) is not int or x < 0 for x in seeds)
             or len(set(seeds)) != 3 or len(budgets) < 2 or budgets != sorted(set(budgets))
@@ -211,6 +231,16 @@ def verify_receipts(lock, p, sha, methods):
         if run not in checkpoint.parents:
             raise ValueError('checkpoint 路径越界')
         verified_file(checkpoint, receipt['checkpoint_sha256'])
+        if method in p.get('inference_profiles', {}):
+            manifest = read(run / 'run_manifest.json')
+            if (manifest['formal_binding'].get('inference_profile') != p['inference_profiles'][method]
+                    or manifest['git_sha'] != lock['frozen_commit']
+                    or manifest['method'] != method or manifest['request']['stage'] != 'train'):
+                raise ValueError('训练提交或推理配置偏离签收协议')
+        if method == 'dreamerv3_graph':
+            verified_file(run / 'config.yaml', receipt['config_sha256'])
+            if not (checkpoint.parent/'done').is_file():
+                raise ValueError('Graph 快照未完成')
         if method in WORLD:
             verified_file(run / 'config.yaml', receipt['config_sha256'])
             for name, digest in receipt['model_files'].items():
@@ -238,6 +268,7 @@ def validate_suite(req, p, binding):
         raise ValueError('套件派生证明、隔离或回合数不匹配')
     verified_file(req.eval_spec, data['worker_spec_sha256'])
     evaluation = read(req.eval_spec)
+    check_executor(p, evaluation)
     if (evaluation.get('qualification') != 'habitat_observed_exploration'
             or evaluation['kwargs'].get('candidate_abi') != 'semantic_v2'):
         raise ValueError('评估环境或 ABI 不匹配')
@@ -247,7 +278,7 @@ def validate_suite(req, p, binding):
         raise ValueError('C5 训练种子、任务池或数据目录不匹配')
     if req.method in BC and p['teacher_manifest_sha256'] not in audit['evidence'].values():
         raise ValueError('C5 未覆盖同教师数据')
-    if req.method in WORLD and str(req.checkpoint.resolve().parents[2]) not in audit['source_runs']:
+    if req.method in WORLD | {'dreamerv3_graph'} and str(req.checkpoint.resolve().parents[2]) not in audit['source_runs']:
         raise ValueError('C5 缺少该世界模型的训练来源')
     parent = read(Path(proof['parent_directory']) / 'manifest.json')
     def ids(manifest):
@@ -275,6 +306,7 @@ def load_study(req, root, head):
     p = study_config(req.protocol, req.protocol_sha256)
     verified_file(req.worker_spec, p['train_worker_spec_sha256'])
     spec = read(req.worker_spec)
+    check_executor(p, spec)
     if (spec.get('qualification') != 'habitat_observed_exploration'
             or spec.get('kwargs', {}).get('candidate_abi') != 'semantic_v2'
             or spec['kwargs'].get('kb_enabled') or spec['kwargs'].get('nsr_stress_protocol')):
@@ -282,12 +314,16 @@ def load_study(req, root, head):
     training = req.stage == 'train'
     if training and req.suite != 'suite_ab':
         raise ValueError('正式训练需要绑定两套测试协议')
-    if (req.method, req.seed, req.steps) not in set(matrix(p, TRAINABLE | {'priority'})):
+    if (req.method, req.seed, req.steps) not in set(matrix(p, study_methods(p) | {'priority'})):
         raise ValueError('方法、seed 或步数超出预注册矩阵')
     binding = dict(schema=SCHEMA, protocol_sha256=req.protocol_sha256, training_environment_seed=req.seed,
                    evaluation_gamma=p['evaluation_gamma'], decoder_units=p['decoder_units'],
                    bc_scale=p['bc_scale'], frozen_commit=None)
-    if training and req.method != 'ppo':
+    if req.method in p.get('inference_profiles', {}):
+        binding['inference_profile'] = p['inference_profiles'][req.method]
+        if req.method == 'dreamerv3_graph' and spec['kwargs'].get('nsr_enabled'):
+            raise ValueError('Graph 训练需要无 NSR 的基础训练池')
+    if training and req.method not in ('ppo', 'dreamerv3_graph'):
         if not req.teacher or not req.teacher_pool:
             raise ValueError('该训练需要绑定同一教师及其训练池')
         teacher_hash = p['teacher_manifest_sha256']
@@ -315,7 +351,7 @@ def load_study(req, root, head):
             or lock['stage'] != ('E' if training else 'F')):
         raise ValueError('冻结版本或阶段签收不匹配')
     check_hash(lock['full_config_sha256'])
-    verify_receipts(lock, p, req.protocol_sha256, BASELINES if training else TRAINABLE)
+    verify_receipts(lock, p, req.protocol_sha256, BASELINES if training else study_methods(p))
     binding.update(frozen_commit=lock['frozen_commit'], release_sha256=req.release_sha256)
     if training:
         if req.method == 'lift_nsr':
@@ -331,7 +367,7 @@ def load_study(req, root, head):
         binding['checkpoint_sha256'] = verified_file(req.checkpoint, receipt['checkpoint_sha256'])
         if req.checkpoint_sha256 and req.checkpoint_sha256 != binding['checkpoint_sha256']:
             raise ValueError('checkpoint 摘要不匹配')
-        if req.method in WORLD:
+        if req.method in WORLD | {'dreamerv3_graph'}:
             binding['config_sha256'] = receipt['config_sha256']
     binding.update(p["suites"][req.suite], independence_scope=scope_for(req.suite))
     return binding

@@ -178,7 +178,8 @@ def verify_run_preconditions(plan) -> None:
         plan.request.worker_python,
         plan.request.worker_spec,
     )
-    if plan.request.method == "dreamerv3_graph" or plan.request.stage != "train":
+    if (plan.request.stage != "train" or (plan.request.method == "dreamerv3_graph"
+            and (plan.formal_binding or {}).get('inference_profile') != 'graph_sample')):
         required = (*required, plan.request.holdout / "manifest.json")
     if plan.request.eval_spec is not None:
         required = (*required, plan.request.eval_spec)

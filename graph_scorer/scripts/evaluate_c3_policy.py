@@ -291,7 +291,8 @@ def reset_dev_policy_counter(agent, index, seed):
 
 def final_dev_protocol(args, run, frozen, commit):
     probe = getattr(args, 'dev_fixed_policy', None)
-    selection = 'sampled' if probe == 'graph_sample' else 'greedy'
+    profile = getattr(args, 'policy_profile', None)
+    selection = 'sampled' if probe == 'graph_sample' or profile in ('graph_sample','h0_sample') else 'greedy'
     if probe:
         from d1_final import verify_baseline
         from d1_inference import SOURCE
@@ -307,6 +308,10 @@ def final_dev_protocol(args, run, frozen, commit):
     from c3_nsr_evaluation import D1_DATA
     train = json.loads((run/'run_manifest.json').read_text())
     integration = json.loads((run/'integration.json').read_text())
+    if profile:
+        from inference_profiles import verify_training_source
+        verify_training_source(Path(__file__).resolve().parents[2], train['git_sha'], commit)
+        commit = train['git_sha']
     full = args.dev_d1_repair
     if (args.require_independent or frozen.get('independence') or frozen.get('nsr_derivation')
             or frozen['frozen_sha256'] != D1_DATA or args.nsr_stress_arm
@@ -359,9 +364,19 @@ def evaluate(args):
     evaluation_config = dict(method=args.method, max_segments=args.max_segments,
         action_selection=args.action_selection, worker_spec_sha256=frozen['worker_spec_sha256'])
     overrides = {}
+    profile = getattr(args, 'policy_profile', None)
+    runtime = None
+    if profile:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'baselines'))
+        import d1_inference
+        from inference_profiles import validate_profile
+        train = json.loads((run/'run_manifest.json').read_text())
+        runtime = validate_profile(profile, args, train, identity['code_commit'])
+        evaluation_config['inference_profile'] = dict(name=profile, source=train['git_sha'],
+            module_sha256=file_sha256(Path(d1_inference.__file__)))
     dev = getattr(args,'dev_plan_horizon',None)
     if dev is not None:
-        if (args.require_independent or args.method!='actor' or args.action_selection!='greedy'
+        if (args.require_independent or args.method!='actor' or (args.action_selection!='greedy' and profile!='h0_sample')
                 or not args.nsr_experiment or frozen.get('independence') or frozen.get('nsr_derivation')
                 or json.loads(Path(args.nsr_experiment).read_text())['scope']!='dev_engineering_smoke'):
             raise ValueError('C2 sweep requires separate unsealed Dev data and a greedy NSR actor')
@@ -472,7 +487,10 @@ def evaluate(args):
                 agent, obs_space, agent_source_sha256 = make_agent(
                     run, output, worker, args.action_selection,
                     args.policy_platform, pinned=pinned, **({'overrides':overrides} if overrides else {}))
-                if probe in ('packed', 'search_packed'):
+                if runtime and runtime.search and not (getattr(agent.model, 'rerank_enabled', False)
+                        and agent.model.plan_horizon == 3):
+                    raise ValueError('搜索重排需要实际启用 H3')
+                if (runtime and runtime.packed) or probe in ('packed', 'search_packed'):
                     fast = d1_inference.PackedPolicy(agent)
                 if getattr(agent.model,'nsr_enabled',False):
                     from c3_nsr_evaluation import validate_binding
@@ -498,7 +516,7 @@ def evaluate(args):
             if final:
                 counter_start = reset_dev_policy_counter(agent, index, evaluation_config['policy_rng']['seed'])
             carry = agent.init_policy(1) if agent is not None else None
-            memory = d1_inference.ViewpointMemory() if probe in ('search', 'search_packed') else None
+            memory = d1_inference.ViewpointMemory() if (runtime and runtime.search) or probe in ('search', 'search_packed') else None
             rewards = []
             steps = 0
             decisions=[]
@@ -571,10 +589,10 @@ def evaluate(args):
                     from c3_nsr_stress import choice_record
                     decisions.append(choice_record(stress,menu,slot))
                 candidate_audit = observed_candidate_audit(observation)
-                if probe:
+                if probe or runtime:
                     candidate_audit['search'] = search_audit
                     candidate_audit['marginal'] = marginal_audit
-                    if probe.startswith('graph_'):
+                    if (probe or profile).startswith('graph_') or profile == 'h0_sample':
                         candidate_audit['choice'] = d1_inference.audit_choice(
                             observation, np.asarray(policy_out['log/policy_logits'])[0], slot)
                 if 'nsr_candidate_skill' in observation:
@@ -593,7 +611,7 @@ def evaluate(args):
                             candidate_audit['risk_by_slot'] = {
                                 int(i): {k:float(np.asarray(policy_out['log/nsr_'+k])[0,i]) for k in keys}
                                 for i in np.flatnonzero(observation[mask_key])}
-                        if dev:
+                        if dev or (runtime and runtime.search):
                             candidate_audit['rerank'] = rerank_trace(policy_out,skills)
                             if search_audit and not search_audit.get('fallback'):
                                 for row in candidate_audit['rerank']:
@@ -768,6 +786,7 @@ def main():
     parser.add_argument('--dev-final-risk', choices=('log','bounded'))
     parser.add_argument('--dev-d1-repair', action='store_true')
     parser.add_argument('--dev-d1-final', action='store_true')
+    parser.add_argument('--policy-profile', choices=('search_packed','search','packed','graph_sample','h0_sample'))
     parser.add_argument('--dev-fixed-policy', choices=('graph_sample', 'graph_marginal', 'search', 'search_packed', 'packed'))
     parser.add_argument('--dev-failure-gain', type=float)
     parser.add_argument('--dev-lambda-res', type=float)

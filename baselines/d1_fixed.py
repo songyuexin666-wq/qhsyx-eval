@@ -83,6 +83,10 @@ def compare(name, old, new, original, current):
         cfg['action_selection'] = 'greedy'
     if cfg != baseline_cfg:
         raise ValueError('其他评估条件改变')
+    return compare_trace(name, old, new, original, current)
+
+
+def compare_trace(name, old, new, original, current):
     signature = lambda rows: [(a['index'], a['decision_step'], a['plan_slot'],
                               a['candidate_audit']['selected_skills']) for a in rows]
     identical = signature(original) == signature(current)
@@ -142,12 +146,17 @@ def latency_comparison(before, after):
                 reduction_pct=100*(a-b)/a, under_20ms=b<20)
 
 
-def prepare(name, source, seed, data, spec, cups):
-    method,h = ARMS[name]
+def prepare(name, source, seed, data, spec, cups, *, training_sha=None):
+    if training_sha:
+        from inference_profiles import PROFILES
+        method,h = PROFILES[name].method, PROFILES[name].horizon
+    else:
+        method,h = ARMS[name]
+    revision = training_sha or SOURCE
     base = source/method
     ref = d.read(base/'summary.json') if h is None else d.read(base/'paired.json')[f'h{h}']
     if (ref['train_sha'],ref['eval_sha'],ref['method'],ref['seed'],ref['steps'],ref['eval_horizon'],
-            ref['frozen_sha256'],ref['cups_id']) != (SOURCE,SOURCE,method,seed,10000,h,d.FROZEN,cups):
+            ref['frozen_sha256'],ref['cups_id']) != (revision,revision,method,seed,10000,h,d.FROZEN,cups):
         raise ValueError('原始记录不属于指定 D1 实验')
     train, directory = Path(ref['train']), Path(ref['evaluation'])
     receipt = base/'training.complete.json'
@@ -157,7 +166,7 @@ def prepare(name, source, seed, data, spec, cups):
     verify_episodes(old, seed)
     if (old['frozen_sha256'] != d.FROZEN or old['policy_platform'] != 'cuda'
             or old['evaluation_config'].get('worker_spec_sha256') != d.file_sha256(spec)
-            or old['code_commit'] != SOURCE or old['action_selection'] != 'greedy'
+            or old['code_commit'] != revision or old['action_selection'] != 'greedy'
             or old['checkpoint_agent_sha256'] != ref['checkpoint_agent_sha256']
             or old['checkpoint']['source_run'] != str(train)):
         raise ValueError('原始评估与训练路径不匹配')
@@ -175,11 +184,15 @@ def prepare(name, source, seed, data, spec, cups):
         learner_python=Path(sys.executable),checkpoint=ckpt,checkpoint_sha256=digest,dev_horizon=h)
     plan = d.build_plan(req,d.repo_root())
     cmd = list(plan.command)
-    if name == 'graph_sample':
+    if name in ('graph_sample','h0_sample'):
         cmd[cmd.index('--action-selection')+1] = 'sampled'
     if h is not None:
         cmd.append('--dev-d1-repair')
-    cmd.extend(['--dev-fixed-policy',name,'--checkpoint-sha256',digest,'--config-sha256',config])
+    if training_sha:
+        cmd.extend(['--dev-d1-final','--policy-profile',name])
+    else:
+        cmd.extend(['--dev-fixed-policy',name])
+    cmd.extend(['--checkpoint-sha256',digest,'--config-sha256',config])
     return replace(plan,command=tuple(cmd)),old,actions(directory,old['episodes'])
 
 

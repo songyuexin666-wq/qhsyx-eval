@@ -12,7 +12,7 @@ def verify_baseline(root, baseline):
                  'baselines/c2_dev_bc2_guarded.json',
                  ':(exclude)graph_scorer/scripts/evaluate_c3_policy.py',
                  ':(exclude)graph_scorer/scripts/train_c3_dreamerv3_official.py']
-    if subprocess.run(['git','diff','--quiet',baseline,'--',*protected],cwd=root).returncode:
+    if subprocess.run(['git','-C',str(root),'diff','--quiet',baseline,'--',*protected]).returncode:
         raise ValueError('D1-Final 模型、执行器或接口与合流版本不同，请先复核')
 
 

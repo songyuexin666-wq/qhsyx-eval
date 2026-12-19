@@ -134,6 +134,10 @@ def record_training_completion(plan) -> None:
     from study import WORLD, SCHEMA as V2
     if plan.formal_binding.get("schema") == V2:
         from study import BC, ARMS, read
+        if plan.formal_binding.get('inference_profile') == 'graph_sample':
+            if (result['teacher_bc']['enabled'] or result['teacher_bc']['sampling_enabled']
+                    or not (ckpt/latest/'done').is_file()):
+                raise ValueError('Graph 对照不得使用教师，且需完成快照')
         if plan.request.method in WORLD:
             mode = read(directory / 'integration.json')['nsr']['feasibility_mode']
             receipt['model_files'] = {name:file_sha256(directory / name) for name in (
