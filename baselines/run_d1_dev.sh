@@ -4,7 +4,7 @@ umask 077
 cd "$(dirname "$0")/.."
 repo=$PWD
 mode=${1:-check}
-case "$mode" in plan|check|run|monitor|bounded|recheck|short|check-short) ;; *) echo "Usage: bash $0 plan|check|run|monitor|bounded|recheck|short|check-short"; exit 2;; esac
+case "$mode" in plan|check|run|monitor|bounded|recheck|short|check-short|audit|probe) ;; *) echo "Usage: bash $0 plan|check|run|monitor|bounded|recheck|short|check-short|audit|probe"; exit 2;; esac
 session=$(bash Coding/start_session.sh "Step D1 Dev $mode")
 export C2_ROOT=${C2_ROOT:-/home/aslam/c3/outputs_ijcai2027/yuexin/c2_complete_20261214_224726}
 if [[ "$mode" != plan ]]; then
@@ -23,6 +23,12 @@ export D1_SEED=${D1_SEED:-20261208}
 [[ "$tag" =~ ^[A-Za-z0-9_-]+$ && "$steps" =~ ^[0-9]+$ && "$D1_SEED" =~ ^[0-9]+$ ]] || exit 2
 rev=$(git rev-parse HEAD)
 export D1_DIR="$C2_ROOT/d1_${rev:0:8}_s${D1_SEED}_b${steps}/$tag"
+if [[ "$mode" == audit || "$mode" == probe ]]; then
+    [[ "$steps" == 10000 ]] || { echo "固定复评只接受 10k"; exit 2; }
+    entry=baselines/d1_fixed.py
+else
+    entry=baselines/d1_dev.py
+fi
 args=("$mode" --steps "$steps" --method "${D1_METHOD:-both}")
 if [[ "$mode" == plan || "$mode" == monitor ]]; then
     interval=${D1_WATCH_SECONDS:-0}
@@ -44,4 +50,4 @@ printf '\n- D1 %s，版本 %s，日志 %s。\n' "$mode" "$rev" "$log" >> "$sessi
 trap 'printf "\n- %s %s。\n" "$mode" "$([[ $? == 0 ]] && echo 完成 || echo 中止)" >> "$session/session.md"' EXIT
 echo "D1 $D1_DIR"
 git diff --quiet HEAD -- graph_scorer baselines third_party || { echo '实验代码尚未提交'; exit 1; }
-"$PY" -u baselines/d1_dev.py "${args[@]}" 2>&1 | tee "$log"
+"$PY" -u "$entry" "${args[@]}" 2>&1 | tee "$log"

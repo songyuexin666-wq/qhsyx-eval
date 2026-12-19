@@ -1,0 +1,209 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT/p) for p in ('baselines','graph_scorer/scripts','graph_scorer','graph_scorer/tests',
+                                       'third_party/dreamerv3')]
+from d1_inference import (ViewpointMemory, marginal_selection, audit_choice, search_selection,
+                          PackedPolicy, SEMANTIC_FIELDS, ROUTE_FIELDS, SKILLS, SOURCE)
+from d1_fixed import compare
+
+
+def menu():
+    sem = np.zeros((4,3,len(SEMANTIC_FIELDS)),np.float32)
+    sem[:,:,SKILLS.index('HOLD')] = 1
+    sem[1:,0,SKILLS.index('HOLD')] = 0
+    sem[1:,0,SKILLS.index('ASSIGN_FRONTIER')] = 1
+    for key in ('precedence_ready','hard_ready','task_type:semantic_search'):
+        sem[1:,0,SEMANTIC_FIELDS.index(key)] = 1
+    sem[1:,0,SEMANTIC_FIELDS.index('relative_goal_x')] = [1,6,10]
+    route = np.zeros((4,3,len(ROUTE_FIELDS)),np.float32)
+    route[...,ROUTE_FIELDS.index('delivered')] = 1
+    return dict(candidate_valid=np.array([True,True,True,False]),candidate_semantics=sem,
+        candidate_semantic_known=np.ones_like(sem,bool),candidate_semantic_applicable=np.ones_like(sem,bool),
+        candidate_route_summary=route,candidate_route_known=np.ones_like(route,bool),
+        candidate_route_applicable=np.ones_like(route,bool),graphnodes=np.zeros(3*70,np.float32),
+        graphtypes=np.zeros(3),graphmask=np.ones(3))
+
+
+def test_graph_joint_mass_preserves_wait_and_never_uses_padding():
+    obs = menu()
+    logits = np.log([.4,.35,.25,100.])
+    assert marginal_selection(obs,logits,0)[0] == 1
+    assert audit_choice(obs,logits,1)['hold_mass'] == pytest.approx(.4)
+    assert marginal_selection(obs,np.log([.9,.08,.02,100.]),0)[0] == 0
+    order = np.array([2,3,0,1])
+    moved = {k:v[order] if k.startswith('candidate') else v for k,v in obs.items()}
+    assert order[marginal_selection(moved,logits[order],2)[0]] == 1
+    obs['candidate_valid'][1:] = False
+    assert marginal_selection(obs,logits,0)[0] == 0
+
+
+def test_search_only_rewards_delivered_fresh_feasible_goals_and_resets():
+    obs = menu()
+    scores = np.array([0.,1.,.99,-1e30],np.float32)
+    prob = np.ones_like(scores)
+    memory = ViewpointMemory()
+    gains = memory.score(obs,scores,prob)
+    assert gains[2] > gains[1] > 0 and gains[0] == gains[3] == 0
+    obs['graphnodes'][70] = 6
+    assert memory.score(obs,scores,prob)[2] == 0
+    obs['graphnodes'][70] = 0
+    assert memory.score(obs,scores,prob)[2] == 0
+    assert ViewpointMemory().score(obs,scores,prob)[2] > 0
+    obs['candidate_route_summary'][2,0,ROUTE_FIELDS.index('stalled')] = 1
+    obs['candidate_semantic_known'][1,0,SEMANTIC_FIELDS.index('relative_goal_x')] = False
+    assert not ViewpointMemory().score(obs,scores,prob).any()
+
+
+def test_search_never_revives_excluded_or_unmatched_candidates():
+    obs = menu()
+    logs = {'log/policy_logits':np.array([[0.,1.,.995,-1e30]],np.float32),
+            'log/nsr_decision_probability':np.ones((1,4),np.float32),
+            'log/nsr_rerank_slots':np.arange(4)[None],
+            'log/nsr_rerank_valid':obs['candidate_valid'][None].copy(),
+            'log/nsr_rerank_fallback':np.array([False])}
+    def select():
+        return search_selection(ViewpointMemory(),obs,logs,1)[0]
+    assert select() == 2
+    logs['log/nsr_rerank_valid'][0,2] = False
+    assert select() == 1
+    logs['log/nsr_rerank_valid'][0,2] = True
+    logs['log/nsr_decision_probability'][0,2] = 0
+    assert select() == 1
+    logs['log/nsr_decision_probability'][0,2] = 1
+    obs['candidate_semantics'][:,:,SEMANTIC_FIELDS.index('task_type:semantic_search')] = 0
+    assert select() == 1
+
+
+def test_fixed_protocol_separates_training_from_inference(tmp_path):
+    from d1_dev import write_once
+    from c3_d1_repair import WORKER_OPTIONS
+    from c3_nsr_evaluation import D1_DATA
+    from evaluate_c3_policy import final_dev_protocol
+    write_once(tmp_path/'run_manifest.json',dict(method='dreamerv3_graph',git_sha=SOURCE,
+        suite='dev',phase='smoke',request=dict(stage='train',steps=10000,seed=11),command=['--dev-d1-final']))
+    write_once(tmp_path/'integration.json',dict(action_proposal=dict(dev_worker_overrides=WORKER_OPTIONS)))
+    args=SimpleNamespace(dev_d1_repair=False,dev_d1_final=False,dev_fixed_policy='graph_marginal',
+        require_independent=False,nsr_stress_arm=None,method='actor',action_selection='greedy',
+        policy_platform='cuda',start_index=0,episodes=10,max_segments=64,dev_plan_horizon=None,
+        nsr_experiment=None,nsr_explanations=False,checkpoint_sha256='a',config_sha256='b',checkpoint_id='id')
+    def check():
+        return final_dev_protocol(args,tmp_path,dict(frozen_sha256=D1_DATA),'new')
+    assert check()['seed']==11
+    args.require_independent=True
+    with pytest.raises(ValueError): check()
+    args.require_independent=False
+    args.dev_fixed_policy=None
+    with pytest.raises(ValueError): check()
+
+
+def test_packed_h0_action_drift_is_a_failure():
+    episode=dict(scene_id='x',variant_id='q',episode_seed=1,initial_observation_sha256='h',
+        task_complete=False,steps=1,coverage_fraction=0,minimum_floor_coverage_fraction=0,
+        return_=0,discounted_return=0,energy_wh=0,collision_count=0,failure_reason='timeout')
+    orig=dict(episodes=[episode],checkpoint_agent_sha256='a',checkpoint_id='b',discount_gamma=.997,
+              frozen_sha256='d',policy_platform='cuda',evaluation_config={})
+    new=dict(orig,evaluation_config=dict(fixed_probe=dict(name='packed')))
+    a=dict(index=0,decision_step=1,plan_slot=0,candidate_audit=dict(selected_skills=['HOLD']*3))
+    assert compare('packed',orig,new,[a],[a])['actions_identical']
+    with pytest.raises(ValueError): compare('packed',orig,new,[a],[dict(a,plan_slot=1)])
+
+
+def test_real_packed_h0_preserves_recurrent_state_and_logits(tmp_path):
+    import jax
+    import elements
+    from test_nsr_kb_learner import observations,config,spaces,KB_MODEL_SCHEMA,SemanticSetAgent
+    from c3_d1_repair import AGENT_OPTIONS
+    obs,_=observations()
+    cfg=dict(config(),kb_schema=KB_MODEL_SCHEMA,lambda_res=.5,logdir=str(tmp_path),seed=3,
+        batch_size=1,batch_length=3,report_length=3,replica=0,replicas=1,
+        jax=dict(platform='cpu',compute_dtype='float32',prealloc=False,precompile=False,
+                 profiler=False,transfer_guard=False))
+    from c3_nsr_policy import COOPERATION_SCHEMA
+    cfg.update(AGENT_OPTIONS,plan_horizon=0,rerank_enabled=False,nsr_recover_uncertain=True,
+        nsr_transition=True,nsr_policy_transition=True,nsr_task_carry='hold_move',
+        nsr_spatial_carry='all_hold',plan_score_mode='geo',plan_risk_weight=.25,imag_fallback_topk=8,
+        teacher_bc_scale=.4, teacher_bc_anneal_updates=140,teacher_bc_soft_targets=True,
+        teacher_bc_filter_enabled=True,teacher_bc_filter_warmup_updates=70,teacher_bc_interaction_weight=12.,
+        teacher_bc_guarded=True,teacher_bc_partial=True,cooperation_schema=COOPERATION_SCHEMA)
+    agent=SemanticSetAgent(spaces(obs,2),{'plan':elements.Space(np.int32,(),0,5)},elements.Config(cfg))
+    fast=PackedPolicy(agent)
+    a=b=agent.init_policy(1)
+    for i in range(3):
+        batch={k:v[:,i] for k,v in obs.items()}
+        counter=agent.n_actions.value
+        a,act,logs=agent.policy(a,batch,mode='eval')
+        agent.n_actions.value=counter
+        b,out,got=fast(b,batch)
+        assert agent.n_actions.value==counter+1
+        np.testing.assert_array_equal(out['plan'],act['plan'])
+        for x,y in zip(jax.tree.leaves(a),jax.tree.leaves(b),strict=True):
+            np.testing.assert_allclose(np.asarray(x),np.asarray(y),atol=1e-6)
+        for k,v in got.items():
+            np.testing.assert_allclose(logs[k],v,atol=1e-6)
+    batch['reward']=np.array([np.nan],np.float32)
+    with pytest.raises(FloatingPointError): fast(b,batch)
+
+
+@pytest.mark.parametrize('name',['graph_marginal','search','packed','graph_sample'])
+def test_prepare_reuses_bound_source_without_training(tmp_path,monkeypatch,name):
+    import d1_fixed as f
+    from evaluate_c3_policy import D1_COUNTER_BASE
+    d = f.d
+    method,h=f.ARMS[name]
+    base=tmp_path/method
+    root=tmp_path/'original'
+    ckpt=root/'ckpt'/'saved'/'agent.pkl'
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_bytes(b'frozen')
+    (ckpt.parent/'done').touch()
+    (root/'ckpt/latest').write_text('saved')
+    for fn in ('run_manifest.json','result.json','checkpoint_status.json','config.yaml',
+               'integration.json','training_metrics.jsonl'):
+        (root/fn).write_text('{}')
+    base.mkdir()
+    d.write_once(base/'training.complete.json',d.training_receipt(root,ckpt))
+    spec=tmp_path/'spec.json'
+    spec.write_text('{}')
+    monkeypatch.setenv('DEV_TRAIN_SPEC',str(spec))
+    directory=tmp_path/'old_eval'
+    ev=directory/'evaluation'
+    ev.mkdir(parents=True)
+    rows=[]
+    records=[]
+    for i in range(10):
+        start=D1_COUNTER_BASE+64*i
+        rows.append(dict(index=i,steps=1,policy_counter_start=start,policy_counter_end=start+1,
+            stage_latency=[dict(step=0,includes_lazy_compile=i==0,policy_ms=1.)],
+            return_=1.,discounted_return=1.,coverage_fraction=1.,minimum_floor_coverage_fraction=1.,
+            energy_wh=1.,collision_count=0))
+        records.append(json.dumps(dict(index=i,decision_step=1)))
+    (ev/'actions.jsonl').write_text('\n'.join(records))
+    d.write_once(directory/'evaluation_receipt.json',dict(actions_sha256=d.file_sha256(ev/'actions.jsonl')))
+    d.write_once(ev/'report.json',dict(code_commit=SOURCE,checkpoint_id='saved',frozen_sha256=d.FROZEN,
+        action_selection='greedy',policy_platform='cuda',checkpoint_agent_sha256=d.file_sha256(ckpt),
+        checkpoint=dict(source_run=str(root),config_sha256=d.file_sha256(root/'config.yaml')),
+        evaluation_config=dict(policy_rng=dict(seed=42,base=D1_COUNTER_BASE,stride=64),
+                               worker_spec_sha256=d.file_sha256(spec)),episodes=rows))
+    ref=dict(train_sha=SOURCE,eval_sha=SOURCE,seed=42,steps=10000,method=method,eval_horizon=h,
+             frozen_sha256=d.FROZEN,cups_id='test',train=str(root),evaluation=str(directory),
+             training_receipt_sha256=d.file_sha256(base/'training.complete.json'),
+             report_sha256=d.file_sha256(ev/'report.json'),checkpoint_agent_sha256=d.file_sha256(ckpt))
+    if h is None:
+        d.write_once(base/'summary.json',ref)
+    else:
+        d.write_once(base/'paired.json',{f'h{h}':ref})
+    plan,_,actions=f.prepare(name,tmp_path,42,tmp_path,spec,'test')
+    assert len(actions)==10 and plan.request.stage=='eval' and plan.request.checkpoint==ckpt
+    assert plan.command[2].endswith('evaluate_c3_policy.py')
+    assert ('--dev-d1-repair' in plan.command)==(h is not None)
+    assert plan.command[plan.command.index('--dev-fixed-policy')+1]==name
+    assert ('sampled' in plan.command)==(name=='graph_sample')
+    ckpt.write_bytes(b'changed')
+    with pytest.raises(ValueError): f.prepare(name,tmp_path,42,tmp_path,spec,'test')

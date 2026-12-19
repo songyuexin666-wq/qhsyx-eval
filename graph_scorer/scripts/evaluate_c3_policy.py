@@ -290,6 +290,19 @@ def reset_dev_policy_counter(agent, index, seed):
 
 
 def final_dev_protocol(args, run, frozen, commit):
+    probe = getattr(args, 'dev_fixed_policy', None)
+    selection = 'sampled' if probe == 'graph_sample' else 'greedy'
+    if probe:
+        from d1_final import verify_baseline
+        from d1_inference import SOURCE
+        if (args.dev_d1_final or args.nsr_explanations or not args.checkpoint_sha256
+                or not args.config_sha256 or not args.checkpoint_id
+                or (args.dev_d1_repair, args.dev_plan_horizon) != {
+                    'graph_sample': (False, None), 'graph_marginal': (False, None),
+                    'search': (True, 3), 'packed': (True, 0)}[probe]):
+            raise ValueError('fixed Dev probe needs a pinned compatible D1 checkpoint')
+        verify_baseline(Path(__file__).resolve().parents[2], SOURCE)
+        commit = SOURCE
     from c3_d1_repair import WORKER_OPTIONS
     from c3_nsr_evaluation import D1_DATA
     train = json.loads((run/'run_manifest.json').read_text())
@@ -297,7 +310,7 @@ def final_dev_protocol(args, run, frozen, commit):
     full = args.dev_d1_repair
     if (args.require_independent or frozen.get('independence') or frozen.get('nsr_derivation')
             or frozen['frozen_sha256'] != D1_DATA or args.nsr_stress_arm
-            or (args.method, args.action_selection, args.policy_platform) != ('actor','greedy','cuda')
+            or (args.method, args.action_selection, args.policy_platform) != ('actor',selection,'cuda')
             or (args.start_index, args.episodes, args.max_segments) != (0,10,64)
             or (train['suite'], train['phase'], train['git_sha']) != ('dev','smoke',commit)
             or train['method'] != ('lift_nsr' if full else 'dreamerv3_graph')
@@ -367,7 +380,13 @@ def evaluate(args):
             overrides['lambda_res']=args.dev_lambda_res
         evaluation_config['dev_settings']=dict(overrides)
     repair = getattr(args,'dev_d1_repair',False)
-    final = getattr(args, 'dev_d1_final', False)
+    probe = getattr(args, 'dev_fixed_policy', None)
+    final = getattr(args, 'dev_d1_final', False) or bool(probe)
+    if probe:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'baselines'))
+        import d1_inference
+        evaluation_config['fixed_probe'] = dict(name=probe, source=d1_inference.SOURCE,
+            module_sha256=file_sha256(Path(d1_inference.__file__)))
     if final:
         from c3_d1_repair import WORKER_OPTIONS
         evaluation_config['policy_rng'] = final_dev_protocol(args, run, frozen, identity['code_commit'])
@@ -419,6 +438,7 @@ def evaluate(args):
         for _ in range(args.start_index):
             worker.step({'reset': True, 'plan': np.int32(0)})
         agent = obs_space = agent_source_sha256 = None
+        fast = None
         nsr_model_identity=None
         nsr_audit=None; kb_resets=[]
         reward_path = output / 'habitat' / 'worker_000' / 'segment_rewards.jsonl'
@@ -452,6 +472,8 @@ def evaluate(args):
                 agent, obs_space, agent_source_sha256 = make_agent(
                     run, output, worker, args.action_selection,
                     args.policy_platform, pinned=pinned, **({'overrides':overrides} if overrides else {}))
+                if probe == 'packed':
+                    fast = d1_inference.PackedPolicy(agent)
                 if getattr(agent.model,'nsr_enabled',False):
                     from c3_nsr_evaluation import validate_binding
                     import elements
@@ -476,6 +498,7 @@ def evaluate(args):
             if final:
                 counter_start = reset_dev_policy_counter(agent, index, evaluation_config['policy_rng']['seed'])
             carry = agent.init_policy(1) if agent is not None else None
+            memory = d1_inference.ViewpointMemory() if probe == 'search' else None
             rewards = []
             steps = 0
             decisions=[]
@@ -497,7 +520,10 @@ def evaluate(args):
                     batch = {key: np.asarray(policy_observation[key])[None]
                              for key in obs_space}
                     mode = 'eval' if args.action_selection == 'greedy' else 'train'
-                    carry, action, policy_out = agent.policy(carry, batch, mode=mode)
+                    if fast is not None:
+                        carry, action, policy_out = fast(carry, batch)
+                    else:
+                        carry, action, policy_out = agent.policy(carry, batch, mode=mode)
                     slot = int(np.asarray(action['plan'])[0])
                 if agent is not None:
                     from profile_c3_latency_and_menu import synchronize_tree
@@ -517,6 +543,17 @@ def evaluate(args):
                     carry=correct_previous_action(carry,slot,batch,agent.model)
                     synchronize_tree(carry)
                     resolved_ties+=1
+                search_audit = None
+                marginal_audit = None
+                original_slot = slot
+                if probe == 'graph_marginal':
+                    slot, marginal_audit = d1_inference.marginal_selection(
+                        observation, np.asarray(policy_out['log/policy_logits'])[0], slot)
+                if memory is not None:
+                    slot, search_audit = d1_inference.search_selection(memory, observation, policy_out, slot)
+                if slot != original_slot:
+                    carry = correct_previous_action(carry, slot, batch, agent.model)
+                    synchronize_tree(carry)
                 policy_ms=(time.perf_counter()-decision_start)*1000
                 mask_key = 'candidate_valid' if 'candidate_valid' in observation else 'candidatevalid'
                 if not np.asarray(observation[mask_key])[slot]:
@@ -534,6 +571,12 @@ def evaluate(args):
                     from c3_nsr_stress import choice_record
                     decisions.append(choice_record(stress,menu,slot))
                 candidate_audit = observed_candidate_audit(observation)
+                if probe:
+                    candidate_audit['search'] = search_audit
+                    candidate_audit['marginal'] = marginal_audit
+                    if probe.startswith('graph_'):
+                        candidate_audit['choice'] = d1_inference.audit_choice(
+                            observation, np.asarray(policy_out['log/policy_logits'])[0], slot)
                 if 'nsr_candidate_skill' in observation:
                     from graph_scorer.c3.planning.feasibility_contract import SKILLS
                     skills = np.asarray(observation['nsr_candidate_skill'])
@@ -552,6 +595,12 @@ def evaluate(args):
                                 for i in np.flatnonzero(observation[mask_key])}
                         if dev:
                             candidate_audit['rerank'] = rerank_trace(policy_out,skills)
+                            if search_audit and not search_audit.get('fallback'):
+                                for row in candidate_audit['rerank']:
+                                    row['model_value'] = row['value']
+                                    row['search_gain'] = search_audit['positive_gains'].get(row['slot'], 0.)
+                                    row['value'] = float(np.float32(row['model_value'] + row['search_gain']))
+                                    row['net_adjustment'] = row['value'] - row['forecast']
                         for stage, items in stages.items():
                             stage_counts.setdefault(stage,Counter()).update(items)
                 ranking = None
@@ -719,6 +768,7 @@ def main():
     parser.add_argument('--dev-final-risk', choices=('log','bounded'))
     parser.add_argument('--dev-d1-repair', action='store_true')
     parser.add_argument('--dev-d1-final', action='store_true')
+    parser.add_argument('--dev-fixed-policy', choices=('graph_sample', 'graph_marginal', 'search', 'packed'))
     parser.add_argument('--dev-failure-gain', type=float)
     parser.add_argument('--dev-lambda-res', type=float)
     parser.add_argument('--run', type=Path, help='required for actor evaluation')
